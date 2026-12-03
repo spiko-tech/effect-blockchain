@@ -100,6 +100,8 @@ describe("ledgerEvents on recorded ledgers", () => {
         blockNumber: BigInt(58000008),
         ledgerClosedAt: "2025-07-14T15:51:49Z",
         transactionHash: events[0].transactionHash,
+        transactionIndex: 0,
+        operationIndex: 0,
         inSuccessfulContractCall: true
       }
     )
@@ -133,26 +135,31 @@ describe("ledgerEvents on built metas", () => {
         blockNumber: LEDGER,
         ledgerClosedAt: "2023-11-14T22:13:20Z",
         transactionHash: `0x${"01".repeat(32)}`,
+        transactionIndex: 1,
+        operationIndex: 0,
         inSuccessfulContractCall: true
       },
       { ...events[1], id: id(1, 0, 1), contractId: D, transactionHash: `0x${"01".repeat(32)}` },
-      { ...events[2], id: id(3, 0, 0), contractId: C, transactionHash: `0x${"03".repeat(32)}` }
+      { ...events[2], id: id(3, 0, 0), contractId: C, transactionHash: `0x${"03".repeat(32)}`, transactionIndex: 3 }
     ])
   })
 
   it("skips failed transactions, system events and events without a contract, which still count in the index", () => {
-    const events = ledgerEvents(ledger([
+    const built = ledger([
       transaction([], v3([event(C, "failed")]), { failed: true }),
       transaction([], v3([event(C, "system", xdr.ContractEventType.system), event(null, "none"), event(C, "kept")]))
-    ]))
-    assert.deepStrictEqual(summary(events), [[id(2, 0, 2), "kept"]])
+    ])
+    assert.deepStrictEqual(summary(ledgerEvents(built)), [[id(2, 0, 2), "kept"]])
+    const all = ledgerEvents(built, undefined, true)
+    assert.deepStrictEqual(summary(all), [[id(1, 0, 0), "failed"], [id(2, 0, 2), "kept"]])
+    assert.deepStrictEqual(all.map((event) => event.inSuccessfulContractCall), [false, true])
   })
 
   it("TransactionMeta v4: operation events by operation, transaction events on the stage sentinels", () => {
     const before = xdr.TransactionEventStage.transactionEventStageBeforeAllTxs
     const after = xdr.TransactionEventStage.transactionEventStageAfterTx
     const afterAll = xdr.TransactionEventStage.transactionEventStageAfterAllTxs
-    const events = ledgerEvents(ledger([
+    const built = ledger([
       transaction(
         [],
         v4([[event(C, "op0")], [], [event(C, "op2a"), event(C, "op2b")]], [
@@ -182,7 +189,17 @@ describe("ledgerEvents on built metas", () => {
           })
         )
       )
-    ]))
+    ])
+    const events = ledgerEvents(built)
+    // the indexes are the transaction and operation fields of the id, sentinels included
+    assert.deepStrictEqual(
+      events.map((event) => id(event.transactionIndex, event.operationIndex, Number(event.id.slice(20)))),
+      events.map((event) => event.id)
+    )
+    assert.deepStrictEqual(
+      summary(ledgerEvents(built, undefined, true).filter((event) => !event.inSuccessfulContractCall)),
+      [[id(0, 0, 1), "fee2"], [id(2, 0, 0), "failed"]]
+    )
     assert.deepStrictEqual(summary(events), [
       [id(0, 0, 0), "fee1"],
       [id(0, 0, 2), "fee3"],

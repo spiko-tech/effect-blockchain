@@ -19,7 +19,7 @@ const b = (n: number) => BigInt(n)
 const fixtures = new URL("fixtures/", import.meta.url)
 
 describe("StellarIndexer.fetchArchivedEvents", () => {
-  it.effect("fixture: the events of two archive ledgers are the ones getEvents returns for them, ids included", () =>
+  it.effect("fixture: the events of two archive ledgers are the ones getEvents returns for them, ids and indexes included", () =>
     Effect.gen(function*() {
       // every contract event of ledgers 65528571 and 65528572, read from the regular endpoint with no contract filter
       const page = Schema.decodeUnknownSync(
@@ -66,6 +66,20 @@ describe("StellarIndexer.fetchArchivedEvents", () => {
       assert.deepStrictEqual(transfers.events, expected.filter((event) => event.topics[0] === transfer))
       assert.isAbove(transfers.events.length, 0)
       assert.isBelow(transfers.events.length, expected.length)
+
+      // with the failed transactions: their `fee` events, which `getEvents` flags `inSuccessfulContractCall: false`
+      const fee = xdr.ScVal.scvSymbol("fee").toXdr("base64")
+      const failed = page.events.filter((event) => !event.inSuccessfulContractCall)
+      assert.strictEqual(failed.length, 384)
+      assert.isTrue(failed.every((event) => event.topics[0] === fee))
+      const all = yield* fetch({ contractIds, includeFailed: true })
+      assert.deepStrictEqual(all.events, page.events)
+      // an operation event at its transaction and operation, a fee event on the sentinels around all transactions
+      assert.deepStrictEqual(
+        Arr.dedupe(all.events.filter((event) => event.topics[0] === fee).map((event) => event.transactionIndex)),
+        [0, 1048575]
+      )
+      assert.isTrue(all.events.some((event) => event.transactionIndex > 0 && event.operationIndex > 0))
     }))
 })
 

@@ -35,6 +35,17 @@ export const getHealth = JsonRpc.method({
   result: Schema.Struct({ latestLedger: LedgerFromNumber, oldestLedger: LedgerFromNumber })
 })
 
+/**
+ * The filters per `getEvents` request and the topic patterns per filter (`MaxFiltersLimit` and `MaxTopicsLimit` in
+ * https://github.com/stellar/go-stellar-sdk/blob/main/protocols/rpc/get_events.go).
+ *
+ * @internal
+ */
+export const MAX_FILTERS = 5
+
+/** @internal */
+export const MAX_TOPICS = 5
+
 /** @internal */
 export const getEvents = JsonRpc.method({
   name: "getEvents",
