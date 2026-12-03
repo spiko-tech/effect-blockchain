@@ -4,6 +4,7 @@ import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import { EvmLog } from "@effect-blockchain/evm/EvmLog"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+import { EvmTransactionReceipt, totalFee } from "@effect-blockchain/evm/EvmTransaction"
 import { EvmTransactionHash } from "@effect-blockchain/evm/EvmTransactionHash"
 import { describe, expect, it } from "@effect/vitest"
 import * as Arr from "effect/Array"
@@ -41,8 +42,8 @@ const rawLog = (overrides: { readonly [K in keyof typeof baseLog]?: Schema.Json 
 const defaults: Node = { eth_chainId: () => ({ result: "0x1" }) }
 
 // one fake fetch serving every endpoint, routed by host: `https://<name>.rpc.test/secret-key`
-// no retries: a 503 falls back at once
-const setup = (nodes: Record<string, Node>) => {
+// no retries by default: a 503 falls back at once
+const setup = (nodes: Record<string, Node>, retries = 0) => {
   const calls: Array<string> = []
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const name = new URL(String(input)).hostname.split(".")[0]
@@ -61,7 +62,7 @@ const setup = (nodes: Record<string, Node>) => {
   const layer = EvmRpc.layer({
     network: "Ethereum",
     endpoints: Arr.map(names, (name) => ({ name, url: Redacted.make(`https://${name}.rpc.test/secret-key`) })),
-    retries: 0,
+    retries,
     retryDelay: "1 millis"
   }).pipe(Layer.provide(FetchHttpClient.layer), Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch)))
   const run = <A, E>(f: (rpc: EvmRpc.EvmRpc["Service"]) => Effect.Effect<A, E>) =>
@@ -452,9 +453,64 @@ describe("EvmRpc.getBlockByNumber", () => {
         number: BigInt(10),
         hash: "0x" + "ab".repeat(32),
         parentHash: "0x" + "cd".repeat(32),
-        timestamp: BigInt(1790690027)
+        timestamp: BigInt(1790690027),
+        transactions: ["0x" + "ef".repeat(32)]
       })
     }))
+  })
+
+  it.effect("asks for the full transactions and keeps the fields it does not type", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const transaction = {
+      hash: "0x" + "ef".repeat(32),
+      from: TOKEN,
+      to: OTHER,
+      nonce: "0x1",
+      value: "0xde0b6b3a7640000",
+      input: "0x",
+      gas: "0x5208",
+      blockNumber: "0xa",
+      blockHash: "0x" + "ab".repeat(32),
+      transactionIndex: "0x0",
+      type: "0x2",
+      accessList: []
+    }
+    const withdrawal = { index: "0x1", validatorIndex: "0x2", address: OTHER, amount: "0x3b9aca00" }
+    const { run } = setup({
+      a: {
+        eth_blockNumber: head(20),
+        eth_getBlockByNumber: (p) => {
+          params = p
+          return {
+            result: { ...rawBlock("0xa"), miner: TOKEN, transactions: [transaction], withdrawals: [withdrawal] }
+          }
+        }
+      }
+    })
+    return run((rpc) => rpc.getBlockByNumber({ blockNumber: BigInt(10), fullTransactions: true })).pipe(
+      Effect.map((decoded) => {
+        expect(params).toStrictEqual(["0xa", true])
+        expect(decoded.miner).toBe(TOKEN)
+        expect(decoded.withdrawals).toStrictEqual([
+          { index: BigInt(1), validatorIndex: BigInt(2), address: OTHER, amount: BigInt(1000000000) }
+        ])
+        expect(decoded.transactions).toStrictEqual([{
+          ...transaction,
+          nonce: BigInt(1),
+          value: BigInt("1000000000000000000"),
+          gas: BigInt(21000),
+          blockNumber: BigInt(10),
+          transactionIndex: 0
+        }])
+      })
+    )
+  })
+
+  it.effect("fails InvalidResponse on hashes answered for the full transactions", () => {
+    const { run } = setup({ a: { eth_blockNumber: head(20), eth_getBlockByNumber: block } })
+    return run((rpc) => Effect.flip(rpc.getBlockByNumber({ blockNumber: BigInt(10), fullTransactions: true }))).pipe(
+      Effect.map((error) => expect(error.reason._tag).toBe("InvalidResponse"))
+    )
   })
 
   it.effect("skips an endpoint whose head is below the block", () => {
@@ -498,6 +554,221 @@ describe("EvmRpc.getBlockByNumber", () => {
           .toBe("InvalidResponse")
       }
     }))
+})
+
+const rawReceipt = (overrides: Record<string, Schema.Json> = {}) => ({
+  transactionHash: "0x" + "cd".repeat(32),
+  transactionIndex: "0x0",
+  blockNumber: "0xa",
+  blockHash: "0x" + "ab".repeat(32),
+  from: TOKEN,
+  to: OTHER,
+  status: "0x1",
+  gasUsed: "0x5208",
+  effectiveGasPrice: "0x3",
+  logs: [],
+  ...overrides
+})
+
+describe("EvmRpc.getBlockReceipts", () => {
+  it.effect("sends the block as a hex quantity and returns the receipts in block order, raw fields kept", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const { run } = setup({
+      a: {
+        eth_blockNumber: head(20),
+        eth_getBlockReceipts: (p) => {
+          params = p
+          return {
+            result: [rawReceipt({ transactionIndex: "0x1", l1Fee: "0x7", l1GasUsed: "0x640" }), rawReceipt()]
+          }
+        }
+      }
+    })
+    return run((rpc) => rpc.getBlockReceipts({ blockNumber: BigInt(10) })).pipe(Effect.map((receipts) => {
+      expect(params).toStrictEqual(["0xa"])
+      expect(receipts.map((receipt) => receipt.transactionIndex)).toStrictEqual([0, 1])
+      expect(receipts[1]).toMatchObject({ l1Fee: BigInt(7), l1GasUsed: "0x640" })
+    }))
+  })
+
+  it.effect("skips an endpoint whose head is below the block, and one that does not know it", () => {
+    const receipts = () => ({ result: [rawReceipt()] })
+    const { calls, run } = setup({
+      a: { eth_blockNumber: head(5), eth_getBlockReceipts: receipts },
+      b: { eth_blockNumber: head(20), eth_getBlockReceipts: () => ({ result: null }) },
+      c: { eth_blockNumber: head(20), eth_getBlockReceipts: receipts }
+    })
+    return run((rpc) => rpc.getBlockReceipts({ blockNumber: BigInt(10) })).pipe(Effect.map((decoded) => {
+      expect(decoded).toHaveLength(1)
+      expect(calls.filter((call) => call.endsWith("eth_getBlockReceipts"))).toStrictEqual([
+        "b:eth_getBlockReceipts",
+        "c:eth_getBlockReceipts"
+      ])
+    }))
+  })
+
+  it.effect("fails Lagging on an unknown block and InvalidResponse on a receipt of another block", () =>
+    Effect.gen(function*() {
+      const cases: ReadonlyArray<readonly [Schema.Json, JsonRpc.CodeReason]> = [
+        [null, "Lagging"],
+        [[rawReceipt(), rawReceipt({ blockNumber: "0xb" })], "InvalidResponse"]
+      ]
+      for (const [result, reason] of cases) {
+        const { run } = setup({ a: { eth_blockNumber: head(20), eth_getBlockReceipts: () => ({ result }) } })
+        expect(yield* run((rpc) => Effect.flip(rpc.getBlockReceipts({ blockNumber: BigInt(10) })))).toMatchObject({
+          reason: { _tag: reason },
+          method: "eth_getBlockReceipts"
+        })
+      }
+    }))
+})
+
+describe("EvmTransactionReceipt", () => {
+  it("encodes back to the reply of the node, the fields it does not type included", () => {
+    const { removed: _removed, ...log } = rawLog()
+    const raw = rawReceipt({
+      logs: [log],
+      l1Fee: "0x7",
+      contractAddress: null,
+      type: "0x2",
+      extra: { list: [1, true] }
+    })
+    expect(Schema.encodeSync(EvmTransactionReceipt)(Schema.decodeUnknownSync(EvmTransactionReceipt)(raw)))
+      .toStrictEqual(raw)
+  })
+})
+
+describe("totalFee", () => {
+  const cases: ReadonlyArray<readonly [string, Record<string, Schema.Json>, number]> = [
+    ["gas only", {}, 63000],
+    ["an OP Stack L1 fee", { l1Fee: "0x7" }, 63007],
+    ["a blob fee", { blobGasUsed: "0x20000", blobGasPrice: "0x2" }, 63000 + 262144],
+    ["an OP Stack DA footprint, which has no price", { l1Fee: "0x7", blobGasUsed: "0x677c" }, 63007]
+  ]
+  for (const [name, overrides, expected] of cases) {
+    it(`adds ${name}`, () => {
+      expect(totalFee(Schema.decodeUnknownSync(EvmTransactionReceipt)(rawReceipt(overrides)))).toBe(BigInt(expected))
+    })
+  }
+})
+
+describe("EvmRpc.getTransactionCount", () => {
+  it.effect("sends a block number as a hex quantity, to an endpoint whose head has reached it", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const count = (p: ReadonlyArray<Schema.Json>) => {
+      params = p
+      return { result: "0x2a" }
+    }
+    const { calls, run } = setup({
+      a: { eth_blockNumber: head(5), eth_getTransactionCount: count },
+      b: { eth_blockNumber: head(20), eth_getTransactionCount: count }
+    })
+    return run((rpc) => rpc.getTransactionCount({ address: TOKEN, blockNumber: BigInt(10) })).pipe(
+      Effect.map((nonce) => {
+        expect(nonce).toBe(BigInt(42))
+        expect(params).toStrictEqual([TOKEN, "0xa"])
+        expect(calls.filter((call) => call.endsWith("eth_getTransactionCount"))).toStrictEqual([
+          "b:eth_getTransactionCount"
+        ])
+      })
+    )
+  })
+})
+
+describe("EvmRpc traces", () => {
+  const hash = EvmTransactionHash.make("0x" + "cd".repeat(32))
+  const frame = {
+    type: "CALL",
+    from: TOKEN,
+    to: OTHER,
+    value: "0x0",
+    gas: "0xea60",
+    calls: [
+      { type: "STATICCALL", from: OTHER, to: TOKEN, input: "0x" },
+      { type: "CALL", from: OTHER, to: TOKEN, value: "0x2a", error: "out of gas", calls: [] }
+    ]
+  }
+  const decoded = {
+    ...frame,
+    value: BigInt(0),
+    calls: [frame.calls[0], { ...frame.calls[1], value: BigInt(42) }]
+  }
+
+  it.effect("traces a transaction with the callTracer and decodes the nested frames", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const { run } = setup({
+      a: {
+        debug_traceTransaction: (p) => {
+          params = p
+          return { result: frame }
+        }
+      }
+    })
+    return run((rpc) => rpc.traceTransaction({ hash })).pipe(Effect.map((trace) => {
+      expect(params).toStrictEqual([hash, { tracer: "callTracer" }])
+      expect(trace).toStrictEqual(decoded)
+    }))
+  })
+
+  it.effect("traces a block on an endpoint whose head has reached it", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const traces = (p: ReadonlyArray<Schema.Json>) => {
+      params = p
+      return { result: [{ txHash: hash, result: frame }] }
+    }
+    const { calls, run } = setup({
+      a: { eth_blockNumber: head(5), debug_traceBlockByNumber: traces },
+      b: { eth_blockNumber: head(20), debug_traceBlockByNumber: traces }
+    })
+    return run((rpc) => rpc.traceBlockByNumber({ blockNumber: BigInt(10) })).pipe(Effect.map((block) => {
+      expect(params).toStrictEqual(["0xa", { tracer: "callTracer" }])
+      expect(block).toStrictEqual([{ txHash: hash, result: decoded }])
+      expect(calls.filter((call) => call.endsWith("debug_traceBlockByNumber"))).toStrictEqual([
+        "b:debug_traceBlockByNumber"
+      ])
+    }))
+  })
+
+  // the replies of providers without the method: Infura, Alchemy's free tier, geth without the `debug` namespace
+  const unsupported: ReadonlyArray<readonly [string, () => Reply]> = [
+    ["-32601", () => ({ error: { code: -32601, message: "The method debug_traceTransaction does not exist" } })],
+    [
+      "HTTP 400",
+      () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32600, message: "debug_traceTransaction is not available on the Free tier" }
+        }, { status: 400 })
+    ],
+    ["not supported", () => ({ error: { code: -32000, message: "method not supported" } })],
+    ["HTTP 403", () => new Response("not available on this network", { status: 403 })]
+  ]
+  for (const [name, reply] of unsupported) {
+    it.effect(`falls back from an endpoint without the method, without retrying it (${name})`, () => {
+      const { calls, run } = setup({
+        a: { debug_traceTransaction: reply },
+        b: { debug_traceTransaction: () => ({ result: frame }) }
+      }, 3)
+      return run((rpc) => rpc.traceTransaction({ hash })).pipe(Effect.map((trace) => {
+        expect(trace.type).toBe("CALL")
+        expect(calls).toStrictEqual([
+          "a:eth_chainId",
+          "a:debug_traceTransaction",
+          "b:eth_chainId",
+          "b:debug_traceTransaction"
+        ])
+      }))
+    })
+  }
+
+  it.effect("fails Rejected when no endpoint has the method", () => {
+    const { calls, run } = setup({ a: {}, b: {} }, 3)
+    return run((rpc) => Effect.flip(rpc.traceTransaction({ hash }))).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "Rejected" }, method: "debug_traceTransaction", code: -32601 })
+      expect(calls.filter((call) => call.endsWith("debug_traceTransaction"))).toHaveLength(2)
+    }))
+  })
 })
 
 describe("layerConfig", () => {

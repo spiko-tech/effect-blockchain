@@ -1,0 +1,16 @@
+{
+  "provider": "infura",
+  "network": "Ethereum",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "debug_traceTransaction",
+    "params": [
+      "0x2688825bc96a2aeeb5fae70db312a3ca1547f7ab5cacfc508f97bc543170f2a7",
+      {
+        "tracer": "callTracer"
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"The method debug_traceTransaction does not exist/is not available\"}}"
+}

@@ -40,11 +40,12 @@ import type * as Redacted from "effect/Redacted"
 import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import type { EvmAddress } from "./EvmAddress.ts"
-import type { EvmBlock } from "./EvmBlock.ts"
+import type { EvmBlock, EvmBlockWithTransactions } from "./EvmBlock.ts"
 import type { EvmFeeHistory } from "./EvmFeeHistory.ts"
 import type { EvmHexData } from "./EvmHexData.ts"
 import type { EvmLog } from "./EvmLog.ts"
 import * as EvmNetwork from "./EvmNetwork.ts"
+import type { EvmCallFrame, EvmTransactionTrace } from "./EvmTrace.ts"
 import type { EvmTransaction, EvmTransactionReceipt } from "./EvmTransaction.ts"
 import type { EvmTransactionHash } from "./EvmTransactionHash.ts"
 import * as RpcMethods from "./internal/rpcMethods.ts"
@@ -109,6 +110,15 @@ export interface EvmLogsFilter {
 export type EvmBlockTag = "latest" | "pending"
 
 /**
+ * The block a state read is made at: a moving `blockTag`, or the end of a `blockNumber`, which only an endpoint whose
+ * head has reached it answers.
+ *
+ * @since 0.8.0
+ * @category models
+ */
+export type EvmBlockPosition = { readonly blockTag: EvmBlockTag } | { readonly blockNumber: bigint }
+
+/**
  * @since 0.1.0
  * @category services
  */
@@ -119,12 +129,31 @@ export class EvmRpc extends Context.Service<EvmRpc, {
   /** `eth_blockNumber` */
   readonly blockNumber: Effect.Effect<bigint, EvmRpcError>
   /**
-   * `eth_getBlockByNumber` without the transactions, only answered by an endpoint whose head has reached
-   * `blockNumber`. A block unknown to an endpoint past it (`null`) fails with `Lagging`: every node keeps the headers
-   * of its chain, so the reply came from a backend node behind the provider's head. A block whose `number` is not the
-   * requested one fails with `InvalidResponse`.
+   * `eth_getBlockByNumber`, only answered by an endpoint whose head has reached `blockNumber`, with the transaction
+   * hashes or, when `fullTransactions` is `true`, the transactions. A block unknown to an endpoint past it (`null`)
+   * fails with `Lagging`: every node keeps the headers of its chain, so the reply came from a backend node behind the
+   * provider's head. A block whose `number` is not the requested one fails with `InvalidResponse`.
    */
-  readonly getBlockByNumber: (options: { readonly blockNumber: bigint }) => Effect.Effect<EvmBlock, EvmRpcError>
+  readonly getBlockByNumber: {
+    (options: {
+      readonly blockNumber: bigint
+      readonly fullTransactions?: false | undefined
+    }): Effect.Effect<EvmBlock, EvmRpcError>
+    (options: {
+      readonly blockNumber: bigint
+      readonly fullTransactions: true
+    }): Effect.Effect<EvmBlockWithTransactions, EvmRpcError>
+  }
+  /**
+   * `eth_getBlockReceipts`: the receipts of the transactions of `blockNumber`, in block order, only answered by an
+   * endpoint whose head has reached it. A block unknown to an endpoint past it (`null`) fails with `Lagging`, a
+   * receipt of another block with `InvalidResponse`.
+   *
+   * @since 0.8.0
+   */
+  readonly getBlockReceipts: (options: {
+    readonly blockNumber: bigint
+  }) => Effect.Effect<ReadonlyArray<EvmTransactionReceipt>, EvmRpcError>
   /**
    * `eth_getBalance`: the balance of `address` in wei at the end of `blockNumber`, only answered by an endpoint whose
    * head has reached `blockNumber`. A block older than the endpoint's state history needs an archive endpoint: pruned
@@ -172,15 +201,15 @@ export class EvmRpc extends Context.Service<EvmRpc, {
     readonly signed: EvmHexData
   }) => Effect.Effect<EvmTransactionHash, EvmRpcError>
   /**
-   * `eth_getTransactionCount`: the number of transactions sent by `address` at `blockTag`, which is the nonce of its
-   * next one. `pending` counts the transactions of the answering node's pool, which differs between nodes.
+   * `eth_getTransactionCount`: the number of transactions sent by `address` at `blockTag` or at the end of
+   * `blockNumber`, which is the nonce of its next one. `pending` counts the transactions of the answering node's pool,
+   * which differs between nodes. A `blockNumber` older than the endpoint's state history needs an archive endpoint.
    *
    * @since 0.3.0
    */
-  readonly getTransactionCount: (options: {
-    readonly address: EvmAddress
-    readonly blockTag: EvmBlockTag
-  }) => Effect.Effect<bigint, EvmRpcError>
+  readonly getTransactionCount: (
+    options: { readonly address: EvmAddress } & EvmBlockPosition
+  ) => Effect.Effect<bigint, EvmRpcError>
   /**
    * `eth_estimateGas`: the gas a call from `from` to `to` needs at the head. A call that reverts is `Rejected`, with
    * the node's message in `cause`.
@@ -216,6 +245,26 @@ export class EvmRpc extends Context.Service<EvmRpc, {
     readonly newestBlock: EvmBlockTag
     readonly rewardPercentiles: ReadonlyArray<number>
   }) => Effect.Effect<EvmFeeHistory, EvmRpcError>
+  /**
+   * `debug_traceTransaction` with the `callTracer`: the calls of an included transaction as a tree, internal value
+   * transfers included. An endpoint without the `debug` namespace, or without the state of the block, answers
+   * `Rejected` and the next one is tried.
+   *
+   * @since 0.8.0
+   */
+  readonly traceTransaction: (options: {
+    readonly hash: EvmTransactionHash
+  }) => Effect.Effect<EvmCallFrame, EvmRpcError>
+  /**
+   * `debug_traceBlockByNumber` with the `callTracer`: one trace per transaction of `blockNumber`, in block order, only
+   * answered by an endpoint whose head has reached it. An endpoint without the `debug` namespace, or without the state
+   * of the block, answers `Rejected` and the next one is tried.
+   *
+   * @since 0.8.0
+   */
+  readonly traceBlockByNumber: (options: {
+    readonly blockNumber: bigint
+  }) => Effect.Effect<ReadonlyArray<EvmTransactionTrace>, EvmRpcError>
 }>()("@effect-blockchain/evm/EvmRpc") {}
 
 // the JSON-RPC codes viem 2.57.11 retries (`utils/buildRequest.ts`, `shouldRetry`): limit exceeded, internal error,
@@ -223,6 +272,10 @@ export class EvmRpc extends Context.Service<EvmRpc, {
 const codes: ReadonlyMap<number, JsonRpc.CodeReason> = new Map(
   [-32005, -32603, -32007, -1, 429].map((code) => [code, "Unavailable"])
 )
+
+const callTracer = { tracer: "callTracer" } as const
+
+const byTransactionIndex = Order.mapInput(Order.Number, (receipt: EvmTransactionReceipt) => receipt.transactionIndex)
 
 const byBlockThenIndex = Order.combine(
   Order.mapInput(Order.BigInt, (log: EvmLog) => log.blockNumber),
@@ -281,30 +334,79 @@ export const layer = (options: {
           Effect.tap((head) => Ref.update(endpoint.head, BigInt_.max(head)))
         )
 
-      const getBlockByNumberOn = (endpoint: Endpoint, blockNumber: bigint) =>
+      const invalidBlock = (endpoint: Endpoint, method: string, answered: bigint, blockNumber: bigint) =>
+        rpc.fail(
+          endpoint,
+          method,
+          new JsonRpc.InvalidResponse(),
+          new Error(`block ${answered} answered for block ${blockNumber}`)
+        )
+
+      // a read of `blockNumber` that every node past it can answer: `null` is `Lagging`
+      const knownBlockOn = <Params, A>(
+        endpoint: Endpoint,
+        method: JsonRpc.Method<Params, A | null>,
+        params: Params,
+        blockNumber: bigint
+      ) =>
         Effect.gen(function*() {
-          const method = RpcMethods.getBlockByNumber.name
-          yield* rpc.requireHead(endpoint, method, blockNumber, blockNumberOn(endpoint))
-          const block = yield* rpc.call(endpoint, RpcMethods.getBlockByNumber, [blockNumber, false])
-          if (block === null) {
+          yield* rpc.requireHead(endpoint, method.name, blockNumber, blockNumberOn(endpoint))
+          const result = yield* rpc.call(endpoint, method, params)
+          if (result === null) {
             const head = yield* Ref.get(endpoint.head)
             return yield* rpc.fail(
               endpoint,
-              method,
+              method.name,
               new JsonRpc.Lagging({ head, toBlock: blockNumber }),
               new Error(`block ${blockNumber} is unknown below head ${head}`)
             )
           }
-          if (block.number !== blockNumber) {
-            return yield* rpc.fail(
-              endpoint,
-              method,
-              new JsonRpc.InvalidResponse(),
-              new Error(`block ${block.number} answered for block ${blockNumber}`)
-            )
-          }
-          return block
+          return result
         })
+
+      const getBlockByNumberOn = <Params, A extends { readonly number: bigint }>(
+        endpoint: Endpoint,
+        method: JsonRpc.Method<Params, A | null>,
+        params: Params,
+        blockNumber: bigint
+      ) =>
+        Effect.flatMap(
+          knownBlockOn(endpoint, method, params, blockNumber),
+          (block) =>
+            block.number === blockNumber
+              ? Effect.succeed(block)
+              : Effect.fail(invalidBlock(endpoint, method.name, block.number, blockNumber))
+        )
+
+      function getBlockByNumber(options: {
+        readonly blockNumber: bigint
+        readonly fullTransactions?: false | undefined
+      }): Effect.Effect<EvmBlock, EvmRpcError>
+      function getBlockByNumber(options: {
+        readonly blockNumber: bigint
+        readonly fullTransactions: true
+      }): Effect.Effect<EvmBlockWithTransactions, EvmRpcError>
+      function getBlockByNumber({ blockNumber, fullTransactions }: {
+        readonly blockNumber: bigint
+        readonly fullTransactions?: boolean | undefined
+      }): Effect.Effect<EvmBlock | EvmBlockWithTransactions, EvmRpcError> {
+        return rpc.withFallback((endpoint) =>
+          fullTransactions === true
+            ? getBlockByNumberOn(endpoint, RpcMethods.getBlockByNumberFull, [blockNumber, true], blockNumber)
+            : getBlockByNumberOn(endpoint, RpcMethods.getBlockByNumber, [blockNumber, false], blockNumber)
+        )
+      }
+
+      const getBlockReceiptsOn = (endpoint: Endpoint, blockNumber: bigint) =>
+        Effect.flatMap(
+          knownBlockOn(endpoint, RpcMethods.getBlockReceipts, [blockNumber], blockNumber),
+          (receipts) => {
+            const invalid = receipts.find((receipt) => receipt.blockNumber !== blockNumber)
+            return invalid === undefined
+              ? Effect.succeed(Arr.sort(receipts, byTransactionIndex))
+              : Effect.fail(invalidBlock(endpoint, RpcMethods.getBlockReceipts.name, invalid.blockNumber, blockNumber))
+          }
+        )
 
       const getLogsOn = (endpoint: Endpoint, filter: EvmLogsFilter) =>
         Effect.gen(function*() {
@@ -331,18 +433,22 @@ export const layer = (options: {
       const callOn = <Params, A>(method: JsonRpc.Method<Params, A>, params: Params) =>
         rpc.withFallback((endpoint) => rpc.call(endpoint, method, params))
 
+      const callAtBlock = <Params, A>(method: JsonRpc.Method<Params, A>, params: Params, blockNumber: bigint) =>
+        rpc.withFallback((endpoint) =>
+          rpc.requireHead(endpoint, method.name, blockNumber, blockNumberOn(endpoint)).pipe(
+            Effect.andThen(rpc.call(endpoint, method, params))
+          )
+        )
+
       return EvmRpc.of({
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
         blockNumber: rpc.withFallback(blockNumberOn),
-        getBlockByNumber: ({ blockNumber }) =>
-          rpc.withFallback((endpoint) => getBlockByNumberOn(endpoint, blockNumber)),
+        getBlockByNumber,
+        getBlockReceipts: ({ blockNumber }) =>
+          rpc.withFallback((endpoint) => getBlockReceiptsOn(endpoint, blockNumber)),
         getBalance: ({ address, blockNumber }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.requireHead(endpoint, RpcMethods.getBalance.name, blockNumber, blockNumberOn(endpoint)).pipe(
-              Effect.andThen(rpc.call(endpoint, RpcMethods.getBalance, [address, blockNumber]))
-            )
-          ),
+          callAtBlock(RpcMethods.getBalance, [address, blockNumber], blockNumber),
         getLogs: (filter) =>
           filter.fromBlock > filter.toBlock
             ? Effect.succeed([])
@@ -350,11 +456,21 @@ export const layer = (options: {
         getTransactionByHash: ({ hash }) => callOn(RpcMethods.getTransactionByHash, [hash]),
         getTransactionReceipt: ({ hash }) => callOn(RpcMethods.getTransactionReceipt, [hash]),
         sendRawTransaction: ({ signed }) => callOn(RpcMethods.sendRawTransaction, [signed]),
-        getTransactionCount: ({ address, blockTag }) => callOn(RpcMethods.getTransactionCount, [address, blockTag]),
+        getTransactionCount: (options) =>
+          "blockNumber" in options
+            ? callAtBlock(
+              RpcMethods.getTransactionCount,
+              [options.address, options.blockNumber],
+              options.blockNumber
+            )
+            : callOn(RpcMethods.getTransactionCount, [options.address, options.blockTag]),
         estimateGas: (call) => callOn(RpcMethods.estimateGas, [call]),
         call: ({ blockTag, ...call }) => callOn(RpcMethods.call, [call, blockTag]),
         feeHistory: ({ blockCount, newestBlock, rewardPercentiles }) =>
-          callOn(RpcMethods.feeHistory, [blockCount, newestBlock, rewardPercentiles])
+          callOn(RpcMethods.feeHistory, [blockCount, newestBlock, rewardPercentiles]),
+        traceTransaction: ({ hash }) => callOn(RpcMethods.traceTransaction, [hash, callTracer]),
+        traceBlockByNumber: ({ blockNumber }) =>
+          callAtBlock(RpcMethods.traceBlockByNumber, [blockNumber, callTracer], blockNumber)
       })
     })
   )

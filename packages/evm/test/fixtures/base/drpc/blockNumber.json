@@ -1,0 +1,11 @@
+{
+  "provider": "drpc",
+  "network": "Base",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "eth_blockNumber",
+    "params": []
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"0x3e85f82\"}"
+}

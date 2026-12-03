@@ -55,6 +55,11 @@ export * as EvmRpc from "./EvmRpc.ts"
 export * as EvmSigner from "./EvmSigner.ts"
 
 /**
+ * @since 0.8.0
+ */
+export * as EvmTrace from "./EvmTrace.ts"
+
+/**
  * @since 0.3.0
  */
 export * as EvmTransaction from "./EvmTransaction.ts"

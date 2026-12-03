@@ -4,6 +4,7 @@ import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+import { totalFee } from "@effect-blockchain/evm/EvmTransaction"
 import { EvmTransactionHash } from "@effect-blockchain/evm/EvmTransactionHash"
 import { describe, expect, it } from "@effect/vitest"
 import type * as Arr from "effect/Array"
@@ -11,9 +12,13 @@ import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 
-const setup = (endpoints: Arr.NonEmptyReadonlyArray<Replay.Endpoint>) => {
-  const { check, endpoints: urls, fetch, served } = Replay.replay(new URL("fixtures/", import.meta.url), endpoints)
-  const layer = EvmRpc.layer({ network: "Ethereum", endpoints: urls, retries: 0 }).pipe(
+const setup = (
+  endpoints: Arr.NonEmptyReadonlyArray<Replay.Endpoint>,
+  network: EvmNetwork.EvmNetwork = "Ethereum",
+  fixtures = "fixtures/"
+) => {
+  const { check, endpoints: urls, fetch, served } = Replay.replay(new URL(fixtures, import.meta.url), endpoints)
+  const layer = EvmRpc.layer({ network, endpoints: urls, retries: 0 }).pipe(
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch))
   )
@@ -61,8 +66,193 @@ const expectPinnedLogs = (logs: ReadonlyArray<{ readonly address: string }>) => 
   })
 }
 
+// a block of 8 transactions and 16 withdrawals
+const SMALL = BigInt(26548835)
+// a blob transaction, the only one of its sender in its block
+const BLOB = EvmTransactionHash.make("0xabdc31aad8ccd70326feee855bada7ca2d3c466c6547d3d6bc608e26e13ae43a")
+const BLOB_BLOCK = BigInt(26547426)
+const BLOB_SENDER = EvmAddress.make("0xc94c243f8fb37223f3eb2f7961f7072602a51b8b")
+// a WETH `withdraw`: the contract sends the ether to the caller in an internal call
+const UNWRAP = EvmTransactionHash.make("0x2688825bc96a2aeeb5fae70db312a3ca1547f7ab5cacfc508f97bc543170f2a7")
+const WETH = EvmAddress.make("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2")
+// Base: 2 deposits and 1 transaction, the only one of its sender in its block
+const BASE_BLOCK = BigInt(65527490)
+const BASE_SENDER = EvmAddress.make("0xef620a2b5cc8a1d0e573ff5209f79c8b14090908")
+const one = BigInt(1)
+
 describe("EvmRpc fixtures", () => {
+  // Alchemy's free tier refuses the `debug` namespace with HTTP 400 and -32600, Infura with -32601
+  it.effect("fixture: falls back from the endpoints without debug_traceTransaction", () => {
+    const { run, served } = setup([
+      { name: "alchemy", cases: ["chainId", "traceTransaction-unsupported"] },
+      { name: "infura", cases: ["chainId", "traceTransaction-unsupported"] },
+      { name: "drpc", cases: ["chainId", "traceTransaction"] }
+    ])
+    return run((rpc) => rpc.traceTransaction({ hash: UNWRAP })).pipe(Effect.map((trace) => {
+      expect(trace).toMatchObject({
+        type: "CALL",
+        to: WETH,
+        value: BigInt(0),
+        input: expect.stringMatching(/^0x2e1a7d4d/u),
+        calls: [{ type: "CALL", from: WETH, to: trace.from, value: BigInt("0xc4a801ceba2a3d"), input: "0x" }]
+      })
+      expect(served).toStrictEqual([
+        "alchemy chainId",
+        "alchemy traceTransaction-unsupported",
+        "infura chainId",
+        "infura traceTransaction-unsupported",
+        "drpc chainId",
+        "drpc traceTransaction"
+      ])
+    }))
+  })
+
+  it.effect("fixture: fails Rejected when no endpoint has debug_traceTransaction", () =>
+    setup([
+      { name: "alchemy", cases: ["chainId", "traceTransaction-unsupported"] },
+      { name: "infura", cases: ["chainId", "traceTransaction-unsupported"] }
+    ]).run((rpc) => Effect.flip(rpc.traceTransaction({ hash: UNWRAP }))).pipe(
+      Effect.map((error) =>
+        expect(error).toMatchObject({ reason: { _tag: "Rejected" }, endpoint: "infura", code: -32601 })
+      )
+    ))
+
   for (const provider of ["alchemy", "infura"]) {
+    // the sender's balance moved by exactly the fee: its transaction is to itself and its only one in the block
+    it.effect(`fixture: ${provider} Base block, receipts and total fee with the L1 fee`, () =>
+      setup(
+        [{
+          name: provider,
+          cases: [
+            "chainId",
+            "blockNumber",
+            "getBlockByNumber-full",
+            "getBlockReceipts",
+            "getBalance-before",
+            "getBalance-after"
+          ]
+        }],
+        "Base",
+        "fixtures/base/"
+      ).run((rpc) =>
+        Effect.gen(function*() {
+          const block = yield* rpc.getBlockByNumber({ blockNumber: BASE_BLOCK, fullTransactions: true })
+          const receipts = yield* rpc.getBlockReceipts({ blockNumber: BASE_BLOCK })
+          const before = yield* rpc.getBalance({ address: BASE_SENDER, blockNumber: BASE_BLOCK - one })
+          const after = yield* rpc.getBalance({ address: BASE_SENDER, blockNumber: BASE_BLOCK })
+          expect(block.transactions.map((transaction) => transaction.type)).toStrictEqual(["0x7e", "0x7e", "0x2"])
+          expect(block.transactions[2]).toMatchObject({ from: BASE_SENDER, to: BASE_SENDER, value: BigInt(0) })
+          expect(block.withdrawals).toStrictEqual([])
+          expect(receipts).toHaveLength(3)
+          // the DA footprint in `blobGasUsed`, without a `blobGasPrice`
+          expect(receipts[2]).toMatchObject({
+            from: BASE_SENDER,
+            l1Fee: BigInt("0x144aefe4d0"),
+            blobGasUsed: BigInt(26492),
+            l1GasUsed: "0xb31",
+            daFootprintGasScalar: "0x94"
+          })
+          expect(receipts[2].blobGasPrice).toBeUndefined()
+          expect(totalFee(receipts[2])).toBe(before - after)
+          expect(totalFee(receipts[2])).toBe(BigInt("471542230402120"))
+        })
+      ))
+  }
+
+  it.effect("fixture: drpc Base block trace", () =>
+    setup([{ name: "drpc", cases: ["chainId", "blockNumber", "traceBlockByNumber"] }], "Base", "fixtures/base/").run((
+      rpc
+    ) => rpc.traceBlockByNumber({ blockNumber: BASE_BLOCK })).pipe(
+      Effect.map((traces) => {
+        expect(traces).toHaveLength(3)
+        expect(traces[2]).toMatchObject({
+          txHash: "0xf430f627c8556ef0743626d02bb45be00d19e6df73982147c97f3c086fae8d85",
+          result: { type: "CALL", from: BASE_SENDER, to: BASE_SENDER }
+        })
+      })
+    ))
+
+  for (const provider of ["alchemy", "infura"]) {
+    it.effect(`fixture: ${provider} full block and its receipts`, () =>
+      setup([{ name: provider, cases: ["chainId", "blockNumber-later", "getBlockByNumber-full", "getBlockReceipts"] }])
+        .run((
+          rpc
+        ) =>
+          Effect.gen(function*() {
+            const block = yield* rpc.getBlockByNumber({ blockNumber: SMALL, fullTransactions: true })
+            const receipts = yield* rpc.getBlockReceipts({ blockNumber: SMALL })
+            expect(block.transactions).toHaveLength(8)
+            expect(block.withdrawals).toHaveLength(16)
+            expect(block.withdrawals?.[0]).toStrictEqual({
+              index: expect.any(BigInt),
+              validatorIndex: expect.any(BigInt),
+              address: expect.stringMatching(/^0x[0-9a-f]{40}$/u),
+              amount: expect.any(BigInt)
+            })
+            expect(block.miner).toMatch(/^0x[0-9a-f]{40}$/u)
+            expect(block.transactions.map((transaction) => transaction.transactionIndex)).toStrictEqual([
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ])
+            expect(block.transactions[7]).toMatchObject({
+              hash: "0x97ae0ef6947b84fb4e29ac76e0ff5b9dc6c38548780ed1e29712848a3010c6cd",
+              from: "0xdadb0d80178819f2319190d340ce9a924f783711",
+              to: "0xfeeeeee44046c3f61a8cc081e0918ef0de0a7ffc",
+              blockNumber: SMALL,
+              type: "0x2"
+            })
+            expect(receipts.map((receipt) => receipt.transactionHash)).toStrictEqual(
+              block.transactions.map((transaction) => transaction.hash)
+            )
+            expect(receipts[7]).toMatchObject({
+              gasUsed: BigInt(29022),
+              effectiveGasPrice: BigInt("0x33322efa2"),
+              cumulativeGasUsed: "0x3c2dcf",
+              contractAddress: null
+            })
+            expect(totalFee(receipts[7])).toBe(BigInt(29022) * BigInt("0x33322efa2"))
+          })
+        ))
+
+    // the sender's balance moved by exactly the fee: the transaction carries no value and is its only one in the block
+    it.effect(`fixture: ${provider} blob receipt and its total fee`, () =>
+      setup([{
+        name: provider,
+        cases: [
+          "chainId",
+          "blockNumber-later",
+          "getTransactionReceipt-blob",
+          "getBalance-before-blob",
+          "getBalance-after-blob",
+          "getTransactionCount-before-blob",
+          "getTransactionCount-after-blob"
+        ]
+      }]).run((rpc) =>
+        Effect.gen(function*() {
+          const receipt = yield* rpc.getTransactionReceipt({ hash: BLOB })
+          const at = (blockNumber: bigint) => ({ address: BLOB_SENDER, blockNumber })
+          const before = yield* rpc.getBalance(at(BLOB_BLOCK - one))
+          const after = yield* rpc.getBalance(at(BLOB_BLOCK))
+          const sent = (yield* rpc.getTransactionCount(at(BLOB_BLOCK))) -
+            (yield* rpc.getTransactionCount(at(BLOB_BLOCK - one)))
+          expect(receipt).toMatchObject({
+            blockNumber: BLOB_BLOCK,
+            from: BLOB_SENDER,
+            type: "0x3",
+            blobGasUsed: BigInt(131072),
+            blobGasPrice: BigInt(4926624)
+          })
+          expect(sent).toBe(one)
+          expect(receipt === null ? null : totalFee(receipt)).toBe(before - after)
+        })
+      ))
+
     it.effect(`fixture: ${provider} chainId`, () =>
       setup([{ name: provider, cases: ["chainId"] }]).run((rpc) => rpc.chainId).pipe(
         Effect.map((chainId) => expect(chainId).toBe(EvmNetwork.toChainId("Ethereum")))
@@ -85,7 +275,7 @@ describe("EvmRpc fixtures", () => {
         Effect.gen(function*() {
           const [log] = yield* rpc.getLogs(filter)
           const block = yield* rpc.getBlockByNumber({ blockNumber: FROM })
-          expect(block).toStrictEqual({
+          expect(block).toMatchObject({
             number: FROM,
             hash: log.blockHash,
             parentHash: "0x9a29e19559b5df89d0d79b7d8f093b8269189727882f27041089f845fafe4625",
@@ -106,7 +296,7 @@ describe("EvmRpc fixtures", () => {
         rpc
       ) =>
         Effect.gen(function*() {
-          expect(yield* rpc.getTransactionByHash({ hash: TRANSACTION })).toStrictEqual({
+          expect(yield* rpc.getTransactionByHash({ hash: TRANSACTION })).toMatchObject({
             hash: TRANSACTION,
             from: "0x923489cbb30f861fa60bae5c5c4e8e81bc13caf9",
             to: "0xbd6ad96f51e8d732811587468d0e2f9efa55f605",

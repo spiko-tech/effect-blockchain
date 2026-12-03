@@ -22,6 +22,18 @@ const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 // `transfer(BURN, 2^255)`: more than any balance
 const OVERDRAWN = `0xa9059cbb${BURN.slice(2).padStart(64, "0")}8${"0".repeat(63)}`
 const DECIMALS = "0x313ce567"
+// a block of 8 transactions and 16 withdrawals
+const SMALL = 26548835
+// a blob transaction, the only one of its sender in its block
+const BLOB = "0xabdc31aad8ccd70326feee855bada7ca2d3c466c6547d3d6bc608e26e13ae43a"
+const BLOB_BLOCK = 26547426
+const BLOB_SENDER = "0xc94c243f8fb37223f3eb2f7961f7072602a51b8b"
+// a WETH `withdraw`: the contract sends the ether to the caller in an internal call
+const UNWRAP = "0x2688825bc96a2aeeb5fae70db312a3ca1547f7ab5cacfc508f97bc543170f2a7"
+// Base: 2 deposits and 1 transaction, the only one of its sender in its block
+const BASE_BLOCK = 65527490
+const BASE_SENDER = "0xef620a2b5cc8a1d0e573ff5209f79c8b14090908"
+const CALL_TRACER = { tracer: "callTracer" }
 
 const hex = (n: number) => `0x${n.toString(16)}`
 const logsFilter = (fromBlock: string, toBlock: string, topics: Json = [TRANSFER]) => [
@@ -55,8 +67,36 @@ const cases: ReadonlyArray<Case> = [
   // USDC `decimals()`: 6, the same at any block
   { name: "call", method: "eth_call", params: [{ to: USDC, data: DECIMALS }, "latest"] },
   { name: "call-reverted", method: "eth_call", params: [{ from: BURN, to: USDC, data: OVERDRAWN }, "latest"] },
-  { name: "feeHistory", method: "eth_feeHistory", params: ["0x4", "latest", [25, 75]] }
+  { name: "feeHistory", method: "eth_feeHistory", params: ["0x4", "latest", [25, 75]] },
+  // a head past the blocks pinned below, which the `blockNumber` fixture predates
+  { name: "blockNumber-later", method: "eth_blockNumber", params: [] },
+  { name: "getBlockByNumber-full", method: "eth_getBlockByNumber", params: [hex(SMALL), true] },
+  { name: "getBlockReceipts", method: "eth_getBlockReceipts", params: [hex(SMALL)] },
+  { name: "getTransactionReceipt-blob", method: "eth_getTransactionReceipt", params: [BLOB] },
+  // the sender's balance and nonce around its blob transaction: the difference is the fee it paid
+  { name: "getBalance-before-blob", method: "eth_getBalance", params: [BLOB_SENDER, hex(BLOB_BLOCK - 1)] },
+  { name: "getBalance-after-blob", method: "eth_getBalance", params: [BLOB_SENDER, hex(BLOB_BLOCK)] },
+  {
+    name: "getTransactionCount-before-blob",
+    method: "eth_getTransactionCount",
+    params: [BLOB_SENDER, hex(BLOB_BLOCK - 1)]
+  },
+  { name: "getTransactionCount-after-blob", method: "eth_getTransactionCount", params: [BLOB_SENDER, hex(BLOB_BLOCK)] },
+  // neither free tier serves the `debug` namespace
+  { name: "traceTransaction-unsupported", method: "debug_traceTransaction", params: [UNWRAP, CALL_TRACER] }
 ]
+
+const baseCases: ReadonlyArray<Case> = [
+  { name: "chainId", method: "eth_chainId", params: [] },
+  { name: "blockNumber", method: "eth_blockNumber", params: [] },
+  { name: "getBlockByNumber-full", method: "eth_getBlockByNumber", params: [hex(BASE_BLOCK), true] },
+  { name: "getBlockReceipts", method: "eth_getBlockReceipts", params: [hex(BASE_BLOCK)] },
+  { name: "getBalance-before", method: "eth_getBalance", params: [BASE_SENDER, hex(BASE_BLOCK - 1)] },
+  { name: "getBalance-after", method: "eth_getBalance", params: [BASE_SENDER, hex(BASE_BLOCK)] }
+]
+
+// a keyless public node with the `debug` namespace
+const drpc = (subdomain: string) => ({ name: "drpc", url: () => `https://${subdomain}.drpc.org`, key: "" })
 
 await record({
   network: "Ethereum",
@@ -66,4 +106,35 @@ await record({
     { name: "infura", url: (key) => `https://mainnet.infura.io/v3/${key}`, key: secret("INFURA_TOKEN") }
   ],
   cases
+})
+
+await record({
+  network: "Base",
+  fixtures: new URL("../test/fixtures/base/", import.meta.url),
+  providers: [
+    { name: "alchemy", url: (key) => `https://base-mainnet.g.alchemy.com/v2/${key}`, key: secret("ALCHEMY_API_KEY") },
+    { name: "infura", url: (key) => `https://base-mainnet.infura.io/v3/${key}`, key: secret("INFURA_TOKEN") }
+  ],
+  cases: baseCases
+})
+
+await record({
+  network: "Ethereum",
+  fixtures: new URL("../test/fixtures/", import.meta.url),
+  providers: [drpc("eth")],
+  cases: [
+    { name: "chainId", method: "eth_chainId", params: [] },
+    { name: "traceTransaction", method: "debug_traceTransaction", params: [UNWRAP, CALL_TRACER] }
+  ]
+})
+
+await record({
+  network: "Base",
+  fixtures: new URL("../test/fixtures/base/", import.meta.url),
+  providers: [drpc("base")],
+  cases: [
+    { name: "chainId", method: "eth_chainId", params: [] },
+    { name: "blockNumber", method: "eth_blockNumber", params: [] },
+    { name: "traceBlockByNumber", method: "debug_traceBlockByNumber", params: [hex(BASE_BLOCK), CALL_TRACER] }
+  ]
 })

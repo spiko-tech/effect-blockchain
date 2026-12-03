@@ -1,0 +1,14 @@
+{
+  "provider": "alchemy",
+  "network": "Ethereum",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "eth_getTransactionCount",
+    "params": [
+      "0xc94c243f8fb37223f3eb2f7961f7072602a51b8b",
+      "0x19514e1"
+    ]
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"result\":\"0x50510\",\"jsonrpc\":\"2.0\"}\n"
+}
