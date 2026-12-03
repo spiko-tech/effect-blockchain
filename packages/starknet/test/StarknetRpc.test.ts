@@ -16,6 +16,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
+import * as RpcMethods from "../src/internal/rpcMethods.ts"
 
 type Reply = { readonly result: Schema.Json } | { readonly error: { code: number; message: string } } | Response
 type Node = Record<
@@ -103,7 +104,10 @@ describe("StarknetRpc", () => {
             transaction_hash: TX,
             block_number: 10,
             block_hash: baseEvent.block_hash,
+            actual_fee: { amount: "0x2a", unit: "FRI" },
+            execution_status: "REVERTED",
             finality_status: "ACCEPTED_ON_L2",
+            revert_reason: "out of gas",
             events: [{ from_address: TOKEN, keys: ["0x1"], data: [] }]
           }
         })
@@ -121,10 +125,29 @@ describe("StarknetRpc", () => {
           transactionHash: TX,
           blockNumber: BigInt(10),
           blockHash: baseEvent.block_hash,
-          events: [{ fromAddress: TOKEN, keys: ["0x" + "0".repeat(63) + "1"], data: [] }]
+          actualFee: { amount: BigInt(42), unit: "FRI" },
+          executionStatus: "REVERTED",
+          events: [{ fromAddress: TOKEN, keys: ["0x" + "0".repeat(63) + "1"], data: [] }],
+          // every field the library does not type, as the node returned it
+          raw: { finality_status: "ACCEPTED_ON_L2", revert_reason: "out of gas" }
         })
       })
     )
+  })
+
+  it("a receipt encodes back to the fields the node returned", () => {
+    const raw = {
+      transaction_hash: TX,
+      block_number: 10,
+      block_hash: baseEvent.block_hash,
+      actual_fee: { amount: "0x2a", unit: "WEI" },
+      execution_status: "SUCCEEDED",
+      type: "INVOKE",
+      messages_sent: [],
+      events: [{ from_address: TOKEN, keys: [baseEvent.block_hash], data: [] }]
+    }
+    const { result } = RpcMethods.getTransactionReceipt
+    expect(Schema.encodeSync(result)(Schema.decodeUnknownSync(result)(raw))).toStrictEqual(raw)
   })
 
   it.effect("getTransactionStatus decodes the status and falls back past an endpoint without the transaction", () => {

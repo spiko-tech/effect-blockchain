@@ -141,7 +141,8 @@ export interface StarknetEventsPage {
 }
 
 /**
- * The part of a confirmed transaction receipt an indexer needs. `events` are in emission order.
+ * A confirmed transaction receipt. `actualFee` is in wei (ETH) or in fri (10^-18 STRK, every V3 transaction), `events`
+ * are in emission order, and `raw` holds every other field under its JSON-RPC name, as the node returned it.
  *
  * @since 0.1.0
  * @category models
@@ -150,7 +151,10 @@ export interface StarknetTransactionReceipt {
   readonly transactionHash: StarknetTransactionHash
   readonly blockNumber: bigint
   readonly blockHash: string
+  readonly actualFee: { readonly amount: bigint; readonly unit: "WEI" | "FRI" }
+  readonly executionStatus: "SUCCEEDED" | "REVERTED"
   readonly events: ReadonlyArray<Pick<StarknetEvent, "fromAddress" | "keys" | "data">>
+  readonly raw: { readonly [field: string]: Schema.Json }
 }
 
 /**

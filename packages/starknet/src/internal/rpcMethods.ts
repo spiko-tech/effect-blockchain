@@ -114,24 +114,6 @@ export const getTransactionStatus = JsonRpc.method({
   )
 })
 
-/** @internal */
-export const getTransactionReceipt = JsonRpc.method({
-  name: "starknet_getTransactionReceipt",
-  params: Schema.Struct({ transaction_hash: StarknetTransactionHash }),
-  // a pre-confirmed receipt has no block hash and does not decode
-  result: Schema.Struct({
-    transactionHash: StarknetTransactionHash,
-    blockNumber: JsonRpc.BigIntFromInt,
-    blockHash: PaddedFelt,
-    events: Schema.Array(
-      Schema.Struct({ fromAddress: StarknetAddress, keys: Schema.Array(PaddedFelt), data: Schema.Array(PaddedFelt) })
-        .pipe(Schema.encodeKeys({ fromAddress: "from_address" }))
-    )
-  }).pipe(
-    Schema.encodeKeys({ transactionHash: "transaction_hash", blockNumber: "block_number", blockHash: "block_hash" })
-  )
-})
-
 // a felt holding an integer: a nonce, an amount of gas, a price
 const BigIntFromFelt = Schema.String.check(Schema.isPattern(/^0x[0-9a-fA-F]{1,64}$/)).pipe(
   Schema.decodeTo(
@@ -139,6 +121,68 @@ const BigIntFromFelt = Schema.String.check(Schema.isPattern(/^0x[0-9a-fA-F]{1,64
     SchemaTransformation.transform({ decode: BigInt, encode: (value) => `0x${value.toString(16)}` })
   )
 )
+
+const ActualFee = Schema.Struct({ amount: BigIntFromFelt, unit: Schema.Literals(["WEI", "FRI"]) })
+
+const ExecutionStatus = Schema.Literals(["SUCCEEDED", "REVERTED"])
+
+const ReceiptEvents = Schema.Array(
+  Schema.Struct({ fromAddress: StarknetAddress, keys: Schema.Array(PaddedFelt), data: Schema.Array(PaddedFelt) })
+    .pipe(Schema.encodeKeys({ fromAddress: "from_address" }))
+)
+
+const Raw = Schema.Record(Schema.String, Schema.Json)
+
+/** @internal */
+export const getTransactionReceipt = JsonRpc.method({
+  name: "starknet_getTransactionReceipt",
+  params: Schema.Struct({ transaction_hash: StarknetTransactionHash }),
+  // a pre-confirmed receipt has no block hash and does not decode. `StructWithRest` takes no key renaming: the typed
+  // fields are split from the others first, then decoded
+  result: Schema.StructWithRest(
+    Schema.Struct({
+      transaction_hash: Schema.toEncoded(StarknetTransactionHash),
+      block_number: Schema.toEncoded(JsonRpc.BigIntFromInt),
+      block_hash: Felt,
+      actual_fee: Schema.toEncoded(ActualFee),
+      execution_status: ExecutionStatus,
+      events: Schema.toEncoded(ReceiptEvents)
+    }),
+    [Raw]
+  ).pipe(
+    Schema.decodeTo(
+      Schema.Struct({
+        transactionHash: StarknetTransactionHash,
+        blockNumber: JsonRpc.BigIntFromInt,
+        blockHash: PaddedFelt,
+        actualFee: ActualFee,
+        executionStatus: ExecutionStatus,
+        events: ReceiptEvents,
+        raw: Raw
+      }),
+      SchemaTransformation.transform({
+        decode: ({ actual_fee, block_hash, block_number, events, execution_status, transaction_hash, ...raw }) => ({
+          transactionHash: transaction_hash,
+          blockNumber: block_number,
+          blockHash: block_hash,
+          actualFee: actual_fee,
+          executionStatus: execution_status,
+          events,
+          raw
+        }),
+        encode: ({ actualFee, blockHash, blockNumber, events, executionStatus, raw, transactionHash }) => ({
+          ...raw,
+          transaction_hash: transactionHash,
+          block_number: blockNumber,
+          block_hash: blockHash,
+          actual_fee: actualFee,
+          execution_status: executionStatus,
+          events
+        })
+      })
+    )
+  )
+})
 
 const BlockTag = Schema.Literals(["latest", "pre_confirmed"])
 

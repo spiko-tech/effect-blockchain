@@ -1,6 +1,6 @@
 /**
- * Reads the events of a contract and the STRK balance of an address, in fri, over confirmed blocks, on top of
- * {@link StarknetRpc}, once or as a stream following the confirmed head. The stream options are described in
+ * Reads the events of a contract and the STRK balance and movements of an address, in fri, over confirmed blocks, on
+ * top of {@link StarknetRpc}, once or as a stream following the confirmed head. The stream options are described in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
  *
  * An event range is split into ranges of at most `maxBlockRange` blocks, each paged with `starknet_getEvents`. A page
@@ -53,12 +53,15 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
-import type { StarknetAddress } from "./StarknetAddress.ts"
+import * as NativeMovements from "./internal/nativeMovements.ts"
+import { StarknetAddress } from "./StarknetAddress.ts"
 import type { StarknetEvent } from "./StarknetEvent.ts"
 import * as StarknetNetwork from "./StarknetNetwork.ts"
 import type { StarknetEventsCursor, StarknetEventsFilter } from "./StarknetRpc.ts"
 import { StarknetRpc, StarknetRpcError } from "./StarknetRpc.ts"
+import type { StarknetTransactionHash } from "./StarknetTransactionHash.ts"
 
 /**
  * A {@link StarknetIndexer} `fetchEvents` filter: a `starknet_getEvents` filter without its paging fields, over the
@@ -138,6 +141,63 @@ export interface StarknetIndexerNativeBalanceOptions {
 }
 
 /**
+ * One STRK `Transfer` of a transaction, in fri.
+ *
+ * @since 0.8.0
+ * @category models
+ */
+export interface StarknetNativeTransfer {
+  readonly from: StarknetAddress
+  readonly to: StarknetAddress
+  readonly value: bigint
+}
+
+/**
+ * What one transaction moved of the STRK of an address, in fri, returned by
+ * {@link StarknetIndexer.Service.fetchNativeMovements}. `transfers` lists the transfers from or to the address in
+ * execution order, without the fee transfer: `valueIn` and `valueOut` are its sums, and `fee` is what the address
+ * paid for the transaction, 0 when another account paid. A `failed` transaction reverted: it only pays its fee.
+ *
+ * @since 0.8.0
+ * @category models
+ */
+export interface StarknetNativeMovement {
+  readonly transactionHash: StarknetTransactionHash
+  readonly block: bigint
+  readonly valueIn: bigint
+  readonly valueOut: bigint
+  readonly fee: bigint
+  readonly failed: boolean
+  readonly transfers: ReadonlyArray<StarknetNativeTransfer>
+}
+
+/**
+ * The movements read for `address` over `[fromBlock, toBlock]` do not add up to the change of its STRK balance:
+ * `expected` is the balance at `toBlock` minus the balance at `fromBlock - 1`, `actual` the sum of `valueIn - valueOut
+ * - fee` over the movements. Nothing read for this range can be trusted.
+ *
+ * @since 0.8.0
+ * @category errors
+ */
+export class StarknetNativeMovementsMismatch
+  extends Schema.TaggedError<StarknetNativeMovementsMismatch>()("StarknetNativeMovementsMismatch", {
+    address: StarknetAddress,
+    fromBlock: Schema.BigInt,
+    toBlock: Schema.BigInt,
+    expected: Schema.BigInt,
+    actual: Schema.BigInt
+  })
+{
+  /**
+   * @since 0.8.0
+   */
+  override get message(): string {
+    return `the native movements of ${this.address} over [${this.fromBlock}, ${this.toBlock}] add up to ${this.actual}` +
+      `, its balance changed by ${this.expected}`
+  }
+}
+
+/**
  * @since 0.1.0
  * @category services
  */
@@ -188,6 +248,32 @@ export class StarknetIndexer extends Context.Service<StarknetIndexer, {
       readonly retry?: Schedule.Schedule<unknown, StarknetRpcError> | undefined
     }
   ) => Effect.Effect<ReadonlyArray<bigint>, StarknetRpcError>
+  /**
+   * One record per transaction that moved STRK from or to `address` or made it pay a fee in `[fromBlock, toBlock]`,
+   * ordered by block, then by position in the block. `fromBlock > toBlock` returns no record. Reads the STRK `Transfer`
+   * events with `address` as sender, then as recipient, and the receipt of each of their transactions for its transfers,
+   * fee and execution status. Each range of at most `maxBlockRange` blocks is checked against the change of the STRK
+   * balance of `address`, and fails with {@link StarknetNativeMovementsMismatch} when they differ.
+   *
+   * Costs two `fetchEvents` over the range, one `starknet_getTransactionReceipt` per record, one `starknet_call` per
+   * range plus one, and one `starknet_getBlockWithTxHashes` per block holding several records when the node returns no
+   * `transaction_index` (before RPC 0.10). `retry` works as in {@link fetchNativeBalance}.
+   *
+   * Blind spots: the STRK token only emits `from` and `to` as event keys since mainnet block 8987786 and Sepolia block
+   * 7987930. A node cannot filter the earlier events by address, so the movements before those blocks are not read
+   * and their range fails the check, unless they add up to zero. A fee paid in ETH (before V3) is not STRK: it is not
+   * counted.
+   *
+   * @since 0.8.0
+   */
+  readonly fetchNativeMovements: (
+    options: {
+      readonly address: StarknetAddress
+      readonly fromBlock: bigint
+      readonly toBlock: bigint
+      readonly retry?: Schedule.Schedule<unknown, StarknetRpcError> | undefined
+    }
+  ) => Effect.Effect<ReadonlyArray<StarknetNativeMovement>, StarknetRpcError | StarknetNativeMovementsMismatch>
   /**
    * The STRK balance of `address` at `fromBlock`, `fromBlock + step`, `fromBlock + 2 * step`... one sample per step
    * even when unchanged, following the confirmed head.
@@ -251,17 +337,19 @@ export const layer = (options: {
         Effect.map((head) => Confirmations.lastConfirmedBlock(head, confirmations)),
         Effect.withSpan("StarknetIndexer.lastConfirmedBlock")
       )
+      // `[fromBlock, toBlock]` in ranges of at most `maxBlockRange` blocks
+      const rangesOf = (fromBlock: bigint, toBlock: bigint) =>
+        fromBlock > toBlock ? [] : Arr.makeBy(Number((toBlock - fromBlock) / size) + 1, (i) => {
+          const start = fromBlock + BigInt(i) * size
+          return { fromBlock: start, toBlock: BigInt_.min(start + size - BigInt(1), toBlock) }
+        })
       const fetchEvents = Effect.fn("StarknetIndexer.fetchEvents")((
         filter: StarknetIndexerFilter,
         { retry }: { readonly retry?: Schedule.Schedule<unknown, StarknetRpcError> | undefined } = {}
       ) =>
         Effect.forEach(
-          filter.fromBlock > filter.toBlock ? [] : Arr.makeBy(
-            Number((filter.toBlock - filter.fromBlock) / size) + 1,
-            (i) => filter.fromBlock + BigInt(i) * size
-          ),
-          (fromBlock) => {
-            const toBlock = BigInt_.min(fromBlock + size - BigInt(1), filter.toBlock)
+          rangesOf(filter.fromBlock, filter.toBlock),
+          ({ fromBlock, toBlock }) => {
             const range = { ...filter, fromBlock, toBlock, chunkSize: options.chunkSize }
             // a cursor page has no fallback: when it fails, the range restarts once from its first page
             return Stream.paginate(
@@ -332,11 +420,61 @@ export const layer = (options: {
           readonly block: bigint
         }) => Effect.map(fetchNativeBalances({ address, blocks: [block], retry }), (balances) => balances[0])
       )
+      const fetchNativeMovements = Effect.fn("StarknetIndexer.fetchNativeMovements")(
+        function*({ address, fromBlock, retry, toBlock }: {
+          readonly address: StarknetAddress
+          readonly fromBlock: bigint
+          readonly toBlock: bigint
+          readonly retry?: Schedule.Schedule<unknown, StarknetRpcError> | undefined
+        }) {
+          const token = StarknetNetwork.STRK_TOKEN_ADDRESS
+          const ranges = rangesOf(fromBlock, toBlock)
+          if (ranges.length === 0) return []
+          const ends = ranges.map((range) => range.toBlock)
+          // no block precedes block 0: the balance before it is 0
+          const first = fromBlock === BigInt(0)
+          const read = yield* fetchNativeBalances({
+            address,
+            blocks: first ? ends : [fromBlock - BigInt(1), ...ends],
+            retry
+          })
+          const balances = first ? [BigInt(0), ...read] : read
+          const movements = yield* Effect.forEach(ranges, (range, index) =>
+            Effect.gen(function*() {
+              const events = yield* Effect.forEach(
+                [[[NativeMovements.TRANSFER], [address]], [[NativeMovements.TRANSFER], [], [address]]],
+                (keys) => fetchEvents({ address: token, ...range, keys }, { retry })
+              )
+              const transactions = NativeMovements.transactionsOf(token, address, Arr.flatten(events))
+              const blocks = yield* Effect.forEach(
+                NativeMovements.blocksToRead(transactions),
+                (blockNumber) => retrying(rpc.getBlockWithTxHashes({ blockNumber }), retry)
+              )
+              const movements = yield* Effect.forEach(
+                NativeMovements.inChainOrder(transactions, blocks),
+                ({ transactionHash }) =>
+                  retrying(rpc.getTransactionReceipt({ transactionHash }), retry).pipe(
+                    Effect.map((receipt) => NativeMovements.movementOf(token, address, receipt))
+                  )
+              )
+              const expected = balances[index + 1] - balances[index]
+              const actual = movements.reduce(
+                (total, movement) => total + movement.valueIn - movement.valueOut - movement.fee,
+                BigInt(0)
+              )
+              return expected === actual
+                ? movements
+                : yield* new StarknetNativeMovementsMismatch({ address, ...range, expected, actual })
+            }))
+          return Arr.flatten(movements)
+        }
+      )
       return StarknetIndexer.of({
         lastConfirmedBlock,
         fetchEvents,
         fetchNativeBalance,
         fetchNativeBalances,
+        fetchNativeMovements,
         streamNativeBalance: (
           { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
         ) => {

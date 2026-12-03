@@ -1,0 +1,13 @@
+{
+  "provider": "alchemy",
+  "network": "Starknet",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "starknet_getTransactionReceipt",
+    "params": {
+      "transaction_hash": "0x067d3fae8beea31d89ba90d4397a1d3aba7bd05e4aa1446d471eebe7d5fd16f1"
+    }
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"actual_fee\":{\"amount\":\"0x6e53dae1296e80\",\"unit\":\"FRI\"},\"block_hash\":\"0xf3ddaa7988bf88b49cbd76c8497a5ba21779923f1fb5279a78e5bc3eef3236\",\"block_number\":17000034,\"events\":[{\"data\":[\"0x10e76033d76000\",\"0x0\"],\"from_address\":\"0x49d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7\",\"keys\":[\"0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9\",\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\",\"0x4a90294e2bf7e17295685f157d2d722124273fd51fa58cca1e52210e65196d2\"]},{\"data\":[\"0x1\",\"0x1\",\"0x1\"],\"from_address\":\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\",\"keys\":[\"0x1dcde06aabdbca2f80aa51392b345d7549d7757aa855f7e37f5d335ac8243b1\",\"0x67d3fae8beea31d89ba90d4397a1d3aba7bd05e4aa1446d471eebe7d5fd16f1\"]},{\"data\":[\"0x6e53dae1296e80\",\"0x0\"],\"from_address\":\"0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d\",\"keys\":[\"0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9\",\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\",\"0x1176a1bd84444c89232ec27754698e5d2e7e1a7f1539f12027f28b23ec9f3d8\"]}],\"execution_resources\":{\"l1_data_gas\":320,\"l1_gas\":0,\"l2_gas\":1642880},\"execution_status\":\"SUCCEEDED\",\"finality_status\":\"ACCEPTED_ON_L1\",\"messages_sent\":[],\"transaction_hash\":\"0x67d3fae8beea31d89ba90d4397a1d3aba7bd05e4aa1446d471eebe7d5fd16f1\",\"type\":\"INVOKE\"}}"
+}
