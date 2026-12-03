@@ -89,6 +89,7 @@ const setup = (
       getBlockReceipts: () => Effect.die("unused"),
       traceTransaction: () => Effect.die("unused"),
       traceBlockByNumber: () => Effect.die("unused"),
+      getCode: () => Effect.die("unused"),
       getBalance: () => Effect.die("unused"),
       getLogs: () => Effect.die("unused"),
       getTransactionByHash: () => Effect.sync(() => node.current.transaction ?? null),

@@ -426,6 +426,29 @@ describe("EvmRpc.getBalance", () => {
   })
 })
 
+describe("EvmRpc.getCode", () => {
+  const address = EvmAddress.make("0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae")
+
+  it.effect("sends the address and the block as a hex quantity, on an endpoint that reached the block", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const { calls, run } = setup({
+      a: { eth_blockNumber: head(5) },
+      b: {
+        eth_blockNumber: head(20),
+        eth_getCode: (p) => {
+          params = p
+          return { result: "0x6000" }
+        }
+      }
+    })
+    return run((rpc) => rpc.getCode({ address, blockNumber: BigInt(10) })).pipe(Effect.map((code) => {
+      expect(params).toStrictEqual([address, "0xa"])
+      expect(code).toBe("0x6000")
+      expect(calls.at(-1)).toBe("b:eth_getCode")
+    }))
+  })
+})
+
 describe("EvmRpc.getBlockByNumber", () => {
   const rawBlock = (number: string) => ({
     number,

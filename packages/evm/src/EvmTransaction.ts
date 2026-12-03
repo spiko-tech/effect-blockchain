@@ -42,10 +42,11 @@ export const EvmTransaction = Schema.StructWithRest(
 export type EvmTransaction = typeof EvmTransaction.Type
 
 /**
- * The receipt of a transaction included in a block. `status` is 1 for a success and 0 for a revert, and
- * `effectiveGasPrice` is in wei per gas. A receipt older than the Byzantium fork has no `status` and does not decode.
- * `l1Fee` is the OP Stack fee for L1 data in wei, `blobGasUsed` and `blobGasPrice` are set on blob transactions
- * (EIP-4844). Every other field is kept as the node returned it.
+ * The receipt of a transaction included in a block. `status` is 1 for a success and 0 for a revert,
+ * `effectiveGasPrice` is in wei per gas, and `contractAddress` is the contract a creation deployed. A receipt older
+ * than the Byzantium fork has no `status` and does not decode. `l1Fee` is the OP Stack fee for L1 data in wei,
+ * `blobGasUsed` and `blobGasPrice` are set on blob transactions (EIP-4844). Every other field is kept as the node
+ * returned it.
  *
  * @since 0.3.0
  * @category schemas
@@ -58,6 +59,7 @@ export const EvmTransactionReceipt = Schema.StructWithRest(
     blockHash: EvmHexData,
     from: EvmAddress,
     to: Schema.NullOr(EvmAddress),
+    contractAddress: Schema.optionalKey(Schema.NullOr(EvmAddress)),
     status: IntFromHex.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
     gasUsed: QuantityFromHex,
     effectiveGasPrice: QuantityFromHex,

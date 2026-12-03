@@ -166,6 +166,17 @@ export class EvmRpc extends Context.Service<EvmRpc, {
     readonly blockNumber: bigint
   }) => Effect.Effect<bigint, EvmRpcError>
   /**
+   * `eth_getCode`: the code of `address` at the end of `blockNumber`, `0x` for an address without code, only answered
+   * by an endpoint whose head has reached `blockNumber`. An account delegating to a contract
+   * ([EIP-7702](https://eips.ethereum.org/EIPS/eip-7702)) has the code `0xef0100` followed by the contract address.
+   *
+   * @since 0.8.0
+   */
+  readonly getCode: (options: {
+    readonly address: EvmAddress
+    readonly blockNumber: bigint
+  }) => Effect.Effect<EvmHexData, EvmRpcError>
+  /**
    * `eth_getLogs`, only answered by an endpoint whose head has reached `toBlock`. Logs are returned in chain order:
    * sorted by block then log index. A removed, pending or out-of-filter log fails with `InvalidResponse`. An empty
    * range returns `[]`.
@@ -449,6 +460,7 @@ export const layer = (options: {
           rpc.withFallback((endpoint) => getBlockReceiptsOn(endpoint, blockNumber)),
         getBalance: ({ address, blockNumber }) =>
           callAtBlock(RpcMethods.getBalance, [address, blockNumber], blockNumber),
+        getCode: ({ address, blockNumber }) => callAtBlock(RpcMethods.getCode, [address, blockNumber], blockNumber),
         getLogs: (filter) =>
           filter.fromBlock > filter.toBlock
             ? Effect.succeed([])
