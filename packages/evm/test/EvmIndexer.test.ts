@@ -244,6 +244,7 @@ const fakeRpc = (
       getBlockReceipts: () => Effect.die("unused"),
       traceTransaction: () => Effect.die("unused"),
       traceBlockByNumber: () => Effect.die("unused"),
+      getCode: () => Effect.die("unused"),
       getTransactionByHash: () => Effect.die("unused"),
       getTransactionReceipt: () => Effect.die("unused"),
       sendRawTransaction: () => Effect.die("unused"),

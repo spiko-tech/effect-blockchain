@@ -54,6 +54,13 @@ export const getBalance = JsonRpc.method({
 })
 
 /** @internal */
+export const getCode = JsonRpc.method({
+  name: "eth_getCode",
+  params: Schema.Tuple([EvmAddress, QuantityFromHex]),
+  result: EvmHexData
+})
+
+/** @internal */
 export const getLogs = JsonRpc.method({
   name: "eth_getLogs",
   params: Schema.Tuple([

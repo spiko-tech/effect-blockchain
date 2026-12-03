@@ -1,6 +1,6 @@
 /**
- * Reads the logs of a set of contracts and the native balance of an address over confirmed blocks, on top of
- * {@link EvmRpc.EvmRpc}, once or as a stream following the confirmed head. The stream options are described in
+ * Reads the logs of a set of contracts, and the native balance and movements of an address, over confirmed blocks, on
+ * top of {@link EvmRpc.EvmRpc}, once or as a stream following the confirmed head. The stream options are described in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
  *
  * A log range is split into ranges of at most `maxBlockRange` blocks, with one `eth_getLogs` each. A range failing
@@ -52,11 +52,15 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
-import type { EvmAddress } from "./EvmAddress.ts"
+import { EvmAddress } from "./EvmAddress.ts"
 import type { EvmLog } from "./EvmLog.ts"
 import * as EvmNetwork from "./EvmNetwork.ts"
 import * as EvmRpc from "./EvmRpc.ts"
+import type { EvmCallFrame } from "./EvmTrace.ts"
+import type { EvmTransactionHash } from "./EvmTransactionHash.ts"
+import * as NativeMovements from "./internal/nativeMovements.ts"
 
 /**
  * A {@link EvmIndexer} `fetchLogs` filter: an `eth_getLogs` filter over the inclusive block range
@@ -127,6 +131,77 @@ export interface EvmIndexerNativeBalanceOptions {
 }
 
 /**
+ * One transfer of native coin of a transaction, in wei. `internal` is `false` for the value of the transaction itself
+ * and `true` for a value moved by a contract call.
+ *
+ * @since 0.8.0
+ * @category models
+ */
+export interface EvmNativeTransfer {
+  readonly from: EvmAddress
+  readonly to: EvmAddress
+  readonly value: bigint
+  readonly internal: boolean
+}
+
+/**
+ * What one transaction moved of the native coin of an address, in wei, returned by
+ * {@link EvmIndexer.Service.fetchNativeMovements}. `transfers` lists the transfers from or to the address in
+ * execution order: `valueIn` and `valueOut` are its sums, and `fee` is what the address paid for the transaction, 0
+ * when another account sent it. A `failed` transaction reverted: it only pays its fee.
+ *
+ * @since 0.8.0
+ * @category models
+ */
+export interface EvmNativeMovement {
+  readonly transactionHash: EvmTransactionHash
+  readonly block: bigint
+  readonly transactionIndex: number
+  readonly valueIn: bigint
+  readonly valueOut: bigint
+  readonly fee: bigint
+  readonly failed: boolean
+  readonly transfers: ReadonlyArray<EvmNativeTransfer>
+}
+
+/**
+ * The movements read for `address` over `[fromBlock, toBlock]` do not add up to the change of its balance: `expected`
+ * is the balance at `toBlock` minus the balance at `fromBlock - 1`, `actual` the sum of `valueIn - valueOut - fee`
+ * over the movements. Nothing read for this range can be trusted.
+ *
+ * @since 0.8.0
+ * @category errors
+ */
+export class EvmNativeMovementsMismatch
+  extends Schema.TaggedError<EvmNativeMovementsMismatch>()("EvmNativeMovementsMismatch", {
+    address: EvmAddress,
+    fromBlock: Schema.BigInt,
+    toBlock: Schema.BigInt,
+    expected: Schema.BigInt,
+    actual: Schema.BigInt
+  })
+{
+  /**
+   * @since 0.8.0
+   */
+  override get message(): string {
+    return `the native movements of ${this.address} over [${this.fromBlock}, ${this.toBlock}] add up to ${this.actual}` +
+      `, its balance changed by ${this.expected}`
+  }
+}
+
+/**
+ * Lists the transfers of native coin from or to `address` in the call tree of `frame`, in execution order. Only a
+ * `CALL`, `CREATE` or `CREATE2` frame with a value moves it, and a frame with an `error` is skipped with every call
+ * under it.
+ *
+ * @since 0.8.0
+ * @category native movements
+ */
+export const nativeTransfersOf = (address: EvmAddress, frame: EvmCallFrame): Array<EvmNativeTransfer> =>
+  NativeMovements.transfersOf(address, frame)
+
+/**
  * @since 0.1.0
  * @category services
  */
@@ -177,6 +252,39 @@ export class EvmIndexer extends Context.Service<EvmIndexer, {
       readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined
     }
   ) => Effect.Effect<ReadonlyArray<bigint>, EvmRpc.EvmRpcError>
+  /**
+   * One record per transaction that moved native coin from or to `address` or made it pay a fee in
+   * `[fromBlock, toBlock]`, ordered by block, then by position in the block. `fromBlock > toBlock` returns no record.
+   * Finds the blocks that changed the balance or the transaction count of `address`, by bisection for an address
+   * without code and by reading the balance at every block for an address with code, then reads the transactions and
+   * the receipts of each of them, and its call traces when they do not explain its balance change. Each range of at
+   * most `maxBlockRange` blocks is checked against the change of the balance of `address`, and fails with
+   * {@link EvmNativeMovementsMismatch} when they differ.
+   *
+   * Costs one `eth_getBalance`, one `eth_getTransactionCount` and one `eth_getCode` per range plus one of each, and
+   * nothing more for a range without a change. A changed block costs one `eth_getBlockByNumber`, one
+   * `eth_getBlockReceipts` and, for internal transfers, one `debug_traceBlockByNumber`. Finding it costs two requests
+   * per halving of the range for an address without code, and one `eth_getBalance` per block of the range for an
+   * address with code. `retry` works as in {@link fetchNativeBalance}.
+   *
+   * The state reads need the range to be within the state history of an endpoint (near the head, or an archive
+   * endpoint), else they fail as {@link EvmRpc.EvmRpc.Service.getBalance} does, and internal transfers need an endpoint
+   * serving the `debug` namespace, else the call fails with `Rejected`.
+   *
+   * Blind spots: on an address with code, a block whose transfers in and out are equal is not read. A balance change
+   * without a transaction is not a movement and its range fails the check: a validator withdrawal, the fees credited
+   * to a block producer, a `SELFDESTRUCT` credit, and a fee `EvmTransaction.totalFee` does not count.
+   *
+   * @since 0.8.0
+   */
+  readonly fetchNativeMovements: (
+    options: {
+      readonly address: EvmAddress
+      readonly fromBlock: bigint
+      readonly toBlock: bigint
+      readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined
+    }
+  ) => Effect.Effect<ReadonlyArray<EvmNativeMovement>, EvmRpc.EvmRpcError | EvmNativeMovementsMismatch>
   /**
    * The native balance of `address` at `fromBlock`, `fromBlock + step`, ... (a sample at every step, changed or not),
    * each read once its block is confirmed, following the confirmed head.
@@ -309,9 +417,79 @@ export const layer = (options: {
           }
         ) => Effect.map(fetchNativeBalances({ address, blocks: [block], retry }), (balances) => balances[0])
       )
+      const fetchNativeMovements = Effect.fn("EvmIndexer.fetchNativeMovements")(
+        function*({ address, fromBlock, retry, toBlock }: {
+          readonly address: EvmAddress
+          readonly fromBlock: bigint
+          readonly toBlock: bigint
+          readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined
+        }) {
+          if (fromBlock > toBlock) return []
+          const one = BigInt(1)
+          const stateAt = (block: bigint) =>
+            Effect.all({
+              balance: retrying(rpc.getBalance({ address, blockNumber: block }), retry),
+              transactionCount: retrying(rpc.getTransactionCount({ address, blockNumber: block }), retry)
+            }).pipe(Effect.map((state) => ({ block, ...state })))
+          const boundaryAt = (block: bigint) =>
+            Effect.all({
+              state: stateAt(block),
+              // an account delegating to a contract (EIP-7702) has code and moves value as a contract does
+              hasCode: Effect.map(retrying(rpc.getCode({ address, blockNumber: block }), retry), (code) =>
+                code.length > 2)
+            })
+          const ranges = Arr.makeBy(Number((toBlock - fromBlock) / size) + 1, (i) => ({
+            fromBlock: fromBlock + BigInt(i) * size,
+            toBlock: BigInt_.min(fromBlock + BigInt(i + 1) * size - one, toBlock)
+          }))
+          // block 0 holds no transaction: a range starting there is measured from its end
+          const start = BigInt_.max(fromBlock - one, BigInt(0))
+          const boundaries = yield* Effect.forEach([
+            start,
+            ...ranges.map((range) =>
+              range.toBlock
+            )
+          ], boundaryAt)
+          const movementsOfBlock = Effect.fnUntraced(function*({ block, change }: NativeMovements.BlockChange) {
+            const full = yield* retrying(rpc.getBlockByNumber({ blockNumber: block, fullTransactions: true }), retry)
+            const receipts = yield* retrying(rpc.getBlockReceipts({ blockNumber: block }), retry)
+            const movements = NativeMovements.movementsOf(address, full, receipts)
+            if (NativeMovements.netOf(movements) === change) return movements
+            const traces = yield* retrying(rpc.traceBlockByNumber({ blockNumber: block }), retry)
+            return NativeMovements.movementsOf(address, full, receipts, traces)
+          })
+          const movements = yield* Effect.forEach(
+            ranges,
+            Effect.fnUntraced(function*(range, index) {
+              const before = boundaries[index]
+              const after = boundaries[index + 1]
+              const first = before.state.block + one
+              const changes = before.hasCode || after.hasCode
+                ? NativeMovements.balanceChanges(before.state.block, [
+                  before.state.balance,
+                  ...(yield* fetchNativeBalances({
+                    address,
+                    blocks: Arr.makeBy(Number(range.toBlock - first), (i) => first + BigInt(i)),
+                    retry
+                  })),
+                  after.state.balance
+                ])
+                : yield* NativeMovements.changedBlocks(before.state, after.state, stateAt)
+              const movements = Arr.flatten(yield* Effect.forEach(changes, movementsOfBlock))
+              const expected = after.state.balance - before.state.balance
+              const actual = NativeMovements.netOf(movements)
+              return expected === actual
+                ? movements
+                : yield* new EvmNativeMovementsMismatch({ address, ...range, expected, actual })
+            })
+          )
+          return Arr.flatten(movements)
+        }
+      )
       return EvmIndexer.of({
         lastConfirmedBlock,
         fetchLogs,
+        fetchNativeMovements,
         streamLogs: ({ filter, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, toBlock }) => {
           if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
           return paginate(fromBlock, retry, (position) =>

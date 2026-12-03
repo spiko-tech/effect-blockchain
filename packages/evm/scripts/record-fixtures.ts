@@ -92,7 +92,11 @@ const baseCases: ReadonlyArray<Case> = [
   { name: "getBlockByNumber-full", method: "eth_getBlockByNumber", params: [hex(BASE_BLOCK), true] },
   { name: "getBlockReceipts", method: "eth_getBlockReceipts", params: [hex(BASE_BLOCK)] },
   { name: "getBalance-before", method: "eth_getBalance", params: [BASE_SENDER, hex(BASE_BLOCK - 1)] },
-  { name: "getBalance-after", method: "eth_getBalance", params: [BASE_SENDER, hex(BASE_BLOCK)] }
+  { name: "getBalance-after", method: "eth_getBalance", params: [BASE_SENDER, hex(BASE_BLOCK)] },
+  { name: "getTransactionCount-before", method: "eth_getTransactionCount", params: [BASE_SENDER, hex(BASE_BLOCK - 1)] },
+  { name: "getTransactionCount-after", method: "eth_getTransactionCount", params: [BASE_SENDER, hex(BASE_BLOCK)] },
+  { name: "getCode-before", method: "eth_getCode", params: [BASE_SENDER, hex(BASE_BLOCK - 1)] },
+  { name: "getCode-after", method: "eth_getCode", params: [BASE_SENDER, hex(BASE_BLOCK)] }
 ]
 
 // a keyless public node with the `debug` namespace
