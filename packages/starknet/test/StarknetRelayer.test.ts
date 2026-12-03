@@ -70,7 +70,10 @@ const setup = (initial: Node, options?: Parameters<typeof StarknetRelayer.layer>
               transactionHash,
               blockNumber: BigInt(node.current.block),
               blockHash: "0x" + "ab".repeat(32),
-              events: []
+              actualFee: { amount: BigInt(0), unit: "FRI" },
+              executionStatus: "SUCCEEDED",
+              events: [],
+              raw: {}
             })
         )
     })
@@ -284,7 +287,15 @@ describe("StarknetRelayer sending", () => {
               blockNumber: Effect.succeed(BigInt(101)),
               getTransactionStatus: () => Effect.succeed({ finalityStatus: "ACCEPTED_ON_L2" }),
               getTransactionReceipt: ({ transactionHash }) =>
-                Effect.succeed({ transactionHash, blockNumber: BigInt(100), blockHash: "0x1", events: [] })
+                Effect.succeed({
+                  transactionHash,
+                  blockNumber: BigInt(100),
+                  blockHash: "0x1",
+                  actualFee: { amount: BigInt(0), unit: "FRI" },
+                  executionStatus: "SUCCEEDED",
+                  events: [],
+                  raw: {}
+                })
             })
           ),
           Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ STARKNET_CONFIRMATIONS: "2" })))

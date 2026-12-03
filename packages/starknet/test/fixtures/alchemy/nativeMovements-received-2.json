@@ -1,0 +1,31 @@
+{
+  "provider": "alchemy",
+  "network": "Starknet",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "starknet_getEvents",
+    "params": {
+      "filter": {
+        "address": "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+        "from_block": {
+          "block_number": 17000040
+        },
+        "to_block": {
+          "block_number": 17000060
+        },
+        "keys": [
+          [
+            "0x0099cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9"
+          ],
+          [],
+          [
+            "0x07ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942"
+          ]
+        ],
+        "chunk_size": 1000
+      }
+    }
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"events\":[]}}"
+}

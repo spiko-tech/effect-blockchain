@@ -1,0 +1,31 @@
+{
+  "provider": "alchemy",
+  "network": "Starknet",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "starknet_getEvents",
+    "params": {
+      "filter": {
+        "address": "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+        "from_block": {
+          "block_number": 17000000
+        },
+        "to_block": {
+          "block_number": 17000039
+        },
+        "keys": [
+          [
+            "0x0099cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9"
+          ],
+          [],
+          [
+            "0x07ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942"
+          ]
+        ],
+        "chunk_size": 1000
+      }
+    }
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"events\":[{\"block_hash\":\"0x738efd62048dfb799983dfbae68a26a5ec256859c32466c5a101e0541109b10\",\"block_number\":17000015,\"data\":[\"0x5fc9db7235f503000\",\"0x0\"],\"from_address\":\"0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d\",\"keys\":[\"0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9\",\"0x666ae9f2494c154cb3b15af025be0b0ebf8bca7087421b47b1d15b3b8793be8\",\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\"],\"transaction_hash\":\"0x321644af12e37729c2c60a0b44a92bbd618fb01fe69c780aebc22782cd58a87\"}]}}"
+}

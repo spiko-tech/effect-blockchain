@@ -87,7 +87,15 @@ describe("StarknetRpc fixtures", () => {
         expect(receipt).toMatchObject({
           transactionHash: RECEIPT_TX,
           blockNumber: BigInt(1380308),
-          blockHash: felt("0x67e8337f3fdbb26df8129ba3e3d6e47e790c3687b9a81ab4aed8b6e9711b584")
+          blockHash: felt("0x67e8337f3fdbb26df8129ba3e3d6e47e790c3687b9a81ab4aed8b6e9711b584"),
+          actualFee: { amount: BigInt("0x6730af70677cc"), unit: "FRI" },
+          executionStatus: "SUCCEEDED",
+          raw: {
+            type: "INVOKE",
+            finality_status: "ACCEPTED_ON_L1",
+            messages_sent: [],
+            execution_resources: { l1_data_gas: 544, l1_gas: 95, l2_gas: 0 }
+          }
         })
         expect(receipt.events[0]).toMatchObject({ fromAddress: EUTBL, data: [felt("0x5dcf7644f"), felt("0x0")] })
       })))

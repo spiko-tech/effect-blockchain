@@ -1,0 +1,13 @@
+{
+  "provider": "infura",
+  "network": "Starknet",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "starknet_getTransactionReceipt",
+    "params": {
+      "transaction_hash": "0x068b96ad9daeea02cd117f2af6e1e293ec4f446523a3d8017a12f774aaf1bb3b"
+    }
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"actual_fee\":{\"amount\":\"0x86a0e1e0f98980\",\"unit\":\"FRI\"},\"block_hash\":\"0x7e75becea21e71fe9dbd4565abedd45bc989c8e0128f051dc071acddbd158c0\",\"block_number\":17000047,\"events\":[{\"data\":[\"0x5fac355f2d908d000\",\"0x0\"],\"from_address\":\"0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d\",\"keys\":[\"0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9\",\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\",\"0x4fd434b81e756bbe2ad88631b89827b5a112497eb88735f199d69ed0d495769\"]},{\"data\":[\"0x1\",\"0x1\",\"0x1\"],\"from_address\":\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\",\"keys\":[\"0x1dcde06aabdbca2f80aa51392b345d7549d7757aa855f7e37f5d335ac8243b1\",\"0x68b96ad9daeea02cd117f2af6e1e293ec4f446523a3d8017a12f774aaf1bb3b\"]},{\"data\":[\"0x86a0e1e0f98980\",\"0x0\"],\"from_address\":\"0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d\",\"keys\":[\"0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9\",\"0x7ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942\",\"0x1176a1bd84444c89232ec27754698e5d2e7e1a7f1539f12027f28b23ec9f3d8\"]}],\"execution_resources\":{\"l1_data_gas\":224,\"l1_gas\":0,\"l2_gas\":2004880},\"execution_status\":\"SUCCEEDED\",\"finality_status\":\"ACCEPTED_ON_L1\",\"messages_sent\":[],\"transaction_hash\":\"0x68b96ad9daeea02cd117f2af6e1e293ec4f446523a3d8017a12f774aaf1bb3b\",\"type\":\"INVOKE\"}}"
+}

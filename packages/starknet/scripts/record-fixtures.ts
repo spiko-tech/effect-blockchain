@@ -24,6 +24,49 @@ const ACCOUNT = "0x02d5ad99f66e018e2708e40c52724f04278cbee65ed74aa5b144a7f884f54
 // sn_keccak("transfer")
 const TRANSFER = "0x0083afd3f4caedc6eebf44246fe54e38c95e3179a5ec9ea81740eca5b482d12e"
 
+// sn_keccak("Transfer")
+const TRANSFER_EVENT = "0x0099cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9"
+// an account that receives STRK (block 17000015), pays a fee (17000034) and sends STRK (17000047) in blocks
+// 17000000..17000060, read in two ranges of 40 blocks: STRK transfers carry `from` and `to` as keys there
+const MOVER = "0x07ee4b360b965ca51013698bfe4b87857ed855d9f6c8fb5b906e0779d92d3942"
+const MOVER_TXS = [
+  "0x0321644af12e37729c2c60a0b44a92bbd618fb01fe69c780aebc22782cd58a87",
+  "0x067d3fae8beea31d89ba90d4397a1d3aba7bd05e4aa1446d471eebe7d5fd16f1",
+  "0x068b96ad9daeea02cd117f2af6e1e293ec4f446523a3d8017a12f774aaf1bb3b"
+]
+const MOVER_RANGES = [[17000000, 17000039], [17000040, 17000060]] as const
+
+const nativeMovements: ReadonlyArray<Case> = [
+  ...MOVER_RANGES.flatMap(([from, to], range) =>
+    [["sent", [[TRANSFER_EVENT], [MOVER]]], ["received", [[TRANSFER_EVENT], [], [MOVER]]]].map(([side, keys]) => ({
+      name: `nativeMovements-${side}-${range + 1}`,
+      method: "starknet_getEvents",
+      params: {
+        filter: {
+          address: STRK_TOKEN_ADDRESS,
+          from_block: { block_number: from },
+          to_block: { block_number: to },
+          keys,
+          chunk_size: 1000
+        }
+      }
+    }))
+  ),
+  ...MOVER_TXS.map((hash, index) => ({
+    name: `nativeMovements-receipt-${index + 1}`,
+    method: "starknet_getTransactionReceipt",
+    params: { transaction_hash: hash }
+  })),
+  ...[16999999, 17000039, 17000060].map((block) => ({
+    name: `nativeMovements-balance-${block}`,
+    method: "starknet_call",
+    params: {
+      request: { contract_address: STRK_TOKEN_ADDRESS, entry_point_selector: BALANCE_OF, calldata: [MOVER] },
+      block_id: { block_number: block }
+    }
+  }))
+]
+
 // an unsigned STRK transfer of `amount` FRI from `ACCOUNT` to the staking contract, at the nonce `getNonce` recorded:
 // a simulation, nothing is signed or sent
 const estimateTransfer = (amount: string) => (recorded: ReadonlyMap<string, string>): Json => {
@@ -150,7 +193,8 @@ const cases: ReadonlyArray<Case> = [
     name: "estimateFee-reverted",
     method: "starknet_estimateFee",
     params: estimateTransfer("0xffffffffffffffffffffffffffffffff")
-  }
+  },
+  ...nativeMovements
 ]
 
 await record({
