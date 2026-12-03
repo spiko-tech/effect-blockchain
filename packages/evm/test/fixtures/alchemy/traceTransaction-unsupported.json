@@ -1,0 +1,16 @@
+{
+  "provider": "alchemy",
+  "network": "Ethereum",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "debug_traceTransaction",
+    "params": [
+      "0x2688825bc96a2aeeb5fae70db312a3ca1547f7ab5cacfc508f97bc543170f2a7",
+      {
+        "tracer": "callTracer"
+      }
+    ]
+  },
+  "status": 400,
+  "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"debug_traceTransaction is not available on the Free tier - upgrade to Pay As You Go, or Enterprise for access.\"}}"
+}

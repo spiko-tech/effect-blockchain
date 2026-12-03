@@ -1,10 +1,11 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Schema from "effect/Schema"
 import { EvmAddress } from "../EvmAddress.ts"
-import { EvmBlock } from "../EvmBlock.ts"
+import { EvmBlock, EvmBlockWithTransactions } from "../EvmBlock.ts"
 import { EvmFeeHistory } from "../EvmFeeHistory.ts"
 import { EvmHexData } from "../EvmHexData.ts"
 import { EvmLog } from "../EvmLog.ts"
+import { EvmCallFrame, EvmTransactionTrace } from "../EvmTrace.ts"
 import { EvmTransaction, EvmTransactionReceipt } from "../EvmTransaction.ts"
 import { EvmTransactionHash } from "../EvmTransactionHash.ts"
 import { IntFromHex, QuantityFromHex } from "./QuantityFromHex.ts"
@@ -24,10 +25,25 @@ export const blockNumber = JsonRpc.method({ name: "eth_blockNumber", params: NoP
 /** @internal */
 export const getBlockByNumber = JsonRpc.method({
   name: "eth_getBlockByNumber",
-  // `false`: transaction hashes only, never the full transactions
+  // `false`: transaction hashes only
   params: Schema.Tuple([QuantityFromHex, Schema.Literal(false)]),
   // `null` when the node does not know the block
   result: Schema.NullOr(EvmBlock)
+})
+
+/** @internal */
+export const getBlockByNumberFull = JsonRpc.method({
+  name: "eth_getBlockByNumber",
+  params: Schema.Tuple([QuantityFromHex, Schema.Literal(true)]),
+  result: Schema.NullOr(EvmBlockWithTransactions)
+})
+
+/** @internal */
+export const getBlockReceipts = JsonRpc.method({
+  name: "eth_getBlockReceipts",
+  params: Schema.Tuple([QuantityFromHex]),
+  // `null` when the node does not know the block
+  result: Schema.NullOr(Schema.Array(EvmTransactionReceipt))
 })
 
 /** @internal */
@@ -78,7 +94,7 @@ export const sendRawTransaction = JsonRpc.method({
 /** @internal */
 export const getTransactionCount = JsonRpc.method({
   name: "eth_getTransactionCount",
-  params: Schema.Tuple([EvmAddress, BlockTag]),
+  params: Schema.Tuple([EvmAddress, Schema.Union([BlockTag, QuantityFromHex])]),
   result: QuantityFromHex
 })
 
@@ -111,4 +127,21 @@ export const feeHistory = JsonRpc.method({
   name: "eth_feeHistory",
   params: Schema.Tuple([IntFromHex, BlockTag, Schema.Array(Schema.Number)]),
   result: EvmFeeHistory
+})
+
+// the tracer of https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers#calltracer
+const CallTracer = Schema.Struct({ tracer: Schema.Literal("callTracer") })
+
+/** @internal */
+export const traceTransaction = JsonRpc.method({
+  name: "debug_traceTransaction",
+  params: Schema.Tuple([EvmTransactionHash, CallTracer]),
+  result: EvmCallFrame
+})
+
+/** @internal */
+export const traceBlockByNumber = JsonRpc.method({
+  name: "debug_traceBlockByNumber",
+  params: Schema.Tuple([QuantityFromHex, CallTracer]),
+  result: Schema.Array(EvmTransactionTrace)
 })

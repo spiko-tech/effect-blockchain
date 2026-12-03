@@ -1,0 +1,16 @@
+{
+  "provider": "drpc",
+  "network": "Ethereum",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "debug_traceTransaction",
+    "params": [
+      "0x2688825bc96a2aeeb5fae70db312a3ca1547f7ab5cacfc508f97bc543170f2a7",
+      {
+        "tracer": "callTracer"
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"from\":\"0x6b9d0579c9bdc46d726225ee5d4fd5b99477127d\",\"gas\":\"0xea60\",\"gasUsed\":\"0x93ef\",\"to\":\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\",\"input\":\"0x2e1a7d4d00000000000000000000000000000000000000000000000000c4a801ceba2a3d\",\"calls\":[{\"from\":\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\",\"gas\":\"0x8fc\",\"gasUsed\":\"0x37\",\"to\":\"0x6b9d0579c9bdc46d726225ee5d4fd5b99477127d\",\"input\":\"0x\",\"value\":\"0xc4a801ceba2a3d\",\"type\":\"CALL\"}],\"value\":\"0x0\",\"type\":\"CALL\"}}"
+}

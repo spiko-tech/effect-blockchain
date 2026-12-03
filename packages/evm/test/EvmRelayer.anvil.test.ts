@@ -3,6 +3,7 @@ import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
+import { totalFee } from "@effect-blockchain/evm/EvmTransaction"
 import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
@@ -123,5 +124,39 @@ describe.skipIf(url === "")("EvmRpc on Anvil", () => {
       expect(yield* rpc.call({ to: returning, data, blockTag: "latest" })).toBe(`0x${"2a".padStart(64, "0")}`)
       const reverted = yield* Effect.flip(rpc.call({ from: TO, to: REVERTING, data, blockTag: "pending" }))
       expect(reverted).toMatchObject({ reason: { _tag: "Rejected" }, code: 3 })
+    }).pipe(Effect.provide(layer)))
+
+  it.live("reads a block with its transactions, receipts and traces, an internal value transfer included", () =>
+    Effect.gen(function*() {
+      const relayer = yield* EvmRelayer.EvmRelayer
+      const rpc = yield* EvmRpc.EvmRpc
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      const forwarder = Schema.decodeSync(EvmAddress)("0x" + "f0".repeat(20))
+      // sends its call value to TO: PUSH1 0 (4 times) CALLVALUE PUSH20 TO GAS CALL STOP
+      yield* anvil("anvil_setCode", [forwarder, `0x600060006000600034${"73" + TO.slice(2)}5af100`])
+      const value = BigInt(1000)
+      const { hash, signed } = yield* relayer.sign({ signer, to: forwarder, value })
+      yield* relayer.broadcast({ signed })
+      yield* relayer.awaitConfirmation({ hash, poll })
+      const blockNumber = yield* rpc.blockNumber
+      const before = { address: signer.address, blockNumber: blockNumber - BigInt(1) }
+      const after = { address: signer.address, blockNumber }
+
+      const block = yield* rpc.getBlockByNumber({ blockNumber, fullTransactions: true })
+      expect(block.transactions).toMatchObject([{ hash, from: signer.address, to: forwarder, value }])
+      const receipts = yield* rpc.getBlockReceipts({ blockNumber })
+      expect(receipts).toMatchObject([{ transactionHash: hash, status: 1 }])
+      expect((yield* rpc.getTransactionCount(after)) - (yield* rpc.getTransactionCount(before))).toBe(BigInt(1))
+      expect((yield* rpc.getBalance(before)) - (yield* rpc.getBalance(after))).toBe(value + totalFee(receipts[0]))
+
+      const frame = {
+        type: "CALL",
+        from: signer.address,
+        to: forwarder,
+        value,
+        calls: [{ type: "CALL", from: forwarder, to: TO, value }]
+      }
+      expect(yield* rpc.traceTransaction({ hash })).toMatchObject(frame)
+      expect(yield* rpc.traceBlockByNumber({ blockNumber })).toMatchObject([{ txHash: hash, result: frame }])
     }).pipe(Effect.provide(layer)))
 })
