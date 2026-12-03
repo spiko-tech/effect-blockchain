@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Stream from "effect/Stream"
@@ -24,9 +25,13 @@ const signature = (n: number) =>
 interface Tx {
   readonly slot: number
   readonly post: number
-  // `ADDRESS` is a loaded writable address by default, a static key of a legacy transaction, absent, or without meta
-  readonly shape?: "legacy" | "missing" | "noMeta"
+  // `ADDRESS` is a loaded writable address by default, a static key of a legacy transaction, its fee payer, absent, or
+  // without meta
+  readonly shape?: "legacy" | "payer" | "missing" | "noMeta"
+  readonly failed?: boolean
 }
+
+const instructionError = { InstructionError: ["0", { Custom: "1" }] }
 
 /**
  * A fake `SolanaRpc`: `txs` in chain order, each moving the balance of `ADDRESS` from the previous `post` (0 for the
@@ -53,7 +58,7 @@ const fakeRpc = (options: {
     signature: signature(i),
     slot: BigInt(tx.slot),
     blockTime: null,
-    err: null,
+    err: tx.failed === true ? instructionError : null,
     memo: null
   }))
   // a page holds 1000 signatures: the history is newest first
@@ -72,25 +77,30 @@ const fakeRpc = (options: {
   > {
     const index = infos.findIndex((e) => e.signature === query.signature)
     const tx = options.txs[index]
-    const pre = BigInt(options.txs[index - 1]?.post ?? 0)
+    const balances = (own: number): Array<bigint> =>
+      tx?.shape === "payer" ? [BigInt(own), BigInt(1)] : [BigInt(1), BigInt(own)]
     return call(`getTransaction ${index} ${query.encoding}`, () => ({
       slot: BigInt(tx?.slot ?? 0),
       blockTime: null,
       transaction: {
         signatures: [query.signature],
         message: {
-          accountKeys: tx?.shape === "legacy" ? [OTHER, ADDRESS] : [OTHER],
+          accountKeys: tx?.shape === "legacy"
+            ? [OTHER, ADDRESS]
+            : tx?.shape === "payer"
+            ? [ADDRESS, OTHER]
+            : [OTHER],
           header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 0 },
           recentBlockhash: "",
           instructions: []
         }
       },
       meta: tx?.shape === "noMeta" ? null : {
-        err: null,
+        err: tx?.failed === true ? instructionError : null,
         fee: BigInt(5000),
-        preBalances: [BigInt(1), pre],
-        postBalances: [BigInt(1), BigInt(tx?.post ?? 0)],
-        ...tx?.shape === "legacy" ? {} : {
+        preBalances: balances(options.txs[index - 1]?.post ?? 0),
+        postBalances: balances(tx?.post ?? 0),
+        ...tx?.shape === "legacy" || tx?.shape === "payer" ? {} : {
           loadedAddresses: { writable: tx?.shape === "missing" ? [] : [ADDRESS], readonly: [] }
         }
       }
@@ -449,6 +459,187 @@ describe("SolanaIndexer.streamNativeBalance", () => {
         const { layer } = fakeRpc({ head: 100, txs })
         const { exit } = yield* provide(stream({ fromBlock: BigInt(0), step }), layer)
         expect(Result.getOrUndefined(Exit.findDefect(exit))).toBeInstanceOf(RangeError)
+      }
+    }))
+})
+
+describe("SolanaIndexer.nativeChange", () => {
+  const THIRD = SolanaAddress.make("11111111111111111111111111111111")
+  const transaction = (
+    accountKeys: ReadonlyArray<SolanaAddress>,
+    loadedAddresses?: {
+      readonly writable: ReadonlyArray<SolanaAddress>
+      readonly readonly: ReadonlyArray<SolanaAddress>
+    },
+    meta = true
+  ): SolanaRpc.SolanaTransactionInfo<"json"> => ({
+    slot: BigInt(10),
+    blockTime: null,
+    transaction: {
+      signatures: [signature(0)],
+      message: {
+        accountKeys,
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 0 },
+        recentBlockhash: "",
+        instructions: []
+      }
+    },
+    meta: meta
+      ? {
+        err: null,
+        fee: BigInt(5000),
+        preBalances: [10, 20, 30].map(BigInt),
+        postBalances: [9, 25, 30].map(BigInt),
+        ...loadedAddresses === undefined ? {} : { loadedAddresses }
+      }
+      : null
+  })
+
+  it.each([
+    ["a static key", transaction([OTHER, ADDRESS, THIRD]), Option.some(BigInt(5))],
+    ["the fee payer", transaction([ADDRESS, OTHER, THIRD]), Option.some(BigInt(-1))],
+    [
+      "a loaded writable address",
+      transaction([OTHER], { writable: [ADDRESS], readonly: [THIRD] }),
+      Option.some(BigInt(5))
+    ],
+    [
+      "a loaded readonly address",
+      transaction([OTHER], { writable: [THIRD], readonly: [ADDRESS] }),
+      Option.some(BigInt(0))
+    ],
+    ["an absent address", transaction([OTHER, THIRD]), Option.none()],
+    ["a transaction without meta", transaction([OTHER, ADDRESS], undefined, false), Option.none()]
+  ])("reads %s", (_, tx, expected) => {
+    expect(SolanaIndexer.nativeChange(tx, ADDRESS)).toStrictEqual(expected)
+  })
+})
+
+describe("SolanaIndexer.fetchNativeMovements", () => {
+  // a deposit, an unchanged balance, a withdrawal of 10000 paid by `ADDRESS`, a failed transaction it paid for and a
+  // failed one it did not
+  const moves: ReadonlyArray<Tx> = [
+    { slot: 10, post: 100000 },
+    { slot: 20, post: 100000 },
+    { slot: 20, post: 85000, shape: "payer" },
+    { slot: 30, post: 80000, shape: "payer", failed: true },
+    { slot: 30, post: 80000, failed: true }
+  ]
+  const record = (n: number, slot: number, change: number, fee: number, failed = false) => ({
+    transactionHash: signature(n),
+    block: BigInt(slot),
+    change: BigInt(change),
+    fee: BigInt(fee),
+    failed
+  })
+  const fetchMovements = (fromBlock: number, toBlock: number, options?: FetchOptions) =>
+    Effect.gen(function*() {
+      return yield* (yield* SolanaIndexer.SolanaIndexer).fetchNativeMovements({
+        address: ADDRESS,
+        fromBlock: BigInt(fromBlock),
+        toBlock: BigInt(toBlock),
+        ...options
+      })
+    })
+
+  it.effect("returns one record per transaction that moved the balance or that the address paid for, in order", () => {
+    const { layer, state } = fakeRpc({ head: 100, txs: moves })
+    return provide(fetchMovements(10, 30), layer).pipe(Effect.map((movements) => {
+      expect(movements).toStrictEqual([
+        record(0, 10, 100000, 0),
+        record(2, 20, -10000, 5000),
+        record(3, 30, 0, 5000, true)
+      ])
+      expect(state.calls).toStrictEqual([
+        "getSignaturesForAddress",
+        ...moves.map((_, i) => `getTransaction ${i} json`),
+        "getSlot",
+        "getSignaturesForAddress",
+        "getTransaction 0 json",
+        "getTransaction 4 json"
+      ])
+    }))
+  })
+
+  it.effect("checks a range against the balances around it", () => {
+    const { layer } = fakeRpc({ head: 100, txs: moves })
+    return provide(Effect.all([fetchMovements(11, 25), fetchMovements(40, 50)]), layer).pipe(
+      Effect.map((movements) => expect(movements).toStrictEqual([[record(2, 20, -10000, 5000)], []]))
+    )
+  })
+
+  it.effect("fails with SolanaNativeMovementsMismatch when the records do not add up to the balance change", () => {
+    // the balance at the head holds 7 lamports that no transaction moved
+    const { layer } = fakeRpc({ head: 30, txs: moves, balance: 80007 })
+    return provide(Effect.flip(fetchMovements(15, 30)), layer).pipe(Effect.map((error) => {
+      expect(error).toStrictEqual(
+        new SolanaIndexer.SolanaNativeMovementsMismatch({
+          address: ADDRESS,
+          fromBlock: BigInt(15),
+          toBlock: BigInt(30),
+          expected: BigInt(-19993),
+          actual: BigInt(-20000)
+        })
+      )
+      expect(error.message).toBe(
+        `the native movements of ${ADDRESS} over [15, 30] sum to -20000, its balance changed by -19993`
+      )
+    }))
+  })
+
+  it.effect("is empty without a call when fromBlock > toBlock", () => {
+    const { layer, state } = fakeRpc({ head: 100, txs: moves })
+    return provide(fetchMovements(11, 10), layer).pipe(Effect.map((movements) => {
+      expect(movements).toStrictEqual([])
+      expect(state.calls).toStrictEqual([])
+    }))
+  })
+
+  for (const shape of ["missing", "noMeta"] as const) {
+    it.effect(`fails InvalidResponse when a transaction ${shape === "missing" ? "omits the address" : "has no meta"}`, () => {
+      const { layer } = fakeRpc({ head: 100, txs: [{ slot: 10, post: 100, shape }] })
+      return provide(Effect.flip(fetchMovements(10, 10)), layer).pipe(Effect.map((error) => {
+        expect(error).toMatchObject({ reason: { _tag: "InvalidResponse" }, method: "getTransaction" })
+      }))
+    })
+  }
+
+  // every request kind of the listing and of the balance check
+  const reads = [
+    "getSignaturesForAddress",
+    "getTransaction 0 json",
+    "getSlot",
+    "getSignaturesForAddress",
+    "getTransaction 0 json"
+  ]
+  const fetchAt10 = (failAt: ReadonlyMap<number, JsonRpc.Reason>, options?: FetchOptions) => {
+    const { layer, state } = fakeRpc({ head: 100, txs: moves, failAt })
+    return provide(Effect.exit(fetchMovements(10, 10, options)), layer).pipe(
+      Effect.map((exit) => ({ exit, calls: state.calls }))
+    )
+  }
+
+  reads.forEach((read, i) => {
+    it.effect(`retries request ${i + 1} (${read}) failing with a transient reason, without repeating the ones before`, () =>
+      fetchAt10(new Map([[i + 1, new JsonRpc.Unavailable()]]), { retry: Schedule.recurs(1) }).pipe(
+        Effect.map(({ calls, exit }) => {
+          expect(exit).toStrictEqual(Exit.succeed([record(0, 10, 100000, 0)]))
+          expect(calls).toStrictEqual([...reads.slice(0, i + 1), ...reads.slice(i)])
+        })
+      ))
+  })
+
+  it.effect("does not retry by default, nor a reason that is not transient", () =>
+    Effect.gen(function*() {
+      for (
+        const [reason, options] of [
+          [new JsonRpc.Unavailable(), undefined],
+          [new JsonRpc.Pruned(), { retry: Schedule.recurs(5) }]
+        ] as const
+      ) {
+        const { calls, exit } = yield* fetchAt10(new Map([[2, reason]]), options)
+        expect(Exit.findErrorOption(exit)).toMatchObject({ value: { reason: { _tag: reason._tag } } })
+        expect(calls).toStrictEqual(reads.slice(0, 2))
       }
     }))
 })

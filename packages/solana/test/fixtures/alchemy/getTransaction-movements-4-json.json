@@ -1,0 +1,18 @@
+{
+  "provider": "alchemy",
+  "network": "Solana",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "getTransaction",
+    "params": [
+      "3kMv7f5Squcxeyx3nCJoZmgKsgA1DJS7w3zCTZs46zqcf21braHGygHzZ2W6RxKMJW3G8wUbUx6wwLbUkTtKZi6e",
+      {
+        "commitment": "finalized",
+        "encoding": "json",
+        "maxSupportedTransactionVersion": 1
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"result\":{\"blockTime\":1793356319,\"meta\":{\"computeUnitsConsumed\":450,\"costUnits\":1784,\"err\":null,\"fee\":15000,\"innerInstructions\":[],\"loadedAddresses\":{\"readonly\":[],\"writable\":[]},\"logMessages\":[\"Program ComputeBudget111111111111111111111111111111 invoke [1]\",\"Program ComputeBudget111111111111111111111111111111 success\",\"Program ComputeBudget111111111111111111111111111111 invoke [1]\",\"Program ComputeBudget111111111111111111111111111111 success\",\"Program 11111111111111111111111111111111 invoke [1]\",\"Program 11111111111111111111111111111111 success\"],\"postBalances\":[650740,4045621697,1,1],\"postTokenBalances\":[],\"preBalances\":[46080924,4000206513,1,1],\"preTokenBalances\":[],\"rewards\":[],\"status\":{\"Ok\":null}},\"slot\":463252457,\"transaction\":{\"message\":{\"accountKeys\":[\"Ffj98eZiwUgbn7Bu4vbmoGvi3uyWCowpHpeqfgW2sEGv\",\"5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9\",\"ComputeBudget111111111111111111111111111111\",\"11111111111111111111111111111111\"],\"addressTableLookups\":[],\"header\":{\"numReadonlySignedAccounts\":0,\"numReadonlyUnsignedAccounts\":2,\"numRequiredSignatures\":1},\"instructions\":[{\"accounts\":[],\"data\":\"3Sy41WEwNLnT\",\"programIdIndex\":2,\"stackHeight\":1},{\"accounts\":[],\"data\":\"Fj2Eoy\",\"programIdIndex\":2,\"stackHeight\":1},{\"accounts\":[0,1],\"data\":\"3Bxs43hREwyUVLw9\",\"programIdIndex\":3,\"stackHeight\":1}],\"recentBlockhash\":\"2v3SFQ27N58kDm1SG9JQQ1noTkmcbBXn2fy9Ru6Dmmsg\"},\"signatures\":[\"3kMv7f5Squcxeyx3nCJoZmgKsgA1DJS7w3zCTZs46zqcf21braHGygHzZ2W6RxKMJW3G8wUbUx6wwLbUkTtKZi6e\"]},\"transactionIndex\":138,\"version\":0},\"id\":1}\n"
+}
