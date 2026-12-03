@@ -16,6 +16,11 @@ const TX_V0 = "4RDVWk5s7nJUceFyi9XivKi8BYgogvhqyGv3u4HPXiAHyq8Eu6o5QFTHUqrx48vRG
 const TX_V1 = "5Z8AvFjGGhuHVN8DwFGY1Q5uYifPYfXAHYia2Bfx4WTzhr3XoGbpKKrmwHHRsoGcVST7sSAJ4itWwCmtkSuBcL5S"
 // a Binance hot wallet: its balance moves on every recording
 const BINANCE = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9"
+// BINANCE signatures, finalized: the 9 from slot 463058748 to slot 464777808, newest first, with withdrawals it paid
+// for, deposits, transactions leaving its balance unchanged and a failed transaction paid by another account
+const MOVEMENTS_BEFORE = "gF6sQmjvn7zd5uxXkk9RnYcqV2vkqfh39iQ7tggmVaWui4BEvRxok3NcCH4G1tLq9ccDhUZudbFf7YszVKzLnLc"
+const MOVEMENTS_UNTIL = "4FNdeVCXYxKyX7yXoKJVkzf9xAz4V45THKfvfSo6LYFqgzGof9zkE2ggwAQQi4KGzz6NF1JcY5TtHvVKx7SwW8iz"
+const MOVEMENTS = 9
 // well-formed, never sent on chain
 const UNKNOWN_TX = "5UfDuX7WXYZdgnWkLhKnga5PsaFdMNQdi5SBPYB4RY5UBbQDN3kQz3VEABDaGbNkYPhGMaFKaLwUMcnMnEHG77v"
 // a Raydium swap failing on its slippage check (`{ InstructionError: [1, { Custom: 30 }] }`)
@@ -123,7 +128,20 @@ const cases: ReadonlyArray<Case> = [
     name: "getAccountInfo-missing",
     method: "getAccountInfo",
     params: [NO_ACCOUNT, { ...finalized, encoding: "base64" }]
-  }
+  },
+  {
+    name: "getSignaturesForAddress-movements",
+    method: "getSignaturesForAddress",
+    params: [BINANCE, { before: MOVEMENTS_BEFORE, until: MOVEMENTS_UNTIL, limit: MOVEMENTS + 1, ...finalized }]
+  },
+  ...Array.from({ length: MOVEMENTS }, (_, i): Case => ({
+    name: `getTransaction-movements-${i + 1}-json`,
+    method: "getTransaction",
+    params: (recorded) => [
+      JSON.parse(recorded.get("getSignaturesForAddress-movements") ?? "").result[i].signature,
+      json
+    ]
+  }))
 ]
 
 await record({

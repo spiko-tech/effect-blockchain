@@ -843,3 +843,45 @@ describe("layerConfig", () => {
       expect(yield* Effect.flip(lastConfirmed({}))).toMatchObject({ _tag: "ConfigError" })
     }))
 })
+
+describe("SolanaIndexer.fetchNativeMovements", () => {
+  const BINANCE = SolanaAddress.make("5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9")
+  // newest first: a failed transaction paid by another account, 2 leaving the balance unchanged, a deposit, 1
+  // unchanged, a deposit, 2 token withdrawals and a lamport withdrawal paid by `BINANCE`
+  const history = recorded("getSignaturesForAddress-movements")
+  const cases = history.map((_, i) => `getTransaction-movements-${i + 1}-json`)
+  const hash = (i: number) => SolanaTransactionHash.make(history[i].signature)
+
+  it.effect("reads a recorded mainnet range, checked against the balance change", () => {
+    const { run, served } = setup({ history, cases, head: 500_000_000 })
+    return run((indexer) =>
+      indexer.fetchNativeMovements({ address: BINANCE, fromBlock: BigInt(463058748), toBlock: BigInt(464777808) })
+    ).pipe(Effect.map((movements) => {
+      expect(movements).toStrictEqual([
+        {
+          transactionHash: hash(8),
+          block: BigInt(463058748),
+          change: BigInt(-155030078000000),
+          fee: BigInt(7000),
+          failed: false
+        },
+        { transactionHash: hash(7), block: BigInt(463058749), change: BigInt(0), fee: BigInt(15000), failed: false },
+        { transactionHash: hash(6), block: BigInt(463058751), change: BigInt(0), fee: BigInt(15000), failed: false },
+        {
+          transactionHash: hash(5),
+          block: BigInt(463067465),
+          change: BigInt(1000000000),
+          fee: BigInt(0),
+          failed: false
+        },
+        { transactionHash: hash(3), block: BigInt(463252457), change: BigInt(45415184), fee: BigInt(0), failed: false }
+      ])
+      // every transaction of the range once, then the oldest and the newest for the balances around it
+      expect(served.slice(1)).toStrictEqual([
+        ...Arr.reverse(cases),
+        cases[8],
+        cases[0]
+      ].map((name) => `alchemy ${name}`))
+    }))
+  })
+})

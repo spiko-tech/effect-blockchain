@@ -1,0 +1,18 @@
+{
+  "provider": "alchemy",
+  "network": "Solana",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "getTransaction",
+    "params": [
+      "wR2S276qKBD5ndjsf5aNQEsgQtymAQ2ECUgD4NCXJp3J1BPXoVrRabukgeTJxqpu1kH3Dr8ygDnMX3GwzMrCw9T",
+      {
+        "commitment": "finalized",
+        "encoding": "json",
+        "maxSupportedTransactionVersion": 1
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"result\":{\"blockTime\":1793316818,\"meta\":{\"computeUnitsConsumed\":450,\"costUnits\":1784,\"err\":null,\"fee\":11360,\"innerInstructions\":[],\"loadedAddresses\":{\"readonly\":[],\"writable\":[]},\"logMessages\":[\"Program ComputeBudget111111111111111111111111111111 invoke [1]\",\"Program ComputeBudget111111111111111111111111111111 success\",\"Program ComputeBudget111111111111111111111111111111 invoke [1]\",\"Program ComputeBudget111111111111111111111111111111 success\",\"Program 11111111111111111111111111111111 invoke [1]\",\"Program 11111111111111111111111111111111 success\"],\"postBalances\":[11890003228776342,4000206513,1,1],\"postTokenBalances\":[],\"preBalances\":[11890004228787702,3000206513,1,1],\"preTokenBalances\":[],\"rewards\":[],\"status\":{\"Ok\":null}},\"slot\":463067465,\"transaction\":{\"message\":{\"accountKeys\":[\"9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM\",\"5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9\",\"11111111111111111111111111111111\",\"ComputeBudget111111111111111111111111111111\"],\"header\":{\"numReadonlySignedAccounts\":0,\"numReadonlyUnsignedAccounts\":2,\"numRequiredSignatures\":1},\"instructions\":[{\"accounts\":[],\"data\":\"3DUGD6Fi8Ve7\",\"programIdIndex\":3,\"stackHeight\":1},{\"accounts\":[],\"data\":\"En7LLf\",\"programIdIndex\":3,\"stackHeight\":1},{\"accounts\":[0,1],\"data\":\"3Bxs3zzLZLuLQEYX\",\"programIdIndex\":2,\"stackHeight\":1}],\"recentBlockhash\":\"6YiMg94jikH1hFZHhm9iEYwSLqLZPhbNVPyGQ7qe9Vob\"},\"signatures\":[\"wR2S276qKBD5ndjsf5aNQEsgQtymAQ2ECUgD4NCXJp3J1BPXoVrRabukgeTJxqpu1kH3Dr8ygDnMX3GwzMrCw9T\"]},\"transactionIndex\":253,\"version\":\"legacy\"},\"id\":1}\n"
+}

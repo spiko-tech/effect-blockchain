@@ -1,0 +1,18 @@
+{
+  "provider": "alchemy",
+  "network": "Solana",
+  "recordedAt": "2026-12-03",
+  "request": {
+    "method": "getTransaction",
+    "params": [
+      "4AGrhhjkQTCtv8bRSLQuU5884B8YDaEsMxZZ2uht6Bx2ALVY1uvUegaCdgWAdYWEk3iBmsZMjY1HZNLwcuqmCoVy",
+      {
+        "commitment": "finalized",
+        "encoding": "json",
+        "maxSupportedTransactionVersion": 1
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"result\":{\"blockTime\":1793314950,\"meta\":{\"computeUnitsConsumed\":600,\"costUnits\":2235,\"err\":null,\"fee\":7000,\"innerInstructions\":[],\"loadedAddresses\":{\"readonly\":[],\"writable\":[]},\"logMessages\":[\"Program 11111111111111111111111111111111 invoke [1]\",\"Program 11111111111111111111111111111111 success\",\"Program ComputeBudget111111111111111111111111111111 invoke [1]\",\"Program ComputeBudget111111111111111111111111111111 success\",\"Program ComputeBudget111111111111111111111111111111 invoke [1]\",\"Program ComputeBudget111111111111111111111111111111 success\",\"Program 11111111111111111111111111111111 invoke [1]\",\"Program 11111111111111111111111111111111 success\"],\"postBalances\":[3000236513,20103794,11890004228787702,42706560,1,1],\"postTokenBalances\":[],\"preBalances\":[155033078243513,20103794,11734974150787702,42706560,1,1],\"preTokenBalances\":[],\"rewards\":[],\"status\":{\"Ok\":null}},\"slot\":463058748,\"transaction\":{\"message\":{\"accountKeys\":[\"5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9\",\"4NmPvfvV3RrMs5rEzNmKok2CbXfkbzbheb85Cs55XEVX\",\"9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM\",\"SysvarRecentB1ockHashes11111111111111111111\",\"11111111111111111111111111111111\",\"ComputeBudget111111111111111111111111111111\"],\"header\":{\"numReadonlySignedAccounts\":0,\"numReadonlyUnsignedAccounts\":3,\"numRequiredSignatures\":1},\"instructions\":[{\"accounts\":[1,3,0],\"data\":\"6vx8P\",\"programIdIndex\":4,\"stackHeight\":1},{\"accounts\":[],\"data\":\"3QAwFKa3MJAs\",\"programIdIndex\":5,\"stackHeight\":1},{\"accounts\":[],\"data\":\"EW1ZaP\",\"programIdIndex\":5,\"stackHeight\":1},{\"accounts\":[0,2],\"data\":\"3Bxs4NMiU3kKXLH5\",\"programIdIndex\":4,\"stackHeight\":1}],\"recentBlockhash\":\"CNLXBhkTp7ovF7RJEcKBH7VVQrGDfW3im9xdAqewfn17\"},\"signatures\":[\"4AGrhhjkQTCtv8bRSLQuU5884B8YDaEsMxZZ2uht6Bx2ALVY1uvUegaCdgWAdYWEk3iBmsZMjY1HZNLwcuqmCoVy\"]},\"transactionIndex\":194,\"version\":\"legacy\"},\"id\":1}\n"
+}
