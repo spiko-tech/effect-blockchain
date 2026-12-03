@@ -57,6 +57,8 @@ const rawEvent = (contractId: string, ledger: number, index = 0, inSuccessfulCon
   ledgerClosedAt: "2026-11-02T17:07:14Z",
   contractId,
   id: eventId(ledger, index),
+  operationIndex: 0,
+  transactionIndex: 0,
   txHash: "cd624565b0c34653c21a2e2d7c08ed8e3bdeabe0684b08d89d96f96d7d9d1b6b",
   inSuccessfulContractCall,
   topic: ["AAAADwAAAAh0cmFuc2Zlcg=="],
@@ -266,7 +268,32 @@ describe("StellarIndexer", () => {
       assert.deepStrictEqual(groups, [5, 1])
     }))
 
-  it.effect("drops events of failed contract calls", () =>
+  it.effect("splits topics into groups of 25, in filters of 5, and returns an event of several groups once", () =>
+    Effect.gen(function*() {
+      const topics = Arr.makeBy(27, (n) => [`topic${n}`])
+      const { requests, run } = setup([{
+        name: "node",
+        handle: (method, params) =>
+          method !== "getEvents" ? fake(method, params) : contractIdsOf(params).includes("topic26")
+            // the second group: the event of ledger 15 matches a pattern of each group
+            ? page([rawEvent(EUTBL, 12), rawEvent(EUTBL, 15)], windowEnd(20))
+            : page([rawEvent(EUTBL, 15), rawEvent(EUTBL, 18)], windowEnd(20))
+      }])
+      const events = yield* run((indexer) =>
+        indexer.fetchEvents({ contractIds: [EUTBL], topics, fromBlock: BigInt(10), toBlock: BigInt(20) })
+      )
+      assert.deepStrictEqual(ids(events), [eventId(12), eventId(15), eventId(18)])
+      const sent: Array<Array<Array<Array<string>>>> = requests.filter((request) => request.includes("getEvents"))
+        .map((request) =>
+          JSON.parse(request.slice(request.indexOf("{"))).filters.map((filter: { topics: Array<Array<string>> }) =>
+            filter.topics
+          )
+        )
+      assert.deepStrictEqual(sent.map((filters) => filters.map((patterns) => patterns.length)), [[5, 5, 5, 5, 5], [2]])
+      assert.deepStrictEqual(sent.flat(2), topics)
+    }))
+
+  it.effect("drops events of failed transactions, and keeps them with includeFailed", () =>
     Effect.gen(function*() {
       const { run } = setup([{
         name: "node",
@@ -275,10 +302,11 @@ describe("StellarIndexer", () => {
             ? page([rawEvent(EUTBL, 12, 0, false), rawEvent(EUTBL, 12, 1)], windowEnd(20))
             : fake(method, params)
       }])
-      const events = yield* run((indexer) =>
-        indexer.fetchEvents({ contractIds: [EUTBL], fromBlock: BigInt(10), toBlock: BigInt(20) })
-      )
-      assert.deepStrictEqual(ids(events), [eventId(12, 1)])
+      const filter = { contractIds: [EUTBL] as const, fromBlock: BigInt(10), toBlock: BigInt(20) }
+      assert.deepStrictEqual(ids(yield* run((indexer) => indexer.fetchEvents(filter))), [eventId(12, 1)])
+      const all = yield* run((indexer) => indexer.fetchEvents({ ...filter, includeFailed: true }))
+      assert.deepStrictEqual(ids(all), [eventId(12, 0), eventId(12, 1)])
+      assert.deepStrictEqual(all.map((event) => event.inSuccessfulContractCall), [false, true])
     }))
 
   it.effect("fails Pruned from the retention guard", () =>
@@ -422,6 +450,16 @@ describe("StellarIndexer.streamEvents", () => {
         assert.deepStrictEqual(state.ranges, pinnedRanges)
         // one head read for the whole catch-up: the head is above toBlock
         assert.strictEqual(state.heads, 1)
+      })
+    )
+  })
+
+  it.effect("keeps the events of failed transactions with includeFailed", () => {
+    const { layer } = fakeRpc(S_TO + BigInt(5))
+    const options = { ...streamOptions, filter: { ...streamOptions.filter, includeFailed: true } }
+    return provide(collect(options), layer, { confirmations: 0, maxBlockRange: 3 }).pipe(
+      Effect.map(({ batches }) => {
+        assert.deepStrictEqual(batches.flatMap((batch) => batch.events), streamEvents)
       })
     )
   })

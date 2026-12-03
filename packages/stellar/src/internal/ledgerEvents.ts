@@ -20,9 +20,9 @@ const eventId = (ledger: bigint, transaction: number, operation: number, index: 
 const byId = Order.mapInput(Order.String, (event: StellarContractEvent) => event.id)
 
 /**
- * The contract events of a `getLedgers` ledger, as `getEvents` returns them, in chain order (event id order). Events of
- * failed transactions and system events are left out. With `contractIds`, only the events of these contracts. Throws
- * on a malformed meta.
+ * The contract events of a `getLedgers` ledger, as `getEvents` returns them, in chain order (event id order). System
+ * events are left out, and events of failed transactions too unless `includeFailed`. With `contractIds`, only the
+ * events of these contracts. Throws on a malformed meta.
  *
  * Ids follow `InsertEvents` in
  * https://github.com/stellar/stellar-rpc/blob/main/cmd/stellar-rpc/internal/rpcv1/sqlitedb/event.go: the TOID of
@@ -35,7 +35,8 @@ const byId = Order.mapInput(Order.String, (event: StellarContractEvent) => event
  */
 export const ledgerEvents = (
   ledger: StellarLedger,
-  contractIds?: ReadonlyArray<StellarContractAddress>
+  contractIds?: ReadonlyArray<StellarContractAddress>,
+  includeFailed = false
 ): Array<StellarContractEvent> => {
   const bytes = Buffer.from(ledger.metadataXdr, "base64")
   // an event carries its contract id verbatim: most ledgers are skipped without decoding (1 to 3 MB)
@@ -59,7 +60,7 @@ export const ledgerEvents = (
     )
     const add = (event: xdr.ContractEvent, toidTransaction: number, operation: number, index: number) => {
       const contract = event.contractId
-      if (!successful || event.type !== xdr.ContractEventType.contract || contract === null) return
+      if ((!successful && !includeFailed) || event.type !== xdr.ContractEventType.contract || contract === null) return
       const contractId = StellarContractAddress.make(
         Address.fromScAddress(xdr.ScAddress.scAddressTypeContract(contract)).toString()
       )
@@ -74,7 +75,9 @@ export const ledgerEvents = (
         blockNumber: ledger.sequence,
         ledgerClosedAt,
         transactionHash,
-        inSuccessfulContractCall: true
+        transactionIndex: toidTransaction,
+        operationIndex: operation,
+        inSuccessfulContractCall: successful
       })
     }
     const apply = transaction.txApplyProcessing

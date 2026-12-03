@@ -131,10 +131,11 @@ describe("StellarContractEvent", () => {
       blockNumber: BigInt(10),
       ledgerClosedAt: baseEvent.ledgerClosedAt,
       transactionHash: `0x${TX_HASH}`,
+      transactionIndex: 1,
+      operationIndex: 0,
       inSuccessfulContractCall: true
     })
-    const { operationIndex: _operationIndex, transactionIndex: _transactionIndex, ...encoded } = rawEvent()
-    expect(Schema.encodeSync(StellarContractEvent)(event)).toStrictEqual(encoded)
+    expect(Schema.encodeSync(StellarContractEvent)(event)).toStrictEqual(rawEvent())
   })
 
   it("defaults the fields the RPC leaves out", () => {
@@ -198,7 +199,19 @@ describe("StellarRpc", () => {
         const first = yield* rpc.getEvents({ ...filter, topics: [["AAAADwAAAAh0cmFuc2Zlcg==", "*", "**"]] })
         assert.isDefined(first.cursor)
         yield* rpc.getEvents({ ...filter, limit: 10, cursor: first.cursor })
-        expect(params).toStrictEqual([
+        // 7 topic patterns: a filter of 5 and a filter of 2
+        const patterns = Arr.makeBy(7, (n) => [`topic${n}`])
+        yield* rpc.getEvents({ ...filter, topics: patterns })
+        expect(params[2]).toStrictEqual({
+          startLedger: 10,
+          endLedger: 21,
+          filters: [
+            { type: "contract", contractIds: [CONTRACT], topics: patterns.slice(0, 5) },
+            { type: "contract", contractIds: [CONTRACT], topics: patterns.slice(5) }
+          ],
+          pagination: { limit: 1000 }
+        })
+        expect(params.slice(0, 2)).toStrictEqual([
           {
             startLedger: 10,
             endLedger: 21,

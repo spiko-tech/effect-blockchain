@@ -1,4 +1,5 @@
-import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
+import { StellarAccountAddress, StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
+import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
@@ -45,7 +46,23 @@ const layer = StellarRelayer.layer().pipe(
   Layer.provide(FetchHttpClient.layer)
 )
 
+// the same node as an archive endpoint too: it serves the `getLedgers` metas of its own ledgers
+const indexerLayer = Layer.merge(StellarRelayer.layer(), StellarIndexer.layer({ confirmations: 0 })).pipe(
+  Layer.provideMerge(
+    StellarRpc.layer({
+      network: "StellarStandalone",
+      endpoints: [
+        { name: "quickstart", url: Redacted.make(url) },
+        { name: "archive", url: Redacted.make(url), archive: true }
+      ]
+    })
+  ),
+  Layer.provide(FetchHttpClient.layer)
+)
+
 const poll = Schedule.spaced("200 millis")
+
+const symbol = (name: string) => xdr.ScVal.scvSymbol(name).toXdr("base64")
 
 const accountEntry = (address: string) =>
   Effect.gen(function*() {
@@ -94,6 +111,50 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
         reason: { code: "txFailed", operations: ["paymentSuccess", "paymentNoDestination"] }
       })
     }).pipe(Effect.provide(layer)))
+
+  it.live("reads the fee event of a failed transaction, with its indexes, from getEvents and from the ledger meta", () =>
+    Effect.gen(function*() {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      const rpc = yield* StellarRpc.StellarRpc
+      const indexer = yield* StellarIndexer.StellarIndexer
+      const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
+      const { hash, maxLedger, signed } = yield* relayer.sign({
+        signer,
+        operations: [payment(Keypair.random().publicKey(), "1")]
+      })
+      yield* relayer.broadcast({ signed })
+      expect(yield* relayer.awaitConfirmation({ hash, maxLedger, poll })).toMatchObject({ _tag: "Failed" })
+      const transaction = yield* rpc.getTransaction({ hash })
+      const block = "ledger" in transaction ? transaction.ledger : BigInt(0)
+      const filter = {
+        contractIds: [StellarContractAddress.make(Asset.native().contractId(Networks.STANDALONE))] as const,
+        // 7 patterns, sent as two filters of one request: a `fee` event matches the first pattern of each
+        topics: [
+          [symbol("fee"), "**"],
+          ...["a", "b", "c", "d"].map((name) => [symbol(name)]),
+          [symbol("fee"), "*"],
+          [symbol("e")]
+        ],
+        includeFailed: true
+      }
+      const events = yield* indexer.fetchEvents({ ...filter, fromBlock: block, toBlock: block })
+      const archived = yield* indexer.fetchArchivedEvents({ filter, fromBlock: block, toBlock: block })
+      const fee = events.filter((event) => event.transactionHash === hash)
+      // charged before all transactions: the sentinels, not the position of the transaction
+      expect(fee).toMatchObject([{ transactionIndex: 0, operationIndex: 0 }])
+      // stellar-rpc v30 no longer sends `inSuccessfulContractCall`: only the ledger meta tells the failure
+      expect(fee[0].inSuccessfulContractCall).toBe(true)
+      expect(archived.events.filter((event) => event.transactionHash === hash)).toStrictEqual([
+        { ...fee[0], inSuccessfulContractCall: false }
+      ])
+      expect(archived.events.map((event) => ({ ...event, inSuccessfulContractCall: true }))).toStrictEqual(events)
+      const kept = yield* indexer.fetchArchivedEvents({
+        filter: { ...filter, includeFailed: false },
+        fromBlock: block,
+        toBlock: block
+      })
+      expect(kept.events).toStrictEqual(archived.events.filter((event) => event.transactionHash !== hash))
+    }).pipe(Effect.provide(indexerLayer)))
 
   it.live("reports a transaction that was never sent as Expired after maxLedger", () =>
     Effect.gen(function*() {

@@ -110,7 +110,8 @@ export type StellarEventsCursor = typeof StellarEventsCursor.Type
  *
  * - `contractIds`: 1 to 5 contracts (the RPC limit).
  * - `topics`: RPC topic filters, each a list of 1 to 4 segments: a base64 XDR `ScVal`, `"*"` (any one topic) or a
- *   final `"**"` (any number of topics). An event matches when it matches any filter.
+ *   final `"**"` (any number of topics). An event matches when it matches any filter. At most 25: they are sent as
+ *   up to 5 RPC filters of 5 (the RPC limits), and an event matching several is returned once.
  * - `limit`: page size, default 1000, at most 10000.
  * - `cursor`: the cursor of the previous page, to continue from it on the same endpoint.
  *
@@ -502,17 +503,19 @@ export const layer = (options: {
       }
 
       const getEventsOn = Effect.fnUntraced(function*(endpoint: Endpoint, filter: StellarEventsFilter) {
-        const { cursor, fromBlock, toBlock } = filter
+        const { cursor, fromBlock, toBlock, topics = [] } = filter
         const method = RpcMethods.getEvents.name
         const limit = filter.limit ?? 1000
         if (cursor === undefined) yield* guard(endpoint, fromBlock, toBlock)
         const page = yield* call(endpoint, RpcMethods.getEvents, {
           ...(cursor === undefined ? { startLedger: fromBlock, endLedger: toBlock + BigInt(1) } : {}),
-          filters: [{
-            type: "contract",
-            contractIds: filter.contractIds,
-            ...(filter.topics === undefined ? {} : { topics: filter.topics })
-          }],
+          filters: topics.length === 0
+            ? [{ type: "contract", contractIds: filter.contractIds }]
+            : Arr.chunksOf(topics, RpcMethods.MAX_TOPICS).map((topics) => ({
+              type: "contract" as const,
+              contractIds: filter.contractIds,
+              topics
+            })),
           pagination: { limit, ...(cursor === undefined ? {} : { cursor: cursor.cursor }) }
         }).pipe(
           Effect.mapError((error) =>

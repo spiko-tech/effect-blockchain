@@ -4,8 +4,9 @@
  * endpoint's retention are read from the ledgers of the archive endpoints. The stream options are described in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
  *
- * An event range is split into ranges of at most `maxBlockRange` ledgers, each paged with `getEvents`, and
- * `contractIds` into groups of 5, the RPC limit per filter (`MaxContractIDsLimit` in
+ * An event range is split into ranges of at most `maxBlockRange` ledgers, each paged with `getEvents`, `contractIds`
+ * into groups of 5 and `topics` into groups of 25, the RPC limits per request (`MaxContractIDsLimit`, and
+ * `MaxFiltersLimit` filters of `MaxTopicsLimit` topic patterns, in
  * https://github.com/stellar/go-stellar-sdk/blob/main/protocols/rpc/get_events.go). A page after a cursor is only
  * served by the endpoint that issued the cursor, so when it fails the group restarts once from its first page. Stellar
  * RPC keeps no past balances: a balance is read from the account entry at the head, then back through the `getLedgers`
@@ -62,6 +63,7 @@ import * as Schedule from "effect/Schedule"
 import * as Stream from "effect/Stream"
 import { accountBefore, accountChange, accountEntry } from "./internal/accountChange.ts"
 import { ledgerEvents, matchesTopics } from "./internal/ledgerEvents.ts"
+import { MAX_FILTERS, MAX_TOPICS } from "./internal/rpcMethods.ts"
 import type { StellarAccountAddress } from "./StellarAddress.ts"
 import type { StellarContractEvent } from "./StellarContractEvent.ts"
 import * as StellarNetwork from "./StellarNetwork.ts"
@@ -79,12 +81,19 @@ export const DEFAULT_MAX_BLOCK_RANGE = 10_000
 
 /**
  * A {@link StellarEventsFilter} without its paging fields (`limit`, `cursor`), over the inclusive ledger range
- * `[fromBlock, toBlock]`. `contractIds` has no size limit here.
+ * `[fromBlock, toBlock]`. `contractIds` and `topics` have no size limit here.
  *
  * @since 0.1.0
  * @category models
  */
-export type StellarIndexerFilter = Omit<StellarEventsFilter, "limit" | "cursor">
+export interface StellarIndexerFilter extends Omit<StellarEventsFilter, "limit" | "cursor"> {
+  /**
+   * Keeps the events of failed transactions (`inSuccessfulContractCall: false`): since protocol 23, their `fee` events
+   * on the native asset contract. Off by default. A regular endpoint on stellar-rpc v30.0.0 or later no longer sends
+   * the field, and returns these events whatever this option.
+   */
+  readonly includeFailed?: boolean | undefined
+}
 
 /**
  * The events of the ledgers `[fromBlock, toBlock]` (both inclusive), in chain order, emitted by
@@ -187,10 +196,11 @@ export class StellarIndexer extends Context.Service<StellarIndexer, {
   /** The latest ledger minus the configured confirmations, never below 0. */
   readonly lastConfirmedBlock: Effect.Effect<bigint, StellarRpcError>
   /**
-   * Every contract event matching `filter`, in chain order (event id order). Events of failed contract calls
-   * (`inSuccessfulContractCall: false`) are dropped. `fromBlock > toBlock` returns no events. Costs one `getEvents`
-   * request per page of results, and at least one per `maxBlockRange` ledgers and group of 5 contracts. `retry`
-   * retries a request failing with a transient reason ({@link JsonRpc.isTransient}), and is off by default.
+   * Every contract event matching `filter`, once and in chain order (event id order). Events of failed transactions
+   * (`inSuccessfulContractCall: false`) are dropped unless `includeFailed`. `fromBlock > toBlock` returns no events.
+   * Costs one `getEvents` request per page of results, and at least one per `maxBlockRange` ledgers, group of 5
+   * contracts and group of 25 topic patterns. `retry` retries a request failing with a transient reason
+   * ({@link JsonRpc.isTransient}), and is off by default.
    */
   readonly fetchEvents: (
     filter: StellarIndexerFilter,
@@ -202,9 +212,10 @@ export class StellarIndexer extends Context.Service<StellarIndexer, {
    */
   readonly streamEvents: (options: StellarIndexerStreamOptions) => Stream.Stream<StellarIndexerBatch, StellarRpcError>
   /**
-   * The events `fetchEvents` returns for `filter`, ids included, decoded from the `getLedgers` metas of the endpoints
-   * flagged `archive`, for ledgers a regular endpoint no longer retains. Every ledger of the range is downloaded (1 to
-   * 3 MB each on mainnet) and the range is returned as one batch. `fromBlock > toBlock` returns no events.
+   * The events `fetchEvents` returns for `filter`, ids and indexes included, decoded from the `getLedgers` metas of the
+   * endpoints flagged `archive`, for ledgers a regular endpoint no longer retains. Every ledger of the range is
+   * downloaded (1 to 3 MB each on mainnet) and the range is returned as one batch. `fromBlock > toBlock` returns no
+   * events.
    */
   readonly fetchArchivedEvents: (
     options: StellarIndexerArchivedEventsOptions
@@ -336,16 +347,22 @@ export const layer = (options: {
         filter: StellarIndexerFilter,
         options?: { readonly retry?: Schedule.Schedule<unknown, StellarRpcError> | undefined }
       ) => {
-        if (filter.fromBlock > filter.toBlock) return Effect.succeed([])
-        const groups = Arr.chunksOf(filter.contractIds, MAX_CONTRACT_IDS)
+        const { includeFailed = false, topics = [], ...query } = filter
+        if (query.fromBlock > query.toBlock) return Effect.succeed([])
+        const topicGroups = Arr.chunksOf(topics, MAX_FILTERS * MAX_TOPICS)
+        const groups = Arr.flatMap(
+          Arr.chunksOf(query.contractIds, MAX_CONTRACT_IDS),
+          (contractIds) =>
+            topicGroups.length === 0 ? [{ contractIds }] : topicGroups.map((topics) => ({ contractIds, topics }))
+        )
         const starts = Arr.makeBy(
-          Number((filter.toBlock - filter.fromBlock) / range) + 1,
-          (i) => filter.fromBlock + BigInt(i) * range
+          Number((query.toBlock - query.fromBlock) / range) + 1,
+          (i) => query.fromBlock + BigInt(i) * range
         )
         return Effect.forEach(starts, (fromBlock) => {
-          const toBlock = BigInt_.min(fromBlock + range - BigInt(1), filter.toBlock)
-          return Effect.forEach(groups, (contractIds) => {
-            const group = { ...filter, contractIds, fromBlock, toBlock, limit }
+          const toBlock = BigInt_.min(fromBlock + range - BigInt(1), query.toBlock)
+          return Effect.forEach(groups, (each) => {
+            const group = { ...each, fromBlock, toBlock, limit }
             // a cursor page has no fallback: when it fails, the group restarts once from its first page
             return Stream.paginate(
               Option.none<StellarEventsCursor>(),
@@ -362,8 +379,15 @@ export const layer = (options: {
               Effect.retry({ times: 1, while: (error) => "cursorPage" in error }),
               Effect.mapError((error) => "cursorPage" in error ? error.cursorPage : error)
             )
-          }).pipe(Effect.map((found) => groups.length > 1 ? Arr.sort(Arr.flatten(found), byId) : Arr.flatten(found)))
-        }).pipe(Effect.map((ranges) => Arr.flatten(ranges).filter((event) => event.inSuccessfulContractCall)))
+          }).pipe(Effect.map((found) =>
+            // an event matching the topic patterns of several groups comes once per group
+            groups.length > 1
+              ? Arr.dedupeAdjacentWith(Arr.sort(Arr.flatten(found), byId), (a, b) => a.id === b.id)
+              : Arr.flatten(found)
+          ))
+        }).pipe(
+          Effect.map((ranges) => Arr.flatten(ranges).filter((event) => includeFailed || event.inSuccessfulContractCall))
+        )
       })
 
       // one `getLedgers` page: from the archive endpoints only with `archive`, else from the regular ones and, once
@@ -517,7 +541,9 @@ export const layer = (options: {
             if (fromBlock > toBlock) return Effect.succeed({ fromBlock, toBlock, events: [] })
             const pages = Number((toBlock - fromBlock) / pageSize) + 1
             const read = (ledger: StellarLedger) =>
-              ledgerEvents(ledger, filter.contractIds).filter((event) => matchesTopics(filter.topics, event.topics))
+              ledgerEvents(ledger, filter.contractIds, filter.includeFailed).filter((event) =>
+                matchesTopics(filter.topics, event.topics)
+              )
             return Effect.forEach(
               Arr.makeBy(pages, (i) => fromBlock + BigInt(i) * pageSize),
               (start) =>
