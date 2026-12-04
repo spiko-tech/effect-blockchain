@@ -319,7 +319,7 @@ describe("StellarRpc fixtures", () => {
         name: "quasar",
         cases: ["getNetwork", "getTransaction-success", "getTransaction-failed", "getTransaction-not-found"]
       }])((rpc) => Effect.forEach(hashes, (hash) => rpc.getTransaction({ hash })))
-      const range = { latestLedger: BigInt(65509517), oldestLedger: BigInt(65388558) }
+      const range = { endpoint: "quasar", latestLedger: BigInt(65509517), oldestLedger: BigInt(65388558) }
       expect(success).toMatchObject({
         status: "SUCCESS",
         ...range,

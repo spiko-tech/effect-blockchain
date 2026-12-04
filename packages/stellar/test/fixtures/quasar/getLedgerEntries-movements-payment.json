@@ -1,0 +1,15 @@
+{
+  "provider": "quasar",
+  "network": "Stellar",
+  "recordedAt": "2026-12-04",
+  "request": {
+    "method": "getLedgerEntries",
+    "params": {
+      "keys": [
+        "AAAAAAAAAAB3TX0FFQ7WfqdZOll0rBp2ChNnI3DuMFtRNc8asKeVdA=="
+      ]
+    }
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"entries\":[{\"key\":\"AAAAAAAAAAB3TX0FFQ7WfqdZOll0rBp2ChNnI3DuMFtRNc8asKeVdA==\",\"xdr\":\"AAAAAAAAAAB3TX0FFQ7WfqdZOll0rBp2ChNnI3DuMFtRNc8asKeVdAAAAAAAAAAAA+vXEAAAAAEAAAAEAAAAAAAAAAAAAAAAAA8PFAAAAAMAAAAAJAwMYVvzQ2oCNeT+Zb4t5dUoUxhhrqrmAFs/kXJH0NcAAAAKAAAAAEaQSWMtHK8hFatmaDymiyPMCB9XgpF3aYoEeH/Jfx2UAAAACgAAAAB2CTxLTOn4wWrApIe8OtMDcoJgdB5TeIgTbmgTKtbuggAAAA8AAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAGAAAAAAAAAAMAAAABAAAAAGZOIRBKAp8KE32LNh1pEjO8YLNnRtrMr1X3p4on51OwAAAAAQAAAABmTiEQSgKfChN9izYdaRIzvGCzZ0bazK9V96eKJ+dTsAAAAAEAAAAAZk4hEEoCnwoTfYs2HWkSM7xgs2dG2syvVfeniifnU7AAAAADAAAAAAPr1xkAAAAAaxA14A==\",\"lastModifiedLedgerSeq\":65787673,\"extXdr\":\"AAAAAQAAAAEAAAAAZk4hEEoCnwoTfYs2HWkSM7xgs2dG2syvVfeniifnU7AAAAAA\"}],\"latestLedger\":65817677}}"
+}

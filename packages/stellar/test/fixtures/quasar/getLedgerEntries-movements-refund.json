@@ -1,0 +1,15 @@
+{
+  "provider": "quasar",
+  "network": "Stellar",
+  "recordedAt": "2026-12-04",
+  "request": {
+    "method": "getLedgerEntries",
+    "params": {
+      "keys": [
+        "AAAAAAAAAABK25fxynlWG0fD3A1zB9eNLQhAciVJ9sfDd4DmD9z/WA=="
+      ]
+    }
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"entries\":[{\"key\":\"AAAAAAAAAABK25fxynlWG0fD3A1zB9eNLQhAciVJ9sfDd4DmD9z/WA==\",\"xdr\":\"AAAAAAAAAABK25fxynlWG0fD3A1zB9eNLQhAciVJ9sfDd4DmD9z/WAAAAAAByJs0A+j1BQAAAAoAAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAPr1xgAAAAAaxA12w==\",\"lastModifiedLedgerSeq\":65787672,\"extXdr\":\"AAAAAA==\"}],\"latestLedger\":65817677}}"
+}

@@ -1,0 +1,66 @@
+{
+  "provider": "quasar",
+  "network": "Stellar",
+  "recordedAt": "2026-12-04",
+  "request": {
+    "method": "getEvents",
+    "params": {
+      "startLedger": 65787672,
+      "endLedger": 65787675,
+      "filters": [
+        {
+          "type": "contract",
+          "contractIds": [
+            "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
+          ],
+          "topics": [
+            [
+              "AAAADwAAAAh0cmFuc2Zlcg==",
+              "AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=",
+              "*",
+              "*"
+            ],
+            [
+              "AAAADwAAAAh0cmFuc2Zlcg==",
+              "*",
+              "AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=",
+              "*"
+            ],
+            [
+              "AAAADwAAAARtaW50",
+              "AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=",
+              "*"
+            ],
+            [
+              "AAAADwAAAARidXJu",
+              "AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=",
+              "*"
+            ],
+            [
+              "AAAADwAAAAhjbGF3YmFjaw==",
+              "AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=",
+              "*"
+            ]
+          ]
+        },
+        {
+          "type": "contract",
+          "contractIds": [
+            "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
+          ],
+          "topics": [
+            [
+              "AAAADwAAAANmZWUA",
+              "AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ="
+            ]
+          ]
+        }
+      ],
+      "pagination": {
+        "limit": 1000
+      }
+    }
+  },
+  "status": 200,
+  "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[{\"type\":\"contract\",\"ledger\":65787673,\"ledgerClosedAt\":\"2026-12-02T15:14:40Z\",\"contractId\":\"CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA\",\"id\":\"0282555904014942208-0000000173\",\"operationIndex\":0,\"transactionIndex\":0,\"txHash\":\"8e2216c1f697a5b97a7692d543eebc87c56ed4c47f64c5ce6b10cab8f2752ce4\",\"topic\":[\"AAAADwAAAANmZWUA\",\"AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=\"],\"value\":\"AAAACgAAAAAAAAAAAAAAAAAAAGQ=\"},{\"type\":\"contract\",\"ledger\":65787673,\"ledgerClosedAt\":\"2026-12-02T15:14:40Z\",\"contractId\":\"CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA\",\"id\":\"0282555904015654912-0000000000\",\"operationIndex\":0,\"transactionIndex\":174,\"txHash\":\"8e2216c1f697a5b97a7692d543eebc87c56ed4c47f64c5ce6b10cab8f2752ce4\",\"topic\":[\"AAAADwAAAAh0cmFuc2Zlcg==\",\"AAAAEgAAAAAAAAAAd019BRUO1n6nWTpZdKwadgoTZyNw7jBbUTXPGrCnlXQ=\",\"AAAAEgAAAAAAAAAAheEQpakxdYi2nrCO+HJRjQNaAQZ/nV6gIqwSx+Rzza0=\",\"AAAADgAAAAZuYXRpdmUAAA==\"],\"value\":\"AAAACgAAAAAAAAAAAAAAAAADDNw=\"}],\"cursor\":\"0282555912604876799-4294967295\",\"latestLedger\":65817677,\"oldestLedger\":65696718,\"latestLedgerCloseTime\":\"1796374514\",\"oldestLedgerCloseTime\":\"1795769662\"}}"
+}

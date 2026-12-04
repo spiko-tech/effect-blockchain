@@ -5,8 +5,10 @@
 //
 // Stellar RPC only keeps about 7 days of ledgers, so the pinned range falls out of the retention window: pass a recent
 // `startLedger` (a ledger with EUTBL and USTBL events) to move it, then update the values the tests assert.
-import { Account, Keypair, Networks, Operation, TransactionBuilder, xdr } from "@stellar/stellar-sdk"
+import { Account, Asset, Keypair, Networks, Operation, TransactionBuilder, xdr } from "@stellar/stellar-sdk"
 import { type Case, record, secret } from "../../core/scripts/recordFixtures.ts"
+import { topicsOf } from "../src/internal/nativeMovements.ts"
+import { StellarAccountAddress } from "../src/StellarAddress.ts"
 
 // tokenized fund tokens
 const EUTBL = "CBGV2QFQBBGEQRUKUMCPO3SZOHDDYO6SCP5CH6TW7EALKVHCXTMWDDOF"
@@ -45,6 +47,15 @@ const transactions = {
   "failed-fee-bump": "f575e03ba3b857e660410be887643c78932a5cbb3be80050ef0bd0949d0fdbaf",
   "not-found": "ab".repeat(32)
 }
+
+// accounts whose last change, when recorded on 2026-12-04, is one transaction they paid for: a payment in ledger
+// 65787673, and a Soroban call with a fee refund in ledger 65787672. Stellar RPC only serves them for about 7 days: to
+// record them again, pick the payers of recent `fee` events whose account entry was last modified in that ledger.
+const movements = {
+  payment: { address: "GB3U27IFCUHNM7VHLE5FS5FMDJ3AUE3HENYO4MC3KE246GVQU6KXJSLH", ledger: 65787673 },
+  refund: { address: "GBFNXF7RZJ4VMG2HYPOA24YH26GS2CCAOISUT5WHYN3YBZQP3T7VQWGG", ledger: 65787672 }
+}
+const NATIVE = Asset.native().contractId(Networks.PUBLIC)
 
 const accountKey = (address: string) =>
   xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrAccountId() }))
@@ -136,7 +147,40 @@ const cases: ReadonlyArray<Case> = [
     name: `getTransaction-${name}`,
     method: "getTransaction",
     params: { hash }
-  }))
+  })),
+  // what `fetchNativeMovements` reads over the ledger of the transaction and the ledgers around it
+  ...Object.entries(movements).flatMap(([name, { address, ledger }]): Array<Case> => {
+    const topics = topicsOf(StellarAccountAddress.make(address))
+    return [
+      {
+        name: `getLedgerEntries-movements-${name}`,
+        method: "getLedgerEntries",
+        params: { keys: [accountKey(address)] }
+      },
+      { name: `getLedgers-movements-${name}`, method: "getLedgers", params: ledgers(ledger) },
+      {
+        name: `getEvents-movements-${name}`,
+        method: "getEvents",
+        params: {
+          startLedger: ledger - 1,
+          endLedger: ledger + 2,
+          filters: [topics.slice(0, 5), topics.slice(5)].map((topics) => ({
+            type: "contract",
+            contractIds: [NATIVE],
+            topics
+          })),
+          pagination: { limit: 1000 }
+        }
+      },
+      {
+        name: `getTransaction-movements-${name}`,
+        method: "getTransaction",
+        params: (replies) => ({
+          hash: JSON.parse(replies.get(`getEvents-movements-${name}`) ?? "").result.events[0].txHash
+        })
+      }
+    ]
+  })
 ]
 
 const archiveCases: ReadonlyArray<Case> = [

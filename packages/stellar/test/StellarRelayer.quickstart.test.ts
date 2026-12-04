@@ -11,6 +11,7 @@ import {
   nativeToScVal,
   Networks,
   Operation,
+  scValToBigInt,
   StrKey,
   TransactionBuilder,
   xdr
@@ -59,6 +60,15 @@ const indexerLayer = Layer.merge(StellarRelayer.layer(), StellarIndexer.layer({ 
   ),
   Layer.provide(FetchHttpClient.layer)
 )
+
+// ranges of 5 ledgers: the movements below span several
+const movementsLayer = Layer.merge(StellarRelayer.layer(), StellarIndexer.layer({ confirmations: 0, maxBlockRange: 5 }))
+  .pipe(
+    Layer.provideMerge(
+      StellarRpc.layer({ network: "StellarStandalone", endpoints: [{ name: "quickstart", url: Redacted.make(url) }] })
+    ),
+    Layer.provide(FetchHttpClient.layer)
+  )
 
 const poll = Schedule.spaced("200 millis")
 
@@ -338,4 +348,100 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
       const sponsor = ext.type === "v1" ? ext.v1.sponsoringId : null
       expect(sponsor ? StrKey.encodeEd25519PublicKey(sponsor.ed25519.toBytes()) : undefined).toBe(signer.address)
     }).pipe(Effect.provide(layer)))
+
+  it.live("reads the native movements of an account from its creation on, checked in ranges of 5 ledgers", () =>
+    Effect.gen(function*() {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      const rpc = yield* StellarRpc.StellarRpc
+      const indexer = yield* StellarIndexer.StellarIndexer
+      const [account, other] = yield* Effect.forEach(
+        [Keypair.random(), Keypair.random()],
+        (key) => StellarSigner.fromPrivateKey({ key: Redacted.make(key.secret()) })
+      )
+      const send = Effect.fnUntraced(function*(signer: StellarSigner.StellarSigner, operation: string) {
+        const { hash, maxLedger, signed } = yield* relayer.sign({ signer, operations: [operation] })
+        yield* relayer.broadcast({ signed })
+        yield* relayer.awaitConfirmation({ hash, maxLedger, poll })
+        return hash
+      })
+      const fromBlock = (yield* rpc.getLatestLedger).sequence
+      yield* Effect.all([fund(account.address), fund(other.address)])
+      yield* Effect.ignore(
+        send(other, Operation.createStellarAssetContract({ asset: Asset.native() }).toXdr("base64"))
+      )
+      const received = yield* send(other, payment(account.address, "1"))
+      const sent = yield* send(account, payment(other.address, "2"))
+      const failed = yield* send(account, payment(Keypair.random().publicKey(), "1"))
+      const called = yield* send(
+        account,
+        Operation.invokeContractFunction({
+          contract: Asset.native().contractId(Networks.STANDALONE),
+          function: "transfer",
+          args: [
+            new Address(account.address).toScVal(),
+            new Address(other.address).toScVal(),
+            nativeToScVal(3, { type: "i128" })
+          ]
+        }).toXdr("base64")
+      )
+      const toBlock = (yield* rpc.getLatestLedger).sequence
+      const movements = yield* indexer.fetchNativeMovements({ address: account.address, fromBlock, toBlock })
+      const xlm = (amount: number) => BigInt(amount) * BigInt(10_000_000)
+      expect(movements).toMatchObject([
+        // friendbot creates the account with 10000 XLM
+        { valueIn: xlm(10_000), valueOut: BigInt(0), fee: BigInt(0), failed: false, transfers: [{ kind: "transfer" }] },
+        {
+          transactionHash: received,
+          valueIn: xlm(1),
+          valueOut: BigInt(0),
+          fee: BigInt(0),
+          failed: false,
+          transfers: [{ kind: "transfer", from: other.address, to: account.address, value: xlm(1), operationIndex: 0 }]
+        },
+        {
+          transactionHash: sent,
+          valueIn: BigInt(0),
+          valueOut: xlm(2),
+          fee: BigInt(100),
+          failed: false,
+          transfers: [{ kind: "transfer", from: account.address, to: other.address, value: xlm(2), operationIndex: 0 }]
+        },
+        {
+          transactionHash: failed,
+          valueIn: BigInt(0),
+          valueOut: BigInt(0),
+          fee: BigInt(100),
+          failed: true,
+          transfers: []
+        },
+        {
+          transactionHash: called,
+          valueIn: BigInt(0),
+          valueOut: BigInt(3),
+          failed: false,
+          transfers: [{ kind: "transfer", from: account.address, to: other.address, value: BigInt(3) }]
+        }
+      ])
+      for (const movement of movements) {
+        const transaction = yield* rpc.getTransaction({ hash: movement.transactionHash })
+        expect(transaction).toMatchObject({ ledger: movement.block, applicationOrder: movement.transactionIndex })
+      }
+      // the charge of the Soroban call and its refund, a negative `fee` event after all transactions
+      const fees = (yield* indexer.fetchEvents({
+        contractIds: [StellarContractAddress.make(Asset.native().contractId(Networks.STANDALONE))],
+        topics: [[symbol("fee"), "*"]],
+        fromBlock: movements[4].block,
+        toBlock: movements[4].block
+      })).filter((event) => event.transactionHash === called).map((event) =>
+        scValToBigInt(xdr.ScVal.fromXdr(event.value, "base64"))
+      )
+      expect(fees.map((fee) => fee > BigInt(0))).toStrictEqual([true, false])
+      expect(movements[4].fee).toBe(fees[0] + fees[1])
+      const balance = (yield* accountEntry(account.address)).balance
+      expect(movements.reduce((total, each) => total + each.valueIn - each.valueOut - each.fee, BigInt(0))).toBe(
+        balance
+      )
+      expect(yield* indexer.fetchNativeMovements({ address: account.address, fromBlock: toBlock + BigInt(1), toBlock }))
+        .toStrictEqual([])
+    }).pipe(Effect.provide(movementsLayer)))
 })
