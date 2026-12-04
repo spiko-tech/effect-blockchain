@@ -1,5 +1,37 @@
 # @effect-blockchain/evm
 
+## 0.8.0
+
+### Minor Changes
+
+- [#134](https://github.com/spiko-tech/effect-blockchain/pull/134) [`663c18f`](https://github.com/spiko-tech/effect-blockchain/commit/663c18fdc36f3681645dc1888a04c8759ff642fb) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fetch the native movements of an address per transaction.
+  
+  - `EvmIndexer.fetchNativeMovements({ address, fromBlock, toBlock, retry? })` returns one `EvmNativeMovement` per
+    transaction that moved native coin from or to the address or made it pay a fee:
+    `{ transactionHash, block, transactionIndex, valueIn, valueOut, fee, failed, transfers }`, in wei, ordered by block
+    then by position in the block. Each `EvmNativeTransfer` is `{ from, to, value, internal }`.
+  - The changed blocks are found by bisection of the balance and the transaction count for an address without code, and
+    by reading the balance at every block for an address with code. Internal transfers are read with
+    `debug_traceBlockByNumber`, only for a block its transactions and receipts do not explain.
+  - Each range of at most `maxBlockRange` blocks is checked against the change of the balance and fails with
+    `EvmNativeMovementsMismatch` when they differ.
+  - `EvmIndexer.nativeTransfersOf(address, frame)` lists the transfers of an address in an `EvmCallFrame`.
+  - `EvmRpc.getCode` reads `eth_getCode` at a block.
+  - `EvmTransactionReceipt` types the optional `contractAddress`.
+
+- [#131](https://github.com/spiko-tech/effect-blockchain/pull/131) [`14f6d79`](https://github.com/spiko-tech/effect-blockchain/commit/14f6d793c077ec7cf826ecd7815aa30b7d2f88d9) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Add block receipts, full blocks, call traces and fee fields to `EvmRpc`
+  
+  - `EvmRpc.getBlockReceipts` reads the receipts of a block in one `eth_getBlockReceipts`, in block order.
+  - `EvmRpc.getBlockByNumber` takes `fullTransactions: true` and then returns an `EvmBlockWithTransactions`.
+  - `EvmRpc.traceTransaction` and `EvmRpc.traceBlockByNumber` read `debug_traceTransaction` and
+    `debug_traceBlockByNumber` with the `callTracer`, as `EvmCallFrame` trees (new `EvmTrace` module).
+  - `EvmRpc.getTransactionCount` accepts `blockNumber` besides `blockTag`.
+  - `EvmTransactionReceipt` types the optional `l1Fee`, `blobGasUsed` and `blobGasPrice`, and
+    `EvmTransaction.totalFee` computes the fee a receipt's sender paid.
+  - `EvmBlock` types the optional `withdrawals` (`EvmWithdrawal`).
+  - `EvmBlock`, `EvmTransaction` and `EvmTransactionReceipt` keep every field they do not type as the node returned
+    it, instead of dropping it.
+
 ## 0.7.0
 
 ### Minor Changes
