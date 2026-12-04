@@ -1,8 +1,8 @@
 /**
- * Reads the Soroban events of a set of contracts and the native (XLM) balance of an account over confirmed ledgers,
- * on top of {@link StellarRpc}, once or as a stream following the confirmed head. Events older than a regular
- * endpoint's retention are read from the ledgers of the archive endpoints. The stream options are described in
- * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
+ * Reads the Soroban events of a set of contracts and the native (XLM) balance and movements of an account over
+ * confirmed ledgers, on top of {@link StellarRpc}, once or as a stream following the confirmed head. Events older than
+ * a regular endpoint's retention are read from the ledgers of the archive endpoints. The stream options are described
+ * in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
  *
  * An event range is split into ranges of at most `maxBlockRange` ledgers, each paged with `getEvents`, `contractIds`
  * into groups of 5 and `topics` into groups of 25, the RPC limits per request (`MaxContractIDsLimit`, and
@@ -49,7 +49,7 @@
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
-import { Keypair, StrKey, xdr } from "@stellar/stellar-sdk"
+import { Asset, Keypair, StrKey, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
@@ -60,15 +60,18 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Order from "effect/Order"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { accountBefore, accountChange, accountEntry } from "./internal/accountChange.ts"
 import { ledgerEvents, matchesTopics } from "./internal/ledgerEvents.ts"
+import * as NativeMovements from "./internal/nativeMovements.ts"
 import { MAX_FILTERS, MAX_TOPICS } from "./internal/rpcMethods.ts"
-import type { StellarAccountAddress } from "./StellarAddress.ts"
+import { StellarAccountAddress, StellarContractAddress } from "./StellarAddress.ts"
 import type { StellarContractEvent } from "./StellarContractEvent.ts"
 import * as StellarNetwork from "./StellarNetwork.ts"
 import type { StellarEventsCursor, StellarEventsFilter, StellarLedger } from "./StellarRpc.ts"
 import { StellarRpc, StellarRpcError } from "./StellarRpc.ts"
+import type { StellarTransactionHash } from "./StellarTransactionHash.ts"
 
 /**
  * The default `maxBlockRange`: 10000 ledgers, the most a Stellar RPC scans per request (`LedgerScanLimit` in
@@ -189,6 +192,70 @@ export interface StellarIndexerNativeBalanceOptions {
 }
 
 /**
+ * One event of the native asset contract that moved XLM from or to an address, in stroops. `kind` is the event name
+ * of CAP-67 (https://github.com/stellar/stellar-protocol/blob/master/core/cap-0067.md): a `transfer` has `from` and
+ * `to`, a `mint` only `to`, a `burn` and a `clawback` only `from`. An end is the strkey of an account (`G`), a contract
+ * (`C`), a claimable balance (`B`) or a liquidity pool (`L`), and `operationIndex` is the operation that emitted it.
+ *
+ * @since 0.10.0
+ * @category models
+ */
+export interface StellarNativeTransfer {
+  readonly kind: "transfer" | "mint" | "burn" | "clawback"
+  readonly from?: string
+  readonly to?: string
+  readonly value: bigint
+  readonly operationIndex: number
+}
+
+/**
+ * What one transaction moved of the XLM of an address, in stroops, returned by
+ * {@link StellarIndexer.Service.fetchNativeMovements}. `transfers` lists the transfers from or to the address in
+ * execution order, without the fee: `valueIn` and `valueOut` are its sums, and `fee` is what the address paid for the
+ * transaction, refund deducted, 0 when another account paid. `transactionIndex` is the application order of the
+ * transaction in its ledger, from 1. A `failed` transaction only pays its fee.
+ *
+ * @since 0.10.0
+ * @category models
+ */
+export interface StellarNativeMovement {
+  readonly transactionHash: StellarTransactionHash
+  readonly block: bigint
+  readonly transactionIndex: number
+  readonly valueIn: bigint
+  readonly valueOut: bigint
+  readonly fee: bigint
+  readonly failed: boolean
+  readonly transfers: ReadonlyArray<StellarNativeTransfer>
+}
+
+/**
+ * The movements read for `address` over `[fromBlock, toBlock]` do not add up to the change of its XLM balance:
+ * `expected` is the balance at `toBlock` minus the balance at `fromBlock - 1`, `actual` the sum of `valueIn - valueOut
+ * - fee` over the movements. Nothing read for this range can be trusted.
+ *
+ * @since 0.10.0
+ * @category errors
+ */
+export class StellarNativeMovementsMismatch
+  extends Schema.TaggedError<StellarNativeMovementsMismatch>()("StellarNativeMovementsMismatch", {
+    address: StellarAccountAddress,
+    fromBlock: Schema.BigInt,
+    toBlock: Schema.BigInt,
+    expected: Schema.BigInt,
+    actual: Schema.BigInt
+  })
+{
+  /**
+   * @since 0.10.0
+   */
+  override get message(): string {
+    return `the native movements of ${this.address} over [${this.fromBlock}, ${this.toBlock}] add up to ${this.actual}` +
+      `, its balance changed by ${this.expected}`
+  }
+}
+
+/**
  * @since 0.1.0
  * @category services
  */
@@ -255,6 +322,36 @@ export class StellarIndexer extends Context.Service<StellarIndexer, {
     }
   ) => Effect.Effect<ReadonlyArray<bigint>, StellarRpcError>
   /**
+   * One record per transaction that moved XLM from or to `address` or made it pay a fee in `[fromBlock, toBlock]`,
+   * ordered by block, then by position in the block. `fromBlock > toBlock` returns no record. Reads the `transfer`,
+   * `mint`, `burn`, `clawback` and `fee` events of the native asset contract that name `address` (CAP-67), those of
+   * failed transactions included, and each of their transactions with `getTransaction` for its status and its position.
+   * Each range of at most `maxBlockRange` ledgers is checked against the change of the balance of `address`, and fails
+   * with {@link StellarNativeMovementsMismatch} when they differ.
+   *
+   * Costs one `fetchEvents` over the range, one `getTransaction` per record and one `fetchNativeBalances`, which reads
+   * one ledger per ledger that changed the account since `fromBlock`, up to the head. `retry` works as in
+   * {@link fetchNativeBalance}. A transaction the endpoint no longer holds fails `Pruned`.
+   *
+   * Blind spots: an endpoint retains about 7 days of events and transactions, and an older range fails `Pruned`. The
+   * events of classic operations exist since protocol 23, on a node that emits them (`EMIT_CLASSIC_EVENTS` in
+   * https://github.com/stellar/stellar-core/blob/master/src/transactions/EventManager.cpp): a range without them
+   * fails the check. An account merged after `fromBlock` reads a
+   * balance of 0 at every ledger, so its ranges fail the check unless their movements add up to 0. A contract address
+   * is not supported: its XLM is a contract data entry, which the balance read does not cover. Reserves, sponsorships
+   * and liabilities move no XLM and give no record. The muxed id of a destination is not returned.
+   *
+   * @since 0.10.0
+   */
+  readonly fetchNativeMovements: (
+    options: {
+      readonly address: StellarAccountAddress
+      readonly fromBlock: bigint
+      readonly toBlock: bigint
+      readonly retry?: Schedule.Schedule<unknown, StellarRpcError> | undefined
+    }
+  ) => Effect.Effect<ReadonlyArray<StellarNativeMovement>, StellarRpcError | StellarNativeMovementsMismatch>
+  /**
    * The native balance of `address` at every `step` ledgers from `fromBlock` on, following the confirmed head. The
    * first sample is read like `fetchNativeBalance`. A later sample reads the account entry at the head, unless an
    * earlier read already covers it, and when the account changed since the sample, every ledger since the previous
@@ -276,6 +373,11 @@ export const DEFAULT_POLL_INTERVAL: Duration.Duration = Confirmations.DEFAULT_PO
 const MAX_CONTRACT_IDS = 5
 
 const byId = Order.mapInput(Order.String, (event: StellarContractEvent) => event.id)
+
+const byPosition = Order.combine(
+  Order.mapInput(Order.BigInt, (movement: StellarNativeMovement) => movement.block),
+  Order.mapInput(Order.Number, (movement: StellarNativeMovement) => movement.transactionIndex)
+)
 
 // a balance that holds from the ledger it was read at until `until`
 interface KnownBalance {
@@ -533,6 +635,111 @@ export const layer = (options: {
               })))
         )
 
+      const fetchNativeBalances = Effect.fn("StellarIndexer.fetchNativeBalances")((
+        { address, archive = false, blocks, retry }: {
+          readonly address: StellarAccountAddress
+          readonly blocks: ReadonlyArray<bigint>
+          readonly archive?: boolean | undefined
+          readonly retry?: Schedule.Schedule<unknown, StellarRpcError> | undefined
+        }
+      ): Effect.Effect<ReadonlyArray<bigint>, StellarRpcError> =>
+        Arr.isReadonlyArrayNonEmpty(blocks)
+          ? Effect.map(balancesAt(address, blocks, retry, archive), ({ balances }) => balances)
+          : Effect.succeed([])
+      )
+
+      const nativeContract = StellarContractAddress.make(
+        Asset.native().contractId(StellarNetwork.toPassphrase(rpc.network))
+      )
+
+      // the movement of the transaction of `events`, with the status and the position `getTransaction` gives it
+      const movementOf = (
+        address: StellarAccountAddress,
+        events: Arr.NonEmptyReadonlyArray<StellarContractEvent>,
+        retry: Schedule.Schedule<unknown, StellarRpcError> | undefined
+      ) => {
+        const { blockNumber: block, transactionHash } = events[0]
+        // a transaction missing on an endpoint behind its ledger is retried like a failed request
+        const transaction = Effect.flatMap(rpc.getTransaction({ hash: transactionHash }), (transaction) => {
+          if (transaction.status !== "NOT_FOUND") return Effect.succeed(transaction)
+          const { endpoint, latestLedger, oldestLedger } = transaction
+          return Effect.fail(
+            new StellarRpcError({
+              reason: block < oldestLedger
+                ? new JsonRpc.Pruned()
+                : block > latestLedger
+                ? new JsonRpc.Lagging({ head: latestLedger, toBlock: block })
+                : new JsonRpc.InvalidResponse(),
+              method: "getTransaction",
+              endpoint,
+              cause: new Error(
+                `transaction ${transactionHash} of ledger ${block} not found in [${oldestLedger}, ${latestLedger}]`
+              )
+            })
+          )
+        })
+        return Effect.flatMap(retrying(transaction, retry), ({ applicationOrder, status }) =>
+          Effect.try({
+            try: () =>
+              NativeMovements.movementOf(
+                address,
+                { transactionHash, block, transactionIndex: applicationOrder, failed: status === "FAILED" },
+                events
+              ),
+            // an event does not name the endpoint that returned it
+            catch: (cause) =>
+              new StellarRpcError({
+                reason: new JsonRpc.InvalidResponse(),
+                method: "getEvents",
+                endpoint: "unknown",
+                cause
+              })
+          }))
+      }
+
+      const fetchNativeMovements = Effect.fn("StellarIndexer.fetchNativeMovements")(
+        function*({ address, fromBlock, retry, toBlock }: {
+          readonly address: StellarAccountAddress
+          readonly fromBlock: bigint
+          readonly toBlock: bigint
+          readonly retry?: Schedule.Schedule<unknown, StellarRpcError> | undefined
+        }) {
+          if (fromBlock > toBlock) return []
+          const ranges = Arr.makeBy(Number((toBlock - fromBlock) / range) + 1, (i) => {
+            const start = fromBlock + BigInt(i) * range
+            return { fromBlock: start, toBlock: BigInt_.min(start + range - BigInt(1), toBlock) }
+          })
+          const balances = yield* fetchNativeBalances({
+            address,
+            blocks: [fromBlock - BigInt(1), ...ranges.map((each) => each.toBlock)],
+            retry
+          })
+          const topics = NativeMovements.topicsOf(address)
+          const movements = yield* Effect.forEach(ranges, (each, index) =>
+            Effect.gen(function*() {
+              const events = yield* fetchEvents(
+                { contractIds: [nativeContract], topics, ...each, includeFailed: true },
+                { retry }
+              )
+              const read = yield* Effect.forEach(
+                Object.values(Arr.groupBy(events, (event) => event.transactionHash)),
+                (events) => movementOf(address, events, retry)
+              )
+              // a `fee` event takes a sentinel index instead of its transaction's, so the events do not give the order
+              const movements = Arr.sort(read, byPosition)
+              const expected = balances[index + 1] - balances[index]
+              const actual = movements.reduce(
+                (total, movement) => total + movement.valueIn - movement.valueOut - movement.fee,
+                BigInt(0)
+              )
+              return expected === actual
+                ? movements
+                : yield* new StellarNativeMovementsMismatch({ address, ...each, expected, actual })
+            }))
+          return Arr.flatten(movements)
+        }
+      )
+
       return StellarIndexer.of({
         lastConfirmedBlock,
         fetchEvents,
@@ -558,13 +765,8 @@ export const layer = (options: {
         fetchNativeBalance: Effect.fn("StellarIndexer.fetchNativeBalance")((
           { address, archive = false, block, retry }
         ) => Effect.map(balancesAt(address, [block], retry, archive), ({ balances }) => balances[0])),
-        fetchNativeBalances: Effect.fn("StellarIndexer.fetchNativeBalances")((
-          { address, archive = false, blocks, retry }
-        ): Effect.Effect<ReadonlyArray<bigint>, StellarRpcError> =>
-          Arr.isReadonlyArrayNonEmpty(blocks)
-            ? Effect.map(balancesAt(address, blocks, retry, archive), ({ balances }) => balances)
-            : Effect.succeed([])
-        ),
+        fetchNativeBalances,
+        fetchNativeMovements,
         streamNativeBalance: (
           { address, archive = false, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
         ) => {

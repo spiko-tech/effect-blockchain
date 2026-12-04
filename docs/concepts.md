@@ -72,13 +72,13 @@ reads the balances at many blocks for the cost of one read at the lowest of them
 Every indexer reads the native balance of an address at many blocks with `fetchNativeBalances`, in the order of the
 blocks, and `fetchNativeBalance` reads one block through it.
 
-`fetchNativeMovements` (EVM, Solana and Starknet) returns one record per transaction that moved the native coin of an
-address over `[fromBlock, toBlock]`, ordered by block, then by position in the block. On EVM and Starknet a record
+Every indexer returns one record per transaction that moved the native coin of an address over `[fromBlock, toBlock]`
+with `fetchNativeMovements`, ordered by block, then by position in the block. On EVM, Starknet and Stellar a record
 holds `valueIn`, `valueOut`, the `fee` the address paid, `failed`, and the `transfers` from or to the address in
 execution order: `valueIn` and `valueOut` are the sums of `transfers`, the fee is never one of them, and a failed
 transaction only has its fee. On Solana a record holds `change`, the signed net change of the balance without the fee,
 `fee` and `failed`. The sum of the records is checked against the balance at `toBlock` minus the balance at
-`fromBlock - 1`, for each range of `maxBlockRange` blocks on EVM and Starknet. A difference fails with
+`fromBlock - 1`, for each range of `maxBlockRange` blocks on EVM, Starknet and Stellar. A difference fails with
 `<Chain>NativeMovementsMismatch`, which holds `expected` and `actual`: save no record of that range. There is no stream:
 the caller reads one range after the other.
 

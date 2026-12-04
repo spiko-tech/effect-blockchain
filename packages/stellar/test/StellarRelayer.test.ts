@@ -52,7 +52,7 @@ const setup = (initial: Node, options?: Parameters<typeof StellarRelayer.layer>[
         Effect.sync((): StellarRpc.StellarTransactionInfo => {
           node.polls++
           const { head, oldest = 1, transaction } = node.current
-          const range = { latestLedger: BigInt(head), oldestLedger: BigInt(oldest) }
+          const range = { endpoint: "fake", latestLedger: BigInt(head), oldestLedger: BigInt(oldest) }
           return transaction === undefined ? { status: "NOT_FOUND", ...range } : {
             status: transaction.status ?? "SUCCESS",
             ...range,

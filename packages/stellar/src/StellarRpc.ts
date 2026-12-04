@@ -236,17 +236,24 @@ export interface StellarLedgerEntry {
 }
 
 /**
- * A `getTransaction` reply, with the ledger range the endpoint holds transactions for. A transaction in a ledger has
- * its `ledger`, its close time `createdAt` in unix seconds, its `applicationOrder` in the ledger and its envelope,
- * result and meta as base64 XDR, left undecoded. `FAILED` is in a ledger too: its operations had no effect.
+ * A `getTransaction` reply, with the name of the `endpoint` that answered and the ledger range it holds transactions
+ * for. A transaction in a ledger has its `ledger`, its close time `createdAt` in unix seconds, its `applicationOrder` in
+ * the ledger and its envelope, result and meta as base64 XDR, left undecoded. `FAILED` is in a ledger too: its
+ * operations had no effect.
  *
  * @since 0.2.0
  * @category models
  */
 export type StellarTransactionInfo =
-  | { readonly status: "NOT_FOUND"; readonly latestLedger: bigint; readonly oldestLedger: bigint }
+  | {
+    readonly status: "NOT_FOUND"
+    readonly endpoint: string
+    readonly latestLedger: bigint
+    readonly oldestLedger: bigint
+  }
   | {
     readonly status: "SUCCESS" | "FAILED"
+    readonly endpoint: string
     readonly latestLedger: bigint
     readonly oldestLedger: bigint
     readonly ledger: bigint
@@ -626,7 +633,8 @@ export const layer = (options: {
         getTransaction: ({ hash }) =>
           withFallback((endpoint) =>
             call(endpoint, RpcMethods.getTransaction, { hash: hash.slice(2) }).pipe(
-              Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger)))
+              Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger))),
+              Effect.map((transaction) => ({ ...transaction, endpoint: endpoint.name }))
             )
           ),
         getFeeStats: withFallback((endpoint) =>

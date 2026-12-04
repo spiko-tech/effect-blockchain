@@ -92,7 +92,7 @@ const setup = <E = never>(
 ) => {
   const calls: Array<string> = []
   const read: Array<string> = []
-  const range = { latestLedger: BigInt(100), oldestLedger: BigInt(1) }
+  const range = { endpoint: "fake", latestLedger: BigInt(100), oldestLedger: BigInt(1) }
   const rpc = Layer.succeed(
     StellarRpc.StellarRpc,
     StellarRpc.StellarRpc.of({
