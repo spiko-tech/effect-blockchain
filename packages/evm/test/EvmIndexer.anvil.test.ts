@@ -25,6 +25,7 @@ const FORWARDER = address("a3")
 const FORWARDED = address("a4")
 const WALLET = address("a5")
 const CREDITED = address("a6")
+const BISECTED = address("a7")
 const word = (value: string) => value.padStart(64, "0")
 
 // Anvil's own methods, outside the standard `EvmRpc`
@@ -154,6 +155,45 @@ describe.skipIf(url === "")("EvmIndexer.fetchNativeMovements on Anvil", { concur
         }
       ])
     }).pipe(Effect.provide(layer)))
+
+  it.live("bisects the balance of a contract wallet with internal transfers in two blocks", () =>
+    Effect.gen(function*() {
+      const rpc = yield* EvmRpc.EvmRpc
+      const other = (yield* EvmSigner.fromPrivateKey({ key: Redacted.make(OTHER_KEY) })).address
+      // the wallet of the test above behind a forwarder, so that both of its transfers are internal
+      yield* anvil("anvil_setCode", [BISECTED, "0x36600557005b60006000600060006020356000355af100"])
+      yield* anvil("anvil_setCode", [FORWARDER, `0x60006000600060003473${BISECTED.slice(2)}5af100`])
+      const pay = EvmHexData.make(`0x${word(RECIPIENT.slice(2))}${word("190")}`)
+      const fromBlock = (yield* rpc.blockNumber) + BigInt(1)
+      const funding = yield* send(OTHER_KEY, { to: FORWARDER, value: BigInt(900), gas: BigInt(100_000) })
+      yield* send(OTHER_KEY, { to: RECIPIENT, value: BigInt(1) })
+      yield* send(OTHER_KEY, { to: RECIPIENT, value: BigInt(1) })
+      const paying = yield* send(OTHER_KEY, { to: BISECTED, data: pay, gas: BigInt(100_000) })
+      const indexer = yield* EvmIndexer.EvmIndexer
+      const movements = yield* indexer.fetchNativeMovements({
+        address: BISECTED,
+        fromBlock,
+        toBlock: yield* rpc.blockNumber,
+        codeScan: "bisect"
+      })
+      expect(other).not.toBe(BISECTED)
+      expect(movements).toMatchObject([
+        {
+          transactionHash: funding,
+          block: fromBlock,
+          valueIn: BigInt(900),
+          valueOut: BigInt(0),
+          transfers: [{ from: FORWARDER, to: BISECTED, value: BigInt(900), internal: true }]
+        },
+        {
+          transactionHash: paying,
+          block: fromBlock + BigInt(3),
+          valueIn: BigInt(0),
+          valueOut: BigInt(400),
+          transfers: [{ from: BISECTED, to: RECIPIENT, value: BigInt(400), internal: true }]
+        }
+      ])
+    }).pipe(Effect.provide(EvmIndexer.layer()), Effect.provide(layer)))
 
   it.live("fails with a mismatch for a block producer, credited the fees of its block without a transaction", () =>
     Effect.gen(function*() {

@@ -39,7 +39,7 @@ interface Block {
 
 // A fake `EvmRpc` over `blocks`, keyed by block number, serving the state of `A`, which starts with a balance of
 // `START` and has code when `hasCode`. `calls` lists the requests as `<method> <block>`, and the first request of
-// each method in `failing` fails with `reason`. A fake service rather than a fake endpoint: the requests are counted.
+// each entry of `failing`, a method or a `<method> <block>`, fails with `reason`. A fake service rather than a fake endpoint: the requests are counted.
 const chain = (
   blocks: Readonly<Record<number, Block>>,
   options: {
@@ -53,7 +53,7 @@ const chain = (
   const request = <A>(method: string, block: bigint, answer: () => A) =>
     Effect.suspend(() => {
       calls.push(`${method} ${block}`)
-      return failing.delete(method)
+      return failing.delete(method) || failing.delete(`${method} ${block}`)
         ? Effect.fail(
           new EvmRpc.EvmRpcError({
             reason: options.reason ?? new JsonRpc.Unavailable({}),
@@ -157,6 +157,7 @@ const fetch = (
   options: {
     readonly maxBlockRange?: number
     readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError>
+    readonly codeScan?: EvmIndexer.EvmIndexerCodeScan
   } = {}
 ) =>
   Effect.gen(function*() {
@@ -165,7 +166,8 @@ const fetch = (
       address: A,
       fromBlock: BigInt(range[0]),
       toBlock: BigInt(range[1]),
-      retry: options.retry
+      retry: options.retry,
+      codeScan: options.codeScan
     })
   }).pipe(Effect.provide(EvmIndexer.layer({ maxBlockRange: options.maxBlockRange }).pipe(Layer.provide(layer))))
 
@@ -269,6 +271,76 @@ describe("EvmIndexer.fetchNativeMovements", () => {
       )
       expect(scanned.calls.filter((call) => call.startsWith("trace"))).toStrictEqual(["traceBlockByNumber 7"])
     })
+  })
+
+  it.effect("bisects the balance of an address with code, in far fewer reads than at every block", () => {
+    const blocks = {
+      300: { sent: [{ from: B, to: B, value: 0, calls: [[B, A, 6]] as const }] },
+      700: { sent: [{ from: B, to: B, value: 0, calls: [[A, B, 2]] as const }] }
+    }
+    const expected = [[300, 6, 0, 0], [700, 0, 2, 0]]
+    const scanned = chain(blocks, { hasCode: true })
+    const bisected = chain(blocks, { hasCode: true })
+    const without = (prefix: string, calls: ReadonlyArray<string>) => calls.filter((call) => !call.startsWith(prefix))
+    return Effect.gen(function*() {
+      expect(summary(yield* fetch(scanned.layer, [1, 1000], { codeScan: "everyBlock" }))).toStrictEqual(expected)
+      expect(summary(yield* fetch(bisected.layer, [1, 1000], { codeScan: "bisect" }))).toStrictEqual(expected)
+      expect(scanned.calls.filter((call) => call.startsWith("getBalance"))).toHaveLength(1001)
+      // the two ends, then one balance per halving down to each changed block
+      expect(bisected.calls.filter((call) => call.startsWith("getBalance"))).toStrictEqual(
+        [0, 1000, 500, 250, 375, 312, 281, 296, 304, 300, 298, 299, 750, 625, 687, 718, 702, 694, 698, 700, 699].map((
+          block
+        ) => `getBalance ${block}`)
+      )
+      // one transaction count and one code per end, and the same block reads as at every block
+      expect(without("getBalance", bisected.calls)).toStrictEqual(without("getBalance", scanned.calls))
+      expect(bisected.calls.filter((call) => call.startsWith("getTransactionCount"))).toHaveLength(2)
+    })
+  })
+
+  it.effect("misses an amount in then out between two ends with the same balance, with bisect", () => {
+    const blocks = {
+      3: { sent: [{ from: B, to: A, value: 6 }] },
+      7: { sent: [{ from: B, to: B, value: 0, calls: [[A, B, 6]] as const }] }
+    }
+    const scanned = chain(blocks, { hasCode: true })
+    const bisected = chain(blocks, { hasCode: true })
+    return Effect.gen(function*() {
+      expect(summary(yield* fetch(scanned.layer, [1, 9], { codeScan: "everyBlock" }))).toStrictEqual([[3, 6, 0, 0], [
+        7,
+        0,
+        6,
+        0
+      ]])
+      expect(yield* fetch(bisected.layer, [1, 9], { codeScan: "bisect" })).toStrictEqual([])
+      expect(bisected.calls).toStrictEqual(ENDS(0, 9))
+    })
+  })
+
+  it.effect("keeps the bisection on the transaction count of an address without code, with bisect", () => {
+    const blocks = {
+      3: { sent: [{ from: B, to: A, value: 6 }] },
+      7: { sent: [{ from: A, to: B, value: 6 - Number(FEE) }] }
+    }
+    const omitted = chain(blocks)
+    const bisected = chain(blocks)
+    return Effect.gen(function*() {
+      const movements = yield* fetch(omitted.layer, [1, 9])
+      expect(movements.map(({ block }) => Number(block))).toStrictEqual([3, 7])
+      expect(yield* fetch(bisected.layer, [1, 9], { codeScan: "bisect" })).toStrictEqual(movements)
+      expect(bisected.calls).toStrictEqual(omitted.calls)
+    })
+  })
+
+  it.effect("retries a balance read of the bisection failing with a transient reason, with retry", () => {
+    const blocks = { 2: { sent: [{ from: B, to: B, value: 0, calls: [[B, A, 5]] as const }] } }
+    const { calls, layer } = chain(blocks, { hasCode: true, failing: ["getBalance 4", "getBalance 1"] })
+    return fetch(layer, [1, 8], { codeScan: "bisect", retry: Schedule.recurs(1) }).pipe(Effect.map((movements) => {
+      expect(summary(movements)).toStrictEqual([[2, 5, 0, 0]])
+      expect(calls.filter((call) => call.startsWith("getBalance"))).toStrictEqual(
+        [0, 8, 4, 4, 2, 1, 1].map((block) => `getBalance ${block}`)
+      )
+    }))
   })
 
   it.effect("splits a range above maxBlockRange and reads each boundary once", () => {

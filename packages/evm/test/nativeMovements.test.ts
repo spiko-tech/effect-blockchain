@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import {
   type AccountState,
   balanceChanges,
+  changedBalances,
   changedBlocks,
   movementsOf,
   netOf
@@ -87,6 +88,69 @@ describe("changedBlocks", () => {
     expect(changes).toStrictEqual([[700, 1]])
     // 1024 blocks after the first state: 10 halvings
     expect(reads).toHaveLength(10)
+  })
+})
+
+describe("changedBalances", () => {
+  const run = (balances: ReadonlyArray<number>) => {
+    const reads: Array<number> = []
+    const stateOf = (block: number) => ({ block: BigInt(block), balance: BigInt(balances[block]) })
+    const changes = Effect.runSync(
+      changedBalances(stateOf(0), stateOf(balances.length - 1), (block) =>
+        Effect.sync(() => {
+          reads.push(Number(block))
+          return stateOf(Number(block))
+        }))
+    )
+    return { changes: changes.map(({ block, change }) => [Number(block), Number(change)]), reads }
+  }
+  const flat = (length: number, balance = 5) => Array.from({ length }, () => balance)
+
+  it.each<{
+    readonly name: string
+    readonly balances: ReadonlyArray<number>
+    readonly expected: ReadonlyArray<[number, number]>
+    readonly reads: ReadonlyArray<number>
+  }>([
+    { name: "no change in a quiet range", balances: flat(9), expected: [], reads: [] },
+    { name: "a range of one changed block", balances: [5, 8], expected: [[1, 3]], reads: [] },
+    { name: "a change in the first block", balances: [5, ...flat(8, 9)], expected: [[1, 4]], reads: [4, 2, 1] },
+    { name: "a change in the last block", balances: [...flat(8), 2], expected: [[8, -3]], reads: [4, 6, 7] },
+    {
+      name: "an amount in and another out on each side of the middle",
+      balances: [...flat(2), ...flat(4, 9), ...flat(3, 7)],
+      expected: [[2, 4], [6, -2]],
+      reads: [4, 2, 1, 6, 5]
+    },
+    {
+      name: "a change in every block",
+      balances: [0, 1, 2, 4, 3],
+      expected: [[1, 1], [2, 1], [3, 2], [4, -1]],
+      reads: [2, 1, 3]
+    },
+    {
+      name: "nothing of an amount in then out between two ends with the same balance",
+      balances: [...flat(3), ...flat(3, 9), ...flat(3)],
+      expected: [],
+      reads: []
+    },
+    {
+      name: "only the change outside a half whose amount in then out cancel",
+      balances: [5, 9, 5, 5, 5, 5, 5, 6, 6],
+      expected: [[7, 1]],
+      reads: [4, 6, 7]
+    }
+  ])("finds $name", ({ balances, expected, reads }) => {
+    expect(run(balances)).toStrictEqual({ changes: expected, reads })
+  })
+
+  it("reads at most ceil(log2(n)) balances for one change in n blocks", () => {
+    for (const changed of [1, 2, 499, 500, 501, 700, 999, 1000]) {
+      const { changes, reads } = run([...flat(changed), ...flat(1001 - changed, 6)])
+      expect(changes).toStrictEqual([[changed, 1]])
+      expect(reads.length).toBeGreaterThanOrEqual(9)
+      expect(reads.length).toBeLessThanOrEqual(10)
+    }
   })
 })
 

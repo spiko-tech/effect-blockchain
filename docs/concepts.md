@@ -79,8 +79,10 @@ execution order: `valueIn` and `valueOut` are the sums of `transfers`, the fee i
 transaction only has its fee. On Solana a record holds `change`, the signed net change of the balance without the fee,
 `fee` and `failed`. The sum of the records is checked against the balance at `toBlock` minus the balance at
 `fromBlock - 1`, for each range of `maxBlockRange` blocks on EVM, Starknet and Stellar. A difference fails with
-`<Chain>NativeMovementsMismatch`, which holds `expected` and `actual`: save no record of that range. There is no stream:
-the caller reads one range after the other.
+`<Chain>NativeMovementsMismatch`, which holds `expected` and `actual`: save no record of that range. On EVM,
+`codeScan: "bisect"` finds the changed blocks of an address with code by bisection on its balance instead of reading
+every block, and misses transfers in and out that cancel between two blocks read with the same balance. There is no
+stream: the caller reads one range after the other.
 
 Every indexer read (`fetch*` and `stream*`) takes `retry`, which retries each request that failed with a transient
 reason. A retry sends that request again and keeps the pages already read. It is off by default.
