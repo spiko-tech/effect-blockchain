@@ -36,13 +36,21 @@ export interface Movement {
 }
 
 /**
+ * The balance of an address at the end of `block`.
+ *
+ * @internal
+ */
+export interface BalanceState {
+  readonly block: bigint
+  readonly balance: bigint
+}
+
+/**
  * The balance and the transaction count of an address at the end of `block`.
  *
  * @internal
  */
-export interface AccountState {
-  readonly block: bigint
-  readonly balance: bigint
+export interface AccountState extends BalanceState {
   readonly transactionCount: bigint
 }
 
@@ -56,11 +64,27 @@ export interface BlockChange {
   readonly change: bigint
 }
 
+const bisect = <S extends BalanceState, E>(
+  same: (before: S, after: S) => boolean,
+  before: S,
+  after: S,
+  read: (block: bigint) => Effect.Effect<S, E>
+): Effect.Effect<Array<BlockChange>, E> => {
+  if (same(before, after)) return Effect.succeed([])
+  if (after.block - before.block === BigInt(1)) {
+    return Effect.succeed([{ block: after.block, change: after.balance - before.balance }])
+  }
+  return Effect.gen(function*() {
+    const middle = yield* read((before.block + after.block) / BigInt(2))
+    return [...(yield* bisect(same, before, middle, read)), ...(yield* bisect(same, middle, after, read))]
+  })
+}
+
 /**
  * The blocks after `before.block`, up to `after.block`, that changed the balance or the transaction count of an
  * address, found by bisection with `read`. Between two states with the same transaction count the address sent
  * nothing, so its balance only grew and two equal states have no change between them: this holds for an address
- * without code only.
+ * that only spends in the transactions it sends, which an address with code does not.
  *
  * @internal
  */
@@ -68,16 +92,27 @@ export const changedBlocks = <E>(
   before: AccountState,
   after: AccountState,
   read: (block: bigint) => Effect.Effect<AccountState, E>
-): Effect.Effect<Array<BlockChange>, E> => {
-  if (before.balance === after.balance && before.transactionCount === after.transactionCount) return Effect.succeed([])
-  if (after.block - before.block === BigInt(1)) {
-    return Effect.succeed([{ block: after.block, change: after.balance - before.balance }])
-  }
-  return Effect.gen(function*() {
-    const middle = yield* read((before.block + after.block) / BigInt(2))
-    return [...(yield* changedBlocks(before, middle, read)), ...(yield* changedBlocks(middle, after, read))]
-  })
-}
+): Effect.Effect<Array<BlockChange>, E> =>
+  bisect(
+    (before, after) => before.balance === after.balance && before.transactionCount === after.transactionCount,
+    before,
+    after,
+    read
+  )
+
+/**
+ * The blocks after `before.block`, up to `after.block`, that changed the balance of an address, found by bisection
+ * with `read` on the balance alone. A sub-range whose two ends have the same balance is not read, so transfers in and
+ * out that cancel within it are missed.
+ *
+ * @internal
+ */
+export const changedBalances = <E>(
+  before: BalanceState,
+  after: BalanceState,
+  read: (block: bigint) => Effect.Effect<BalanceState, E>
+): Effect.Effect<Array<BlockChange>, E> =>
+  bisect((before, after) => before.balance === after.balance, before, after, read)
 
 /**
  * The blocks that changed a balance, from `balances`: the balance at the end of `before` and of each block after it.

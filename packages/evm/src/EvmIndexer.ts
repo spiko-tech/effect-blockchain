@@ -131,6 +131,16 @@ export interface EvmIndexerNativeBalanceOptions {
 }
 
 /**
+ * How {@link EvmIndexer.Service.fetchNativeMovements} finds the blocks that changed the balance of an address with
+ * code: `"everyBlock"` reads its balance at every block, `"bisect"` halves a range until its two ends have the same
+ * balance.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export type EvmIndexerCodeScan = "everyBlock" | "bisect"
+
+/**
  * One transfer of native coin of a transaction, in wei. `internal` is `false` for the value of the transaction itself
  * and `true` for a value moved by a contract call.
  *
@@ -256,24 +266,28 @@ export class EvmIndexer extends Context.Service<EvmIndexer, {
    * One record per transaction that moved native coin from or to `address` or made it pay a fee in
    * `[fromBlock, toBlock]`, ordered by block, then by position in the block. `fromBlock > toBlock` returns no record.
    * Finds the blocks that changed the balance or the transaction count of `address`, by bisection for an address
-   * without code and by reading the balance at every block for an address with code, then reads the transactions and
-   * the receipts of each of them, and its call traces when they do not explain its balance change. Each range of at
-   * most `maxBlockRange` blocks is checked against the change of the balance of `address`, and fails with
+   * without code and, for an address with code, as `codeScan` says: `"everyBlock"`, the default, reads the balance at
+   * every block, and `"bisect"` bisects on the balance alone. Then reads the transactions and the receipts of each
+   * changed block, and its call traces when they do not explain its balance change. Each range of at most
+   * `maxBlockRange` blocks is checked against the change of the balance of `address`, and fails with
    * {@link EvmNativeMovementsMismatch} when they differ.
    *
    * Costs one `eth_getBalance`, one `eth_getTransactionCount` and one `eth_getCode` per range plus one of each, and
    * nothing more for a range without a change. A changed block costs one `eth_getBlockByNumber`, one
    * `eth_getBlockReceipts` and, for internal transfers, one `debug_traceBlockByNumber`. Finding it costs two requests
-   * per halving of the range for an address without code, and one `eth_getBalance` per block of the range for an
-   * address with code. `retry` works as in {@link fetchNativeBalance}.
+   * per halving of the range for an address without code. For an address with code it costs one `eth_getBalance` per
+   * block of the range with `"everyBlock"`, and one `eth_getBalance` per halving with `"bisect"`: at most
+   * `ceil(log2(n))` per changed block of a range of `n` blocks. `retry` works as in {@link fetchNativeBalance}.
    *
    * The state reads need the range to be within the state history of an endpoint (near the head, or an archive
    * endpoint), else they fail as {@link EvmRpc.EvmRpc.Service.getBalance} does, and internal transfers need an endpoint
    * serving the `debug` namespace, else the call fails with `Rejected`.
    *
-   * Blind spots: on an address with code, a block whose transfers in and out are equal is not read. A balance change
-   * without a transaction is not a movement and its range fails the check: a validator withdrawal, the fees credited
-   * to a block producer, a `SELFDESTRUCT` credit, and a fee `EvmTransaction.totalFee` does not count.
+   * Blind spots: on an address with code, a block whose transfers in and out are equal is not read, and with `"bisect"`
+   * neither are the blocks of transfers in and out that cancel between two blocks read with the same balance: the check
+   * still passes. A balance change without a transaction is not a movement and its range fails the check: a validator
+   * withdrawal, the fees credited to a block producer, a `SELFDESTRUCT` credit, and a fee `EvmTransaction.totalFee`
+   * does not count.
    *
    * @since 0.8.0
    */
@@ -282,6 +296,7 @@ export class EvmIndexer extends Context.Service<EvmIndexer, {
       readonly address: EvmAddress
       readonly fromBlock: bigint
       readonly toBlock: bigint
+      readonly codeScan?: EvmIndexerCodeScan | undefined
       readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined
     }
   ) => Effect.Effect<ReadonlyArray<EvmNativeMovement>, EvmRpc.EvmRpcError | EvmNativeMovementsMismatch>
@@ -418,14 +433,20 @@ export const layer = (options: {
         ) => Effect.map(fetchNativeBalances({ address, blocks: [block], retry }), (balances) => balances[0])
       )
       const fetchNativeMovements = Effect.fn("EvmIndexer.fetchNativeMovements")(
-        function*({ address, fromBlock, retry, toBlock }: {
+        function*({ address, codeScan = "everyBlock", fromBlock, retry, toBlock }: {
           readonly address: EvmAddress
           readonly fromBlock: bigint
           readonly toBlock: bigint
+          readonly codeScan?: EvmIndexerCodeScan | undefined
           readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined
         }) {
           if (fromBlock > toBlock) return []
           const one = BigInt(1)
+          const balanceAt = (block: bigint) =>
+            Effect.map(retrying(rpc.getBalance({ address, blockNumber: block }), retry), (balance) => ({
+              block,
+              balance
+            }))
           const stateAt = (block: bigint) =>
             Effect.all({
               balance: retrying(rpc.getBalance({ address, blockNumber: block }), retry),
@@ -464,8 +485,12 @@ export const layer = (options: {
               const before = boundaries[index]
               const after = boundaries[index + 1]
               const first = before.state.block + one
-              const changes = before.hasCode || after.hasCode
-                ? NativeMovements.balanceChanges(before.state.block, [
+              const changes = !before.hasCode && !after.hasCode
+                ? yield* NativeMovements.changedBlocks(before.state, after.state, stateAt)
+                : codeScan === "bisect"
+                // the transaction count of a contract only moves on a `CREATE`: its balance alone is compared
+                ? yield* NativeMovements.changedBalances(before.state, after.state, balanceAt)
+                : NativeMovements.balanceChanges(before.state.block, [
                   before.state.balance,
                   ...(yield* fetchNativeBalances({
                     address,
@@ -474,7 +499,6 @@ export const layer = (options: {
                   })),
                   after.state.balance
                 ])
-                : yield* NativeMovements.changedBlocks(before.state, after.state, stateAt)
               const movements = Arr.flatten(yield* Effect.forEach(changes, movementsOfBlock))
               const expected = after.state.balance - before.state.balance
               const actual = NativeMovements.netOf(movements)
