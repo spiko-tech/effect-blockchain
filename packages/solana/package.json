@@ -1,6 +1,6 @@
 {
   "name": "@effect-blockchain/solana",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Solana blockchain toolkit for Effect",
   "keywords": [
     "typescript",
