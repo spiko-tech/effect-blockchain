@@ -58,6 +58,7 @@ import * as Order from "effect/Order"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
+import { nativeTransfers } from "./internal/nativeTransfers.ts"
 import { SolanaAddress } from "./SolanaAddress.ts"
 import * as SolanaNetwork from "./SolanaNetwork.ts"
 import type { SolanaSignatureInfo, SolanaTransactionEncoding, SolanaTransactionInfo } from "./SolanaRpc.ts"
@@ -183,9 +184,28 @@ export interface SolanaIndexerNativeBalanceOptions {
 }
 
 /**
+ * One lamport transfer of a transaction, decoded from a System `CreateAccount`, `CreateAccountWithSeed`, `Transfer`,
+ * `TransferWithSeed` or `WithdrawNonceAccount`, a Stake `Withdraw`, or a Token or Token-2022 `CloseAccount`
+ * instruction. `instructionIndex` is its top-level instruction and `innerIndex` its position among the inner
+ * instructions of that one, `null` for the top-level instruction itself. A `null` `from` or `to` is lamports moved by a
+ * program the library does not decode, after the last instruction.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface SolanaNativeTransfer {
+  readonly from: SolanaAddress | null
+  readonly to: SolanaAddress | null
+  readonly value: bigint
+  readonly instructionIndex: number
+  readonly innerIndex: number | null
+}
+
+/**
  * The lamports one transaction moved for an address, returned by {@link SolanaIndexer.Service.fetchNativeMovements}.
- * `change` is the signed net change of its balance with the fee excluded, and `fee` the fee it paid, 0 when it is not
- * the fee payer: the transaction moved its balance by `change - fee`.
+ * `transfers` lists the transfers from or to the address in execution order, without the fee: `valueIn` and
+ * `valueOut` are its sums, and `change`, equal to `valueIn - valueOut`, is the signed net change of its balance with
+ * the fee excluded. `fee` is the fee it paid, 0 when it is not the fee payer. A `failed` transaction only pays its fee.
  *
  * @since 0.8.0
  * @category models
@@ -194,8 +214,11 @@ export interface SolanaNativeMovement {
   readonly transactionHash: SolanaTransactionHash
   readonly block: bigint
   readonly change: bigint
+  readonly valueIn: bigint
+  readonly valueOut: bigint
   readonly fee: bigint
   readonly failed: boolean
+  readonly transfers: ReadonlyArray<SolanaNativeTransfer>
 }
 
 /**
@@ -318,10 +341,10 @@ export class SolanaIndexer extends Context.Service<SolanaIndexer, {
   ) => Effect.Effect<ReadonlyArray<bigint>, SolanaRpcError>
   /**
    * Fetches one record per transaction of slots `fromBlock..toBlock` (both inclusive) that changed the lamports of
-   * `address` or that it paid for, ordered by slot, then in the listing order within a slot (the reverse of
-   * `getSignaturesForAddress`). Each record is read from the `preBalances`, `postBalances` and `fee` of a listed
-   * transaction, and the call fails with {@link SolanaNativeMovementsMismatch} unless the sum of `change - fee` equals
-   * the balance at the end of `toBlock` minus the balance at the end of `fromBlock - 1`.
+   * `address`, moved lamports from or to it, or that it paid for, ordered by slot, then in the listing order within a
+   * slot (the reverse of `getSignaturesForAddress`). Each record is read from the `preBalances`, `postBalances`, `fee`
+   * and instructions of a listed transaction, and the call fails with {@link SolanaNativeMovementsMismatch} unless the
+   * sum of `change - fee` equals the balance at the end of `toBlock` minus the balance at the end of `fromBlock - 1`.
    *
    * Costs two `getSignaturesForAddress` per 1000 signatures of `address` since `fromBlock`, one `getTransaction` per
    * transaction of the range plus at most two, at most one `getBalance` and the head read, and nothing when
@@ -436,14 +459,21 @@ const nativeMovement = (
   const change = nativeChange(indexed, address)
   if (meta === null || Option.isNone(change)) return Option.none()
   const fee = transaction.message.accountKeys[0] === address ? meta.fee : BigInt(0)
+  const { transfers, valueIn, valueOut } = nativeTransfers(indexed, address, change.value + fee)
   return Option.some({
     transactionHash: signature,
     block: slot,
     change: change.value + fee,
+    valueIn,
+    valueOut,
     fee,
-    failed: meta.err !== null
+    failed: meta.err !== null,
+    transfers
   })
 }
+
+const moved = ({ change, fee, transfers }: SolanaNativeMovement): boolean =>
+  change !== BigInt(0) || fee !== BigInt(0) || transfers.length > 0
 
 const noBalance = (signature: SolanaTransactionHash, address: SolanaAddress) =>
   new SolanaRpcError({
@@ -820,8 +850,7 @@ export const layer = (options: {
           if (actual !== expected) {
             return yield* new SolanaNativeMovementsMismatch({ address, fromBlock, toBlock, expected, actual })
           }
-          return Arr.filter(listed, ({ change, fee }) =>
-            change !== BigInt(0) || fee !== BigInt(0))
+          return Arr.filter(listed, moved)
         }
       )
 
@@ -838,7 +867,11 @@ export const layer = (options: {
         const sample = (
           previous: Option.Option<SolanaNativeBalance>
         ): Effect.Effect<Sample, SolanaRpcError> => {
-          const block = Option.match(previous, { onNone: () => fromBlock, onSome: (p) => p.block + BigInt(step) })
+          const block = Option.match(previous, {
+            onNone: () =>
+              fromBlock,
+            onSome: (p) => p.block + BigInt(step)
+          })
           return lastConfirmedBlock.pipe(
             Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= block }),
             Effect.flatMap((confirmed) =>

@@ -21,6 +21,16 @@ const BINANCE = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9"
 const MOVEMENTS_BEFORE = "gF6sQmjvn7zd5uxXkk9RnYcqV2vkqfh39iQ7tggmVaWui4BEvRxok3NcCH4G1tLq9ccDhUZudbFf7YszVKzLnLc"
 const MOVEMENTS_UNTIL = "4FNdeVCXYxKyX7yXoKJVkzf9xAz4V45THKfvfSo6LYFqgzGof9zkE2ggwAQQi4KGzz6NF1JcY5TtHvVKx7SwW8iz"
 const MOVEMENTS = 9
+// lamport transfers decoded by `SolanaIndexer.fetchNativeMovements`, each named after what it shows: a Stake
+// `Withdraw` invoked by a stake pool to its fee payer, which forwards it and pays a tip; a System `Transfer` invoked from
+// a program address loaded from a lookup table; a System `Transfer` invoked to an address loaded from a lookup table;
+// a token account created then closed back to its fee payer
+const TRANSFERS = {
+  "stake-withdraw": "3RUYUtJ1JBGEQzLHjUKJCc56pcaTVjsoD7QRGiEvaCkNEQDAAVX3bddWQnPQ7MeJHP7eP3Ct9jVRvomWypHUMd2n",
+  "cpi": "443akKUDjr7EWZgtzvogvCJy8Bnjy9QN1quZ8eQTZdzn4Dk186Q3myU529nBjdtttJJteC2FrspPor97vJ5Dq8CL",
+  "lookup-table": "5pD5SA6VN5F8XUzVMk6494xHW6RWHgQNWkcRUNkXATPUwQr4rKY5KSJPNDvu5fuAkw671sGWHJeFG48Xnsng4Ksk",
+  "close-account": "27syW9MVcHdFfEDgcKg93JDGx5hJb9d3QkAfD8DZ6a6FRnJJ9kFr9fafoKKN8591jTD5zpQnUGDsUA8ziPvXQJ9y"
+}
 // well-formed, never sent on chain
 const UNKNOWN_TX = "5UfDuX7WXYZdgnWkLhKnga5PsaFdMNQdi5SBPYB4RY5UBbQDN3kQz3VEABDaGbNkYPhGMaFKaLwUMcnMnEHG77v"
 // a Raydium swap failing on its slippage check (`{ InstructionError: [1, { Custom: 30 }] }`)
@@ -141,6 +151,11 @@ const cases: ReadonlyArray<Case> = [
       JSON.parse(recorded.get("getSignaturesForAddress-movements") ?? "").result[i].signature,
       json
     ]
+  })),
+  ...Object.entries(TRANSFERS).map(([name, signature]): Case => ({
+    name: `getTransaction-transfers-${name}-json`,
+    method: "getTransaction",
+    params: [signature, json]
   }))
 ]
 
