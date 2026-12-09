@@ -74,11 +74,12 @@ const systemMove = (data: Uint8Array): Move | undefined => {
 // (https://github.com/solana-program/stake/blob/main/interface/src/instruction.rs)
 const stakeMove = (data: Uint8Array): Move | undefined => u32(data, 0) === 4 ? move(0, 1, u64(data, 4)) : undefined
 
-// `TokenInstruction::CloseAccount` is the u8 9 in both programs, and moves every lamport of account 0 to account 1
+// `TokenInstruction::CloseAccount` is the u8 9 in both programs, whatever bytes follow, and moves every lamport of
+// account 0 to account 1
 // (https://github.com/solana-program/token/blob/main/interface/src/instruction.rs,
 // https://github.com/solana-program/token-2022/blob/main/interface/src/instruction.rs)
 const tokenMove = (data: Uint8Array): Move | undefined =>
-  data.length === 1 && data[0] === 9 ? { from: 0, to: 1, lamports: "balance" } : undefined
+  data[0] === 9 ? { from: 0, to: 1, lamports: "balance" } : undefined
 
 const decoders = new Map<string, (data: Uint8Array) => Move | undefined>([
   [SYSTEM_PROGRAM_ADDRESS, systemMove],

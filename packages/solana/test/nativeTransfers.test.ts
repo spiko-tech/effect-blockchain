@@ -265,6 +265,15 @@ describe("nativeTransfers", () => {
       transfers: [transfer(A, C, 5, 0, 0), transfer(C, A, 76, 1)]
     },
     {
+      name: "CloseAccount with bytes after its discriminator",
+      transaction: synthetic({
+        preBalances: [0, 0, 8, 0, 0, 0, 0],
+        instructions: [instruction(token2022, [c, a, a], data(new Uint8Array([9, 0])))]
+      }),
+      change: 8,
+      transfers: [transfer(C, A, 8, 0)]
+    },
+    {
       name: "a transfer to itself, once",
       transaction: synthetic({ instructions: [systemTransfer(a, a, 7)] }),
       change: 0,
@@ -280,7 +289,7 @@ describe("nativeTransfers", () => {
           instruction(system, [a, b], data(u32(2), u32(1))),
           instruction(system, [a, b], data(u32(3), pubkey)),
           instruction(stake, [b, a], data(u32(3), u64(1))),
-          instruction(token2022, [b, a, a], data(new Uint8Array([9, 0]))),
+          instruction(token2022, [b, a, a], data(new Uint8Array([3]))),
           instruction(system, [a, 99], data(u32(2), u64(1))),
           systemTransfer(b, c, 1)
         ]
