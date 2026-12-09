@@ -73,11 +73,11 @@ Every indexer reads the native balance of an address at many blocks with `fetchN
 blocks, and `fetchNativeBalance` reads one block through it.
 
 Every indexer returns one record per transaction that moved the native coin of an address over `[fromBlock, toBlock]`
-with `fetchNativeMovements`, ordered by block, then by position in the block. On EVM, Starknet and Stellar a record
-holds `valueIn`, `valueOut`, the `fee` the address paid, `failed`, and the `transfers` from or to the address in
-execution order: `valueIn` and `valueOut` are the sums of `transfers`, the fee is never one of them, and a failed
-transaction only has its fee. On Solana a record holds `change`, the signed net change of the balance without the fee,
-`fee` and `failed`. The sum of the records is checked against the balance at `toBlock` minus the balance at
+with `fetchNativeMovements`, ordered by block, then by position in the block. A record holds `valueIn`, `valueOut`,
+the `fee` the address paid, `failed`, and the `transfers` from or to the address in execution order: `valueIn` and
+`valueOut` are the sums of `transfers`, the fee is never one of them, and a failed transaction only has its fee. On
+Solana a record also holds `change`, equal to `valueIn - valueOut`, and lamports moved by a program the library does
+not decode come last as one transfer with a `null` counterparty. The sum of the records is checked against the balance at `toBlock` minus the balance at
 `fromBlock - 1`, for each range of `maxBlockRange` blocks on EVM, Starknet and Stellar. A difference fails with
 `<Chain>NativeMovementsMismatch`, which holds `expected` and `actual`: save no record of that range. On EVM,
 `codeScan: "bisect"` finds the changed blocks of an address with code by bisection on its balance instead of reading

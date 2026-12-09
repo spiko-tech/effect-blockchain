@@ -525,12 +525,22 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
     { slot: 30, post: 80000, shape: "payer", failed: true },
     { slot: 30, post: 80000, failed: true }
   ]
+  // without instructions, a change is one transfer with a `null` counterparty
   const record = (n: number, slot: number, change: number, fee: number, failed = false) => ({
     transactionHash: signature(n),
     block: BigInt(slot),
     change: BigInt(change),
+    valueIn: BigInt(Math.max(change, 0)),
+    valueOut: BigInt(Math.max(-change, 0)),
     fee: BigInt(fee),
-    failed
+    failed,
+    transfers: change === 0 ? [] : [{
+      from: change > 0 ? null : ADDRESS,
+      to: change > 0 ? ADDRESS : null,
+      value: BigInt(Math.abs(change)),
+      instructionIndex: 0,
+      innerIndex: null
+    }]
   })
   const fetchMovements = (fromBlock: number, toBlock: number, options?: FetchOptions) =>
     Effect.gen(function*() {

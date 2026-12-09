@@ -846,6 +846,8 @@ describe("layerConfig", () => {
 
 describe("SolanaIndexer.fetchNativeMovements", () => {
   const BINANCE = SolanaAddress.make("5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9")
+  // the counterparty of two of the movements
+  const OTHER = SolanaAddress.make("9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM")
   // newest first: a failed transaction paid by another account, 2 leaving the balance unchanged, a deposit, 1
   // unchanged, a deposit, 2 token withdrawals and a lamport withdrawal paid by `BINANCE`
   const history = recorded("getSignaturesForAddress-movements")
@@ -857,24 +859,47 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
     return run((indexer) =>
       indexer.fetchNativeMovements({ address: BINANCE, fromBlock: BigInt(463058748), toBlock: BigInt(464777808) })
     ).pipe(Effect.map((movements) => {
+      const transfer = (from: string, to: string, value: number, instructionIndex: number) => ({
+        from: SolanaAddress.make(from),
+        to: SolanaAddress.make(to),
+        value: BigInt(value),
+        instructionIndex,
+        innerIndex: null
+      })
+      const unchanged = { change: BigInt(0), valueIn: BigInt(0), valueOut: BigInt(0), fee: BigInt(15000) }
       expect(movements).toStrictEqual([
         {
           transactionHash: hash(8),
           block: BigInt(463058748),
           change: BigInt(-155030078000000),
+          valueIn: BigInt(0),
+          valueOut: BigInt(155030078000000),
           fee: BigInt(7000),
-          failed: false
+          failed: false,
+          transfers: [transfer(BINANCE, OTHER, 155030078000000, 3)]
         },
-        { transactionHash: hash(7), block: BigInt(463058749), change: BigInt(0), fee: BigInt(15000), failed: false },
-        { transactionHash: hash(6), block: BigInt(463058751), change: BigInt(0), fee: BigInt(15000), failed: false },
+        { transactionHash: hash(7), block: BigInt(463058749), ...unchanged, failed: false, transfers: [] },
+        { transactionHash: hash(6), block: BigInt(463058751), ...unchanged, failed: false, transfers: [] },
         {
           transactionHash: hash(5),
           block: BigInt(463067465),
           change: BigInt(1000000000),
+          valueIn: BigInt(1000000000),
+          valueOut: BigInt(0),
           fee: BigInt(0),
-          failed: false
+          failed: false,
+          transfers: [transfer(OTHER, BINANCE, 1000000000, 2)]
         },
-        { transactionHash: hash(3), block: BigInt(463252457), change: BigInt(45415184), fee: BigInt(0), failed: false }
+        {
+          transactionHash: hash(3),
+          block: BigInt(463252457),
+          change: BigInt(45415184),
+          valueIn: BigInt(45415184),
+          valueOut: BigInt(0),
+          fee: BigInt(0),
+          failed: false,
+          transfers: [transfer("Ffj98eZiwUgbn7Bu4vbmoGvi3uyWCowpHpeqfgW2sEGv", BINANCE, 45415184, 2)]
+        }
       ])
       // every transaction of the range once, then the oldest and the newest for the balances around it
       expect(served.slice(1)).toStrictEqual([
