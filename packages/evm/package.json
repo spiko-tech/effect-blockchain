@@ -1,6 +1,6 @@
 {
   "name": "@effect-blockchain/evm",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "EVM blockchain toolkit for Effect",
   "keywords": [
     "typescript",

@@ -1,5 +1,11 @@
 # @effect-blockchain/evm
 
+## 0.9.1
+
+### Patch Changes
+
+- [#144](https://github.com/spiko-tech/effect-blockchain/pull/144) [`e26291d`](https://github.com/spiko-tech/effect-blockchain/commit/e26291d642c3d3b7aa0cd8165ae5e5ffb77e32fd) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Decode a receipt whose `l1Fee`, `blobGasUsed` or `blobGasPrice` is `null`, as Base sends them on non-blob transactions, like one without the key. Before 0.9.1, one such receipt failed `eth_getTransactionReceipt`, the whole `eth_getBlockReceipts` block and `fetchNativeMovements`.
+
 ## 0.9.0
 
 ### Minor Changes
