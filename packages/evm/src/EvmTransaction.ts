@@ -8,7 +8,7 @@ import { EvmAddress } from "./EvmAddress.ts"
 import { EvmHexData } from "./EvmHexData.ts"
 import { EvmLog } from "./EvmLog.ts"
 import { EvmTransactionHash } from "./EvmTransactionHash.ts"
-import { IntFromHex, QuantityFromHex } from "./internal/QuantityFromHex.ts"
+import { IntFromHex, OptionalQuantityFromHex, QuantityFromHex } from "./internal/QuantityFromHex.ts"
 import { Rest } from "./internal/rest.ts"
 
 /**
@@ -45,8 +45,8 @@ export type EvmTransaction = typeof EvmTransaction.Type
  * The receipt of a transaction included in a block. `status` is 1 for a success and 0 for a revert,
  * `effectiveGasPrice` is in wei per gas, and `contractAddress` is the contract a creation deployed. A receipt older
  * than the Byzantium fork has no `status` and does not decode. `l1Fee` is the OP Stack fee for L1 data in wei,
- * `blobGasUsed` and `blobGasPrice` are set on blob transactions (EIP-4844). Every other field is kept as the node
- * returned it.
+ * `blobGasUsed` and `blobGasPrice` are set on blob transactions (EIP-4844). These three decode `null` like a missing
+ * key. Every other field is kept as the node returned it.
  *
  * @since 0.3.0
  * @category schemas
@@ -64,9 +64,9 @@ export const EvmTransactionReceipt = Schema.StructWithRest(
     gasUsed: QuantityFromHex,
     effectiveGasPrice: QuantityFromHex,
     logs: Schema.Array(EvmLog),
-    l1Fee: Schema.optionalKey(QuantityFromHex),
-    blobGasUsed: Schema.optionalKey(QuantityFromHex),
-    blobGasPrice: Schema.optionalKey(QuantityFromHex)
+    l1Fee: OptionalQuantityFromHex,
+    blobGasUsed: OptionalQuantityFromHex,
+    blobGasPrice: OptionalQuantityFromHex
   }),
   [Rest]
 ).annotate({ identifier: "EvmTransactionReceipt", title: "EVM transaction receipt" })

@@ -614,6 +614,25 @@ describe("EvmRpc.getBlockReceipts", () => {
     }))
   })
 
+  it.effect("decodes a block whose receipts send blob fields as null, omit them or set them", () => {
+    const { run } = setup({
+      a: {
+        eth_blockNumber: head(20),
+        eth_getBlockReceipts: () => ({
+          result: [
+            rawReceipt({ blobGasUsed: null, blobGasPrice: null, l1Fee: null }),
+            rawReceipt({ transactionIndex: "0x1" }),
+            rawReceipt({ transactionIndex: "0x2", blobGasUsed: "0x20000", blobGasPrice: "0x2" })
+          ]
+        })
+      }
+    })
+    return run((rpc) => rpc.getBlockReceipts({ blockNumber: BigInt(10) })).pipe(Effect.map((receipts) => {
+      expect(receipts.map((receipt) => "blobGasUsed" in receipt)).toStrictEqual([false, false, true])
+      expect(receipts.map(totalFee)).toStrictEqual([BigInt(63000), BigInt(63000), BigInt(63000 + 262144)])
+    }))
+  })
+
   it.effect("skips an endpoint whose head is below the block, and one that does not know it", () => {
     const receipts = () => ({ result: [rawReceipt()] })
     const { calls, run } = setup({
@@ -666,6 +685,7 @@ describe("totalFee", () => {
     ["gas only", {}, 63000],
     ["an OP Stack L1 fee", { l1Fee: "0x7" }, 63007],
     ["a blob fee", { blobGasUsed: "0x20000", blobGasPrice: "0x2" }, 63000 + 262144],
+    ["nothing for null blob fields", { blobGasUsed: null, blobGasPrice: null }, 63000],
     ["an OP Stack DA footprint, which has no price", { l1Fee: "0x7", blobGasUsed: "0x677c" }, 63007]
   ]
   for (const [name, overrides, expected] of cases) {
