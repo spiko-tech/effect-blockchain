@@ -1,3 +1,5 @@
+import * as Option from "effect/Option"
+import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as SchemaTransformation from "effect/SchemaTransformation"
 
@@ -21,4 +23,20 @@ export const QuantityFromHex = HexQuantity.pipe(
  */
 export const IntFromHex = HexQuantity.pipe(
   Schema.decodeTo(Schema.Int, SchemaTransformation.transform({ decode: Number, encode: toHex }))
+)
+
+/**
+ * An optional {@link QuantityFromHex} field that also accepts `null`, decoded like a missing key. Nodes differ on
+ * fields that do not apply: Base sends `"blobGasUsed": null` where geth omits the key.
+ *
+ * @internal
+ */
+export const OptionalQuantityFromHex = Schema.optionalKey(Schema.NullOr(QuantityFromHex)).pipe(
+  Schema.decodeTo(
+    Schema.optionalKey(Schema.BigInt),
+    SchemaTransformation.transformOptional<bigint, bigint | null>({
+      decode: Option.filter(Predicate.isNotNull),
+      encode: (value) => value
+    })
+  )
 )
