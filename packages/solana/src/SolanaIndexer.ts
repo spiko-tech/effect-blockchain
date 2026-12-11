@@ -206,6 +206,8 @@ export interface SolanaNativeTransfer {
  * `transfers` lists the transfers from or to the address in execution order, without the fee: `valueIn` and
  * `valueOut` are its sums, and `change`, equal to `valueIn - valueOut`, is the signed net change of its balance with
  * the fee excluded. `fee` is the fee it paid, 0 when it is not the fee payer. A `failed` transaction only pays its fee.
+ * `blockTimestamp` is the `blockTime` of its slot, in seconds since the Unix epoch: the one of `getTransaction`, else
+ * the one of its `getSignaturesForAddress` entry.
  *
  * @since 0.8.0
  * @category models
@@ -213,6 +215,7 @@ export interface SolanaNativeTransfer {
 export interface SolanaNativeMovement {
   readonly transactionHash: SolanaTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly change: bigint
   readonly valueIn: bigint
   readonly valueOut: bigint
@@ -348,8 +351,9 @@ export class SolanaIndexer extends Context.Service<SolanaIndexer, {
    *
    * Costs two `getSignaturesForAddress` per 1000 signatures of `address` since `fromBlock`, one `getTransaction` per
    * transaction of the range plus at most two, at most one `getBalance` and the head read, and nothing when
-   * `fromBlock > toBlock`. Below the confirmed head both balances are rebuilt from the same listing, so the check is
-   * strongest when `toBlock` is the last confirmed slot. Epoch rewards change stake and vote accounts without a
+   * `fromBlock > toBlock`. It fails with an `InvalidResponse` {@link SolanaRpcError} naming the slot when neither
+   * `getTransaction` nor `getSignaturesForAddress` has a `blockTime` for a transaction. Below the confirmed head both
+   * balances are rebuilt from the same listing, so the check is strongest when `toBlock` is the last confirmed slot. Epoch rewards change stake and vote accounts without a
    * transaction: a range holding one fails the check for such an account. `retry` retries a request failing with a
    * transient reason ({@link JsonRpc.isTransient}), and is off by default.
    *
@@ -453,7 +457,8 @@ export const nativeChange = (
 // the fee payer is the first account key (https://solana.com/docs/core/fees)
 const nativeMovement = (
   indexed: SolanaIndexedTransaction<"json">,
-  address: SolanaAddress
+  address: SolanaAddress,
+  blockTimestamp: bigint
 ): Option.Option<SolanaNativeMovement> => {
   const { meta, signature, slot, transaction } = indexed
   const change = nativeChange(indexed, address)
@@ -463,6 +468,7 @@ const nativeMovement = (
   return Option.some({
     transactionHash: signature,
     block: slot,
+    blockTimestamp,
     change: change.value + fee,
     valueIn,
     valueOut,
@@ -481,6 +487,14 @@ const noBalance = (signature: SolanaTransactionHash, address: SolanaAddress) =>
     method: "getTransaction",
     endpoint: "SolanaIndexer",
     cause: new Error(`transaction ${signature} has no balance for ${address}`)
+  })
+
+const noBlockTime = (signature: SolanaTransactionHash, slot: bigint) =>
+  new SolanaRpcError({
+    reason: new JsonRpc.InvalidResponse(),
+    method: "getTransaction",
+    endpoint: "SolanaIndexer",
+    cause: new Error(`transaction ${signature} has no block time for slot ${slot}`)
   })
 
 type Retry = Schedule.Schedule<unknown, SolanaRpcError> | undefined
@@ -589,9 +603,9 @@ export const layer = (options: {
           cursor: [...Arr.reverse(ends), ...(known ? above : [])]
         }
       })
-      const fetchEach = (
+      const fetchEach = <Encoding extends SolanaTransactionEncoding>(
         signatures: ReadonlyArray<SolanaSignatureInfo>,
-        encoding: SolanaTransactionEncoding,
+        encoding: Encoding,
         retry: Retry
       ) =>
         Effect.forEach(signatures, ({ err, signature }) =>
@@ -829,24 +843,24 @@ export const layer = (options: {
           readonly retry?: Retry
         }) {
           if (fromBlock > toBlock) return []
-          const { transactions } = yield* fetchTransactionBatch({ address, fromBlock, toBlock }, {
-            encoding: "json",
-            retry
-          })
-          const listed = yield* Effect.forEach(transactions, (transaction) =>
-            Option.match(nativeMovement(transaction, address), {
+          const { signatures } = yield* fetchSignatures({ address, fromBlock, toBlock }, [], retry)
+          const transactions = yield* fetchEach(signatures, "json", retry)
+          const listed = yield* Effect.forEach(transactions, (transaction, index) => {
+            // a node may have no time for a slot: the listing of the signature may have it
+            const blockTime = transaction.blockTime ?? signatures[index].blockTime
+            if (blockTime === null) return Effect.fail(noBlockTime(transaction.signature, transaction.slot))
+            return Option.match(nativeMovement(transaction, address, blockTime), {
               onSome: Effect.succeed,
-              onNone: () =>
-                Effect.fail(noBalance(transaction.signature, address))
-            }))
+              onNone: () => Effect.fail(noBalance(transaction.signature, address))
+            })
+          })
           const [before, after] = yield* fetchNativeBalances({
             address,
             blocks: [fromBlock - BigInt(1), toBlock],
             retry
           })
           const expected = after - before
-          const actual = Arr.reduce(listed, BigInt(0), (sum, { change, fee }) =>
-            sum + change - fee)
+          const actual = Arr.reduce(listed, BigInt(0), (sum, { change, fee }) => sum + change - fee)
           if (actual !== expected) {
             return yield* new SolanaNativeMovementsMismatch({ address, fromBlock, toBlock, expected, actual })
           }
@@ -868,8 +882,7 @@ export const layer = (options: {
           previous: Option.Option<SolanaNativeBalance>
         ): Effect.Effect<Sample, SolanaRpcError> => {
           const block = Option.match(previous, {
-            onNone: () =>
-              fromBlock,
+            onNone: () => fromBlock,
             onSome: (p) => p.block + BigInt(step)
           })
           return lastConfirmedBlock.pipe(

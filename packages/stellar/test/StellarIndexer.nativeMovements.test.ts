@@ -18,6 +18,8 @@ const A = StellarAccountAddress.make(StrKey.encodeEd25519PublicKey(Buffer.alloc(
 const B = StellarAccountAddress.make(StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 2)))
 const NATIVE = StellarContractAddress.make(Asset.native().contractId(Networks.PUBLIC))
 const b = (n: number) => BigInt(n)
+// the fake chain closes ledger `n` at `timeOf(n)` seconds
+const timeOf = (ledger: bigint) => 1700000000 + 5 * Number(ledger)
 const hash = (byte: number) => StellarTransactionHash.make(`0x${byte.toString(16).padStart(2, "0").repeat(32)}`)
 
 const symbol = (name: string) => xdr.ScVal.scvSymbol(name).toXdr("base64")
@@ -99,12 +101,13 @@ const fakeRpc = (
         const order = Number.parseInt(requested.slice(2, 4), 16)
         const missing = options.missingAt?.includes(state.transactions.length) === true
         const status = missing ? "NOT_FOUND" : transactions[order] ?? "NOT_FOUND"
+        const ledger = events.find((each) => each.transactionHash === requested)?.blockNumber ?? b(0)
         return Effect.succeed(
           status === "NOT_FOUND" ? { status, ...range } : {
             status,
             ...range,
-            ledger: events.find((each) => each.transactionHash === requested)?.blockNumber ?? b(0),
-            createdAt: 1700000000,
+            ledger,
+            createdAt: timeOf(ledger),
             applicationOrder: order,
             feeBump: false,
             envelopeXdr: "",
@@ -132,6 +135,13 @@ const provide = <A, E>(
   rpc: Layer.Layer<StellarRpc.StellarRpc>,
   maxBlockRange?: number
 ) => effect.pipe(Effect.provide(StellarIndexer.layer({ confirmations: 0, maxBlockRange }).pipe(Layer.provide(rpc))))
+
+// the raw `createdAt` of the recorded `getTransaction` of `name`
+const createdAt = (name: string): bigint =>
+  BigInt(
+    JSON.parse(Replay.load(new URL("fixtures/", import.meta.url), "quasar", `getTransaction-movements-${name}`).body)
+      .result.createdAt
+  )
 
 const replayed = (name: string, account: string, ledger: number) => {
   const replay = Replay.replay(new URL("fixtures/", import.meta.url), [
@@ -172,6 +182,7 @@ describe("StellarIndexer.fetchNativeMovements", () => {
           "0x8e2216c1f697a5b97a7692d543eebc87c56ed4c47f64c5ce6b10cab8f2752ce4"
         ),
         block: b(65787673),
+        blockTimestamp: createdAt("payment"),
         transactionIndex: 174,
         valueIn: b(0),
         valueOut: b(199900),
@@ -204,6 +215,7 @@ describe("StellarIndexer.fetchNativeMovements", () => {
           "0x5e65a132de664198c2b75a42c059bcd9ce7779acc7cedf180e1ddaa8e49086c4"
         ),
         block: b(65787672),
+        blockTimestamp: createdAt("refund"),
         transactionIndex: 335,
         valueIn: b(0),
         valueOut: b(0),
@@ -224,6 +236,7 @@ describe("StellarIndexer.fetchNativeMovements", () => {
         {
           transactionHash: hash(4),
           block: b(10),
+          blockTimestamp: b(timeOf(b(10))),
           transactionIndex: 4,
           valueIn: b(50),
           valueOut: b(0),
@@ -234,6 +247,7 @@ describe("StellarIndexer.fetchNativeMovements", () => {
         {
           transactionHash: hash(5),
           block: b(10),
+          blockTimestamp: b(timeOf(b(10))),
           transactionIndex: 5,
           valueIn: b(0),
           valueOut: b(0),
@@ -244,6 +258,7 @@ describe("StellarIndexer.fetchNativeMovements", () => {
         {
           transactionHash: hash(1),
           block: b(12),
+          blockTimestamp: b(timeOf(b(12))),
           transactionIndex: 1,
           valueIn: b(0),
           valueOut: b(0),

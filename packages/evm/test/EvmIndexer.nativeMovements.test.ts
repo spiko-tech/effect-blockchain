@@ -21,6 +21,9 @@ const BLOCK_HASH = EvmHexData.make(`0x${"ab".repeat(32)}`)
 const GAS_USED = BigInt(21000)
 const FEE = GAS_USED * BigInt(10)
 const START = BigInt(1000)
+// the fake chain closes block `n` at `EPOCH + 2n` seconds
+const EPOCH = BigInt(1700000000)
+const timestampOf = (block: bigint) => EPOCH + BigInt(2) * block
 
 // One transaction of the fake chain: `calls` are the internal calls of its trace, as `[from, to, value]`.
 interface Sent {
@@ -107,7 +110,8 @@ const chain = (
     const state = { balance: START, transactionCount: BigInt(0) }
     for (let number = BigInt(0); number <= block; number++) {
       const { receipts, traces, transactions } = contentOf(number)
-      state.balance += netOf(movementsOf(A, { number, transactions }, receipts, traces)) +
+      state.balance +=
+        netOf(movementsOf(A, { number, timestamp: timestampOf(number), transactions }, receipts, traces)) +
         BigInt(blocks[Number(number)]?.credit ?? 0)
       state.transactionCount += BigInt(transactions.filter(({ from }) => from === A).length)
     }
@@ -139,7 +143,7 @@ const chain = (
           number: blockNumber,
           hash: BLOCK_HASH,
           parentHash: BLOCK_HASH,
-          timestamp: BigInt(0),
+          timestamp: timestampOf(blockNumber),
           transactions: contentOf(blockNumber).transactions
         })),
       getBlockReceipts: ({ blockNumber }) =>
@@ -214,6 +218,7 @@ describe("EvmIndexer.fetchNativeMovements", () => {
         {
           transactionHash: expect.stringMatching(/30$/u),
           block: BigInt(3),
+          blockTimestamp: timestampOf(BigInt(3)),
           transactionIndex: 0,
           valueIn: BigInt(0),
           valueOut: BigInt(7),
@@ -226,6 +231,11 @@ describe("EvmIndexer.fetchNativeMovements", () => {
         expect.objectContaining({ block: BigInt(6), transactionIndex: 0, valueIn: BigInt(5) }),
         expect.objectContaining({ block: BigInt(9), failed: true, valueOut: BigInt(0), fee: FEE, transfers: [] })
       ])
+      // each movement carries the time of its block, the same for the three of block 3
+      expect(movements.map(({ block, blockTimestamp }) => blockTimestamp === timestampOf(block))).toStrictEqual(
+        movements.map(() => true)
+      )
+      expect(new Set(movements.slice(0, 3).map(({ blockTimestamp }) => blockTimestamp)).size).toBe(1)
       expect(calls.filter((call) => call.startsWith("getBlock"))).toStrictEqual(
         [3, 6, 9].flatMap((block) => [`getBlockByNumber ${block}`, `getBlockReceipts ${block}`])
       )
@@ -447,6 +457,8 @@ describe("EvmIndexer.fetchNativeMovements", () => {
           expect(movements).toStrictEqual([{
             transactionHash: "0xf430f627c8556ef0743626d02bb45be00d19e6df73982147c97f3c086fae8d85",
             block: BASE_BLOCK,
+            // `timestamp` of the recorded block
+            blockTimestamp: BigInt("0x6b114cc1"),
             transactionIndex: 2,
             valueIn: BigInt(0),
             valueOut: BigInt(0),

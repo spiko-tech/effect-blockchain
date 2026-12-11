@@ -853,6 +853,9 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
   const history = recorded("getSignaturesForAddress-movements")
   const cases = history.map((_, i) => `getTransaction-movements-${i + 1}-json`)
   const hash = (i: number) => SolanaTransactionHash.make(history[i].signature)
+  // the raw `blockTime` of the recorded `getTransaction` of `history[i]`
+  const blockTime = (i: number): bigint =>
+    BigInt(JSON.parse(Replay.load(fixtures, "alchemy", cases[i]).body).result.blockTime)
 
   it.effect("reads a recorded mainnet range, checked against the balance change", () => {
     const { run, served } = setup({ history, cases, head: 500_000_000 })
@@ -871,6 +874,7 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
         {
           transactionHash: hash(8),
           block: BigInt(463058748),
+          blockTimestamp: blockTime(8),
           change: BigInt(-155030078000000),
           valueIn: BigInt(0),
           valueOut: BigInt(155030078000000),
@@ -878,11 +882,26 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
           failed: false,
           transfers: [transfer(BINANCE, OTHER, 155030078000000, 3)]
         },
-        { transactionHash: hash(7), block: BigInt(463058749), ...unchanged, failed: false, transfers: [] },
-        { transactionHash: hash(6), block: BigInt(463058751), ...unchanged, failed: false, transfers: [] },
+        {
+          transactionHash: hash(7),
+          block: BigInt(463058749),
+          blockTimestamp: blockTime(7),
+          ...unchanged,
+          failed: false,
+          transfers: []
+        },
+        {
+          transactionHash: hash(6),
+          block: BigInt(463058751),
+          blockTimestamp: blockTime(6),
+          ...unchanged,
+          failed: false,
+          transfers: []
+        },
         {
           transactionHash: hash(5),
           block: BigInt(463067465),
+          blockTimestamp: blockTime(5),
           change: BigInt(1000000000),
           valueIn: BigInt(1000000000),
           valueOut: BigInt(0),
@@ -893,6 +912,7 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
         {
           transactionHash: hash(3),
           block: BigInt(463252457),
+          blockTimestamp: blockTime(3),
           change: BigInt(45415184),
           valueIn: BigInt(45415184),
           valueOut: BigInt(0),
