@@ -36,6 +36,7 @@ export interface Fee {
 export interface Movement {
   readonly transactionHash: StellarTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly transactionIndex: number
   readonly valueIn: bigint
   readonly valueOut: bigint
@@ -112,7 +113,7 @@ const sum = (values: ReadonlyArray<{ readonly value: bigint }>) =>
  */
 export const movementOf = (
   address: StellarAccountAddress,
-  transaction: Pick<Movement, "transactionHash" | "block" | "transactionIndex" | "failed">,
+  transaction: Pick<Movement, "transactionHash" | "block" | "blockTimestamp" | "transactionIndex" | "failed">,
   events: ReadonlyArray<Pick<StellarContractEvent, "topics" | "value" | "operationIndex">>
 ): Movement => {
   const decoded = events.flatMap((event) => Option.toArray(decodeEvent(event)))

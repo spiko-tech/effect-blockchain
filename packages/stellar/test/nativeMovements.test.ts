@@ -120,6 +120,7 @@ describe("movementOf", () => {
   const transaction = {
     transactionHash: StellarTransactionHash.make(`0x${"ab".repeat(32)}`),
     block: BigInt(10),
+    blockTimestamp: BigInt(1700000050),
     transactionIndex: 3,
     failed: false
   }

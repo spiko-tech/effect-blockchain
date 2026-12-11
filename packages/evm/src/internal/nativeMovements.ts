@@ -27,6 +27,7 @@ export interface Transfer {
 export interface Movement {
   readonly transactionHash: EvmTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly transactionIndex: number
   readonly valueIn: bigint
   readonly valueOut: bigint
@@ -176,7 +177,7 @@ const ownTransfer = (
  */
 export const movementsOf = (
   address: EvmAddress,
-  block: Pick<EvmBlockWithTransactions, "number" | "transactions">,
+  block: Pick<EvmBlockWithTransactions, "number" | "timestamp" | "transactions">,
   receipts: ReadonlyArray<EvmTransactionReceipt>,
   traces: ReadonlyArray<EvmTransactionTrace> = []
 ): Array<Movement> => {
@@ -197,6 +198,7 @@ export const movementsOf = (
     return [{
       transactionHash: transaction.hash,
       block: block.number,
+      blockTimestamp: block.timestamp,
       transactionIndex: receipt.transactionIndex,
       valueIn: sum(transfers.filter((transfer) => transfer.to === address)),
       valueOut: sum(transfers.filter((transfer) => transfer.from === address)),

@@ -23,6 +23,7 @@ const CREATED = address("dd")
 const hash = (index: number) => EvmTransactionHash.make(`0x${index.toString(16).padStart(64, "0")}`)
 const BLOCK_HASH = EvmHexData.make(`0x${"ab".repeat(32)}`)
 const BLOCK = BigInt(7)
+const TIMESTAMP = BigInt(1700000000)
 const GAS_PRICE = BigInt(10)
 const GAS_USED = BigInt(21000)
 const FEE = GAS_PRICE * GAS_USED
@@ -305,6 +306,7 @@ const movement = (
 ) => ({
   transactionHash: hash(index),
   block: BLOCK,
+  blockTimestamp: TIMESTAMP,
   transactionIndex: index,
   valueIn: BigInt(fields.valueIn ?? 0),
   valueOut: BigInt(fields.valueOut ?? 0),
@@ -322,7 +324,11 @@ describe("movementsOf", () => {
       transaction(3, A, B, 0),
       transaction(4, C, A, 0)
     ]
-    const movements = movementsOf(A, { number: BLOCK, transactions }, transactions.map((sent) => receipt(sent)))
+    const movements = movementsOf(
+      A,
+      { number: BLOCK, timestamp: TIMESTAMP, transactions },
+      transactions.map((sent) => receipt(sent))
+    )
     expect(movements).toStrictEqual([
       movement(0, { valueIn: 9, transfers: [transfer(B, A, 9, false)] }),
       movement(2, { valueOut: 3, fee: FEE, transfers: [transfer(A, C, 3, false)] }),
@@ -334,7 +340,7 @@ describe("movementsOf", () => {
   it("keeps the fee of a failed transaction and drops its value", () => {
     const sent = transaction(0, A, B, 5)
     const received = transaction(1, B, A, 5)
-    const movements = movementsOf(A, { number: BLOCK, transactions: [sent, received] }, [
+    const movements = movementsOf(A, { number: BLOCK, timestamp: TIMESTAMP, transactions: [sent, received] }, [
       receipt(sent, { status: 0 }),
       receipt(received, { status: 0 })
     ], [{ txHash: sent.hash, result: frame("CALL", A, B, 5, { error: "execution reverted" }) }])
@@ -343,7 +349,7 @@ describe("movementsOf", () => {
 
   it("counts a transfer to itself in and out", () => {
     const sent = transaction(0, A, A, 5)
-    const movements = movementsOf(A, { number: BLOCK, transactions: [sent] }, [receipt(sent)])
+    const movements = movementsOf(A, { number: BLOCK, timestamp: TIMESTAMP, transactions: [sent] }, [receipt(sent)])
     expect(movements).toStrictEqual([
       movement(0, { valueIn: 5, valueOut: 5, fee: FEE, transfers: [transfer(A, A, 5, false)] })
     ])
@@ -353,7 +359,7 @@ describe("movementsOf", () => {
   it("reads the internal transfers from the traces", () => {
     const sent = transaction(0, A, B, 5)
     const forwarded = transaction(1, C, B, 2)
-    const block = { number: BLOCK, transactions: [sent, forwarded] }
+    const block = { number: BLOCK, timestamp: TIMESTAMP, transactions: [sent, forwarded] }
     const receipts = [receipt(sent), receipt(forwarded)]
     expect(movementsOf(A, block, receipts)).toStrictEqual([
       movement(0, { valueOut: 5, fee: FEE, transfers: [transfer(A, B, 5, false)] })
@@ -375,7 +381,7 @@ describe("movementsOf", () => {
   it("pays the value of a creation to the contract of its receipt", () => {
     const creation = transaction(0, A, null, 5)
     const failed = transaction(1, A, null, 5)
-    const movements = movementsOf(A, { number: BLOCK, transactions: [creation, failed] }, [
+    const movements = movementsOf(A, { number: BLOCK, timestamp: TIMESTAMP, transactions: [creation, failed] }, [
       receipt(creation, { contractAddress: CREATED }),
       receipt(failed, { contractAddress: null, status: 0 })
     ])
@@ -387,7 +393,9 @@ describe("movementsOf", () => {
 
   it("adds the L1 fee of an OP Stack receipt", () => {
     const sent = transaction(0, A, B, 5)
-    const movements = movementsOf(A, { number: BLOCK, transactions: [sent] }, [receipt(sent, { l1Fee: BigInt(77) })])
+    const movements = movementsOf(A, { number: BLOCK, timestamp: TIMESTAMP, transactions: [sent] }, [
+      receipt(sent, { l1Fee: BigInt(77) })
+    ])
     expect(movements).toStrictEqual([
       movement(0, { valueOut: 5, fee: FEE + BigInt(77), transfers: [transfer(A, B, 5, false)] })
     ])
@@ -395,6 +403,6 @@ describe("movementsOf", () => {
 
   it("skips a transaction without a receipt", () => {
     const sent = transaction(0, A, B, 5)
-    expect(movementsOf(A, { number: BLOCK, transactions: [sent] }, [])).toStrictEqual([])
+    expect(movementsOf(A, { number: BLOCK, timestamp: TIMESTAMP, transactions: [sent] }, [])).toStrictEqual([])
   })
 })

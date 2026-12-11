@@ -158,7 +158,8 @@ export interface EvmNativeTransfer {
  * What one transaction moved of the native coin of an address, in wei, returned by
  * {@link EvmIndexer.Service.fetchNativeMovements}. `transfers` lists the transfers from or to the address in
  * execution order: `valueIn` and `valueOut` are its sums, and `fee` is what the address paid for the transaction, 0
- * when another account sent it. A `failed` transaction reverted: it only pays its fee.
+ * when another account sent it. A `failed` transaction reverted: it only pays its fee. `blockTimestamp` is the
+ * `timestamp` of the block, in seconds since the Unix epoch, read from the block the call already fetches.
  *
  * @since 0.8.0
  * @category models
@@ -166,6 +167,7 @@ export interface EvmNativeTransfer {
 export interface EvmNativeMovement {
   readonly transactionHash: EvmTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly transactionIndex: number
   readonly valueIn: bigint
   readonly valueOut: bigint

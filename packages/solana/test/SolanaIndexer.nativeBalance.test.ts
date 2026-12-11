@@ -29,7 +29,13 @@ interface Tx {
   // without meta
   readonly shape?: "legacy" | "payer" | "missing" | "noMeta"
   readonly failed?: boolean
+  // the `blockTime` of `getTransaction`, `timeOf(slot)` by default, and of the `getSignaturesForAddress` entry, `null`
+  // by default
+  readonly blockTime?: number | null
+  readonly listedBlockTime?: number
 }
+
+const timeOf = (slot: number) => 1700000000 + slot
 
 const instructionError = { InstructionError: ["0", { Custom: "1" }] }
 
@@ -57,7 +63,7 @@ const fakeRpc = (options: {
   const infos = options.txs.map((tx, i): SolanaRpc.SolanaSignatureInfo => ({
     signature: signature(i),
     slot: BigInt(tx.slot),
-    blockTime: null,
+    blockTime: tx.listedBlockTime === undefined ? null : BigInt(tx.listedBlockTime),
     err: tx.failed === true ? instructionError : null,
     memo: null
   }))
@@ -81,7 +87,7 @@ const fakeRpc = (options: {
       tx?.shape === "payer" ? [BigInt(own), BigInt(1)] : [BigInt(1), BigInt(own)]
     return call(`getTransaction ${index} ${query.encoding}`, () => ({
       slot: BigInt(tx?.slot ?? 0),
-      blockTime: null,
+      blockTime: tx === undefined || tx.blockTime === null ? null : BigInt(tx.blockTime ?? timeOf(tx.slot)),
       transaction: {
         signatures: [query.signature],
         message: {
@@ -526,9 +532,10 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
     { slot: 30, post: 80000, failed: true }
   ]
   // without instructions, a change is one transfer with a `null` counterparty
-  const record = (n: number, slot: number, change: number, fee: number, failed = false) => ({
+  const record = (n: number, slot: number, change: number, fee: number, failed = false, time = timeOf(slot)) => ({
     transactionHash: signature(n),
     block: BigInt(slot),
+    blockTimestamp: BigInt(time),
     change: BigInt(change),
     valueIn: BigInt(Math.max(change, 0)),
     valueOut: BigInt(Math.max(-change, 0)),
@@ -613,6 +620,28 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
       }))
     })
   }
+
+  it.effect("takes the block time of the signature listing when getTransaction has none, the same for one slot", () => {
+    const { layer, state } = fakeRpc({
+      head: 100,
+      txs: [
+        { slot: 10, post: 100, blockTime: null, listedBlockTime: 1234 },
+        { slot: 10, post: 300, blockTime: null, listedBlockTime: 1234 }
+      ]
+    })
+    return provide(fetchMovements(10, 10), layer).pipe(Effect.map((movements) => {
+      expect(movements).toStrictEqual([record(0, 10, 100, 0, false, 1234), record(1, 10, 200, 0, false, 1234)])
+      expect(state.calls.filter((call) => call === "getBlockTime")).toStrictEqual([])
+    }))
+  })
+
+  it.effect("fails InvalidResponse naming the slot when neither getTransaction nor the listing has a block time", () => {
+    const { layer } = fakeRpc({ head: 100, txs: [{ slot: 10, post: 100, blockTime: null }] })
+    return provide(Effect.flip(fetchMovements(10, 10)), layer).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "InvalidResponse" }, method: "getTransaction" })
+      expect(String(error.cause)).toContain("no block time for slot 10")
+    }))
+  })
 
   // every request kind of the listing and of the balance check
   const reads = [

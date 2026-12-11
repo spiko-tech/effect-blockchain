@@ -213,7 +213,8 @@ export interface StellarNativeTransfer {
  * {@link StellarIndexer.Service.fetchNativeMovements}. `transfers` lists the transfers from or to the address in
  * execution order, without the fee: `valueIn` and `valueOut` are its sums, and `fee` is what the address paid for the
  * transaction, refund deducted, 0 when another account paid. `transactionIndex` is the application order of the
- * transaction in its ledger, from 1. A `failed` transaction only pays its fee.
+ * transaction in its ledger, from 1. A `failed` transaction only pays its fee. `blockTimestamp` is the close time of the
+ * ledger, in seconds since the Unix epoch: the `createdAt` of the `getTransaction` reply the call already reads.
  *
  * @since 0.10.0
  * @category models
@@ -221,6 +222,7 @@ export interface StellarNativeTransfer {
 export interface StellarNativeMovement {
   readonly transactionHash: StellarTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly transactionIndex: number
   readonly valueIn: bigint
   readonly valueOut: bigint
@@ -678,12 +680,18 @@ export const layer = (options: {
             })
           )
         })
-        return Effect.flatMap(retrying(transaction, retry), ({ applicationOrder, status }) =>
+        return Effect.flatMap(retrying(transaction, retry), ({ applicationOrder, createdAt, status }) =>
           Effect.try({
             try: () =>
               NativeMovements.movementOf(
                 address,
-                { transactionHash, block, transactionIndex: applicationOrder, failed: status === "FAILED" },
+                {
+                  transactionHash,
+                  block,
+                  blockTimestamp: BigInt(createdAt),
+                  transactionIndex: applicationOrder,
+                  failed: status === "FAILED"
+                },
                 events
               ),
             // an event does not name the endpoint that returned it
