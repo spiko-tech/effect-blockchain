@@ -49,9 +49,9 @@
     "@effect-blockchain/core": "workspace:*"
   },
   "devDependencies": {
-    "@effect/vitest": "4.2.0",
-    "@stellar/stellar-sdk": "17.4.0",
-    "effect": "4.2.0"
+    "@effect/vitest": "4.2.1",
+    "@stellar/stellar-sdk": "17.5.0",
+    "effect": "4.2.1"
   },
   "peerDependencies": {
     "@stellar/stellar-sdk": "^17.0.0",
