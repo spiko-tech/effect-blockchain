@@ -28,7 +28,6 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { TransactionBuilder } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
-import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
 import * as Context from "effect/Context"
 import type * as Duration from "effect/Duration"
@@ -472,7 +471,7 @@ export const layer = (options: {
       const guard = Effect.fnUntraced(function*(endpoint: Endpoint, fromBlock: bigint, toBlock: bigint) {
         if ((yield* Ref.get(endpoint.head)) >= toBlock) return
         const health = yield* call(endpoint, RpcMethods.getHealth, undefined)
-        yield* Ref.update(endpoint.head, BigInt_.max(health.latestLedger))
+        yield* rpc.updateHead(endpoint, health.latestLedger)
         const method = RpcMethods.getEvents.name
         if (health.latestLedger < toBlock) {
           return yield* fail(
@@ -529,7 +528,7 @@ export const layer = (options: {
             outOfRange(error, () => cursor === undefined ? fromBlock : cursorLedger(cursor.cursor))
           )
         )
-        yield* Ref.update(endpoint.head, BigInt_.max(page.latestLedger))
+        yield* rpc.updateHead(endpoint, page.latestLedger)
 
         const contracts = new Set<string>(filter.contractIds)
         const invalid = page.events.find((event) =>
@@ -571,7 +570,7 @@ export const layer = (options: {
             ...(cursor === undefined ? {} : { cursor })
           }
         }).pipe(Effect.mapError((error) => outOfRange(error, () => start)))
-        yield* Ref.update(endpoint.head, BigInt_.max(page.latestLedger))
+        yield* rpc.updateHead(endpoint, page.latestLedger)
         // only a cursor at the latest ledger has an empty page
         if (
           (cursor === undefined && page.ledgers.length === 0) ||
@@ -594,7 +593,7 @@ export const layer = (options: {
         getNetwork: withFallback(rpc.checkNetwork),
         getLatestLedger: withFallback((endpoint) =>
           call(endpoint, RpcMethods.getLatestLedger, undefined).pipe(
-            Effect.tap((ledger) => Ref.update(endpoint.head, BigInt_.max(ledger.sequence)))
+            Effect.tap((ledger) => rpc.updateHead(endpoint, ledger.sequence))
           )
         ),
         getLedgers: (options) => {
@@ -617,7 +616,7 @@ export const layer = (options: {
         getLedgerEntries: ({ keys, minLedger }) =>
           withFallback((endpoint) =>
             call(endpoint, RpcMethods.getLedgerEntries, { keys }).pipe(
-              Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger))),
+              Effect.tap(({ latestLedger }) => rpc.updateHead(endpoint, latestLedger)),
               Effect.flatMap(({ entries, latestLedger }) =>
                 minLedger !== undefined && latestLedger < minLedger
                   ? Effect.fail(fail(
@@ -633,19 +632,19 @@ export const layer = (options: {
         getTransaction: ({ hash }) =>
           withFallback((endpoint) =>
             call(endpoint, RpcMethods.getTransaction, { hash: hash.slice(2) }).pipe(
-              Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger))),
+              Effect.tap(({ latestLedger }) => rpc.updateHead(endpoint, latestLedger)),
               Effect.map((transaction) => ({ ...transaction, endpoint: endpoint.name }))
             )
           ),
         getFeeStats: withFallback((endpoint) =>
           call(endpoint, RpcMethods.getFeeStats, undefined).pipe(
-            Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger)))
+            Effect.tap(({ latestLedger }) => rpc.updateHead(endpoint, latestLedger))
           )
         ),
         simulateTransaction: (options) =>
           withFallback((endpoint) =>
             call(endpoint, RpcMethods.simulateTransaction, options).pipe(
-              Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger)))
+              Effect.tap(({ latestLedger }) => rpc.updateHead(endpoint, latestLedger))
             )
           ),
         sendTransaction: (options) =>
@@ -664,7 +663,7 @@ export const layer = (options: {
             }).pipe(
               Effect.flatMap((hash) =>
                 call(endpoint, RpcMethods.sendTransaction, options).pipe(
-                  Effect.tap(({ latestLedger }) => Ref.update(endpoint.head, BigInt_.max(latestLedger))),
+                  Effect.tap(({ latestLedger }) => rpc.updateHead(endpoint, latestLedger)),
                   Effect.filterOrFail(
                     (sent) => sent.hash === `0x${hash}`,
                     (sent) =>
@@ -677,11 +676,8 @@ export const layer = (options: {
         getEvents: (filter) => {
           const { cursor } = filter
           if (filter.fromBlock > filter.toBlock) return Effect.succeed({ events: [], cursor: undefined })
-          if (cursor === undefined) return withFallback((endpoint) => getEventsOn(endpoint, filter))
           // a cursor is only valid on the endpoint that issued it
-          return rpc.endpointOf(RpcMethods.getEvents.name, cursor).pipe(
-            Effect.flatMap((endpoint) => getEventsOn(endpoint, filter))
-          )
+          return rpc.withCursor(RpcMethods.getEvents.name, cursor, (endpoint) => getEventsOn(endpoint, filter))
         }
       })
     })
