@@ -122,7 +122,8 @@ describe.skipIf(url === "")("SolanaRelayer on solana-test-validator", { timeout:
       expect(yield* rpc.getSlotLeader({ commitment: "finalized" })).toBe(leaders[0])
       const schedule = yield* rpc.getLeaderSchedule({ commitment: "finalized" })
       expect(Object.keys(schedule ?? {})).toStrictEqual([leaders[0]])
-      expect(yield* rpc.getRecentPerformanceSamples({ limit: 1 })).toHaveLength(1)
+      // the node records a sample a minute: a validator started less than a minute ago has none
+      expect((yield* rpc.getRecentPerformanceSamples({ limit: 1 })).length <= 1).toBe(true)
 
       const accounts = yield* rpc.getMultipleAccounts({
         addresses: [other.address, (yield* generate).address],
