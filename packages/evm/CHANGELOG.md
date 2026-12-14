@@ -1,5 +1,19 @@
 # @effect-blockchain/evm
 
+## 0.11.0
+
+### Minor Changes
+
+- [#152](https://github.com/spiko-tech/effect-blockchain/pull/152) [`b4198dd`](https://github.com/spiko-tech/effect-blockchain/commit/b4198dd613751b26bf877ead5a8e91a8de2b1124) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `EvmRpc` covers the standard methods of the execution-apis spec (`eth`, `net`, `web3` and the raw `debug` reads), without filters, uncles, mining or the methods a node signs with its own keys. New methods: `getBlockByHash`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getStorageAt`, `getProof`, `gasPrice`, `maxPriorityFeePerGas`, `blobBaseFee`, `createAccessList`, `simulateV1`, `syncing`, `version`, `listening`, `peerCount`, `clientVersion`, `sha3`, `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction` and `getBadBlocks`.
+  
+  `EvmBlockTag` adds `safe`, `finalized` and `earliest`. The new state reads take an `EvmBlockId`: an `EvmBlockPosition` or a `blockHash` (EIP-1898). A stub of the `EvmRpc` service needs the new members.
+
+### Patch Changes
+
+- [#148](https://github.com/spiko-tech/effect-blockchain/pull/148) [`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - The JSON-RPC engine holds the call policies every chain repeated: a call with fallback, a call only answered by an endpoint whose head reached a block, a call pinned to the endpoint of its cursor, and the head of an endpoint. The four chain RPC layers use them. No public API or behavior changes.
+- Updated dependencies [[`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a)]:
+  - @effect-blockchain/core@0.3.1
+
 ## 0.10.0
 
 ### Minor Changes

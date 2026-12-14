@@ -1,5 +1,19 @@
 # @effect-blockchain/solana
 
+## 0.11.0
+
+### Minor Changes
+
+- [#153](https://github.com/spiko-tech/effect-blockchain/pull/153) [`434064c`](https://github.com/spiko-tech/effect-blockchain/commit/434064c80de8134a4e6e935922ca81b94618c547) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `SolanaRpc` covers every method of the Solana HTTP RPC (https://solana.com/docs/rpc/http) that is not deprecated. New methods: `getBlock`, `getBlockCommitment`, `getBlockProduction`, `getBlocks`, `getFirstAvailableBlock`, `minimumLedgerSlot`, `getHighestSnapshotSlot`, `getMaxRetransmitSlot`, `getMaxShredInsertSlot`, `getSlotLeader`, `getSlotLeaders`, `getLeaderSchedule`, `getRecentPerformanceSamples`, `getMultipleAccounts`, `getProgramAccounts`, `getLargestAccounts`, `getMinimumBalanceForRentExemption`, `getTokenAccountBalance`, `getTokenAccountsByDelegate`, `getTokenLargestAccounts`, `getTokenSupply`, `getFeeForMessage`, `getTransactionCount`, `isBlockhashValid`, `requestAirdrop`, `getHealth`, `getVersion`, `getIdentity`, `getClusterNodes`, `getEpochSchedule`, `getSupply`, `getVoteAccounts`, `getStakeMinimumDelegation`, `getInflationGovernor`, `getInflationRate` and `getInflationReward`.
+  
+  A reply read at a context slot is a `SolanaAtSlot`: `{ slot, value }`. `SolanaTokenBalance` types its `uiTokenAmount` as the new `SolanaTokenAmount`, with the same shape. A stub of the `SolanaRpc` service needs the new members.
+
+### Patch Changes
+
+- [#148](https://github.com/spiko-tech/effect-blockchain/pull/148) [`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - The JSON-RPC engine holds the call policies every chain repeated: a call with fallback, a call only answered by an endpoint whose head reached a block, a call pinned to the endpoint of its cursor, and the head of an endpoint. The four chain RPC layers use them. No public API or behavior changes.
+- Updated dependencies [[`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a)]:
+  - @effect-blockchain/core@0.3.1
+
 ## 0.10.0
 
 ### Minor Changes

@@ -1,6 +1,6 @@
 {
   "name": "@effect-blockchain/core",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Shared building blocks of the effect-blockchain chain packages",
   "keywords": [
     "typescript",
