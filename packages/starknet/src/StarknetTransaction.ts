@@ -1,12 +1,13 @@
 /**
- * The Starknet V3 transactions an account sends: an `INVOKE` of its `__execute__` entrypoint and the `DEPLOY_ACCOUNT`
- * of its own contract.
+ * The Starknet V3 transactions an account sends: an `INVOKE` of its `__execute__` entrypoint, the `DEPLOY_ACCOUNT` of
+ * its own contract and the `DECLARE` of a class.
  *
  * Fees are paid in STRK. Nonce and fee data availability modes are `L1`, and paymaster and account deployment data
  * are empty: these are the only values the protocol accepts. Felts are 0x-prefixed hexadecimal strings.
  *
  * @since 0.2.0
  */
+import type * as Schema from "effect/Schema"
 import type { StarknetAddress } from "./StarknetAddress.ts"
 import type { StarknetChainId } from "./StarknetNetwork.ts"
 
@@ -66,3 +67,23 @@ export interface StarknetDeployAccountTransaction {
  * @category models
  */
 export type StarknetTransaction = StarknetInvokeTransaction | StarknetDeployAccountTransaction
+
+/**
+ * A V3 `DECLARE` of a Sierra class by the account at `senderAddress`. `contractClass` is the `CONTRACT_CLASS` of the
+ * JSON-RPC spec under its JSON-RPC names, and `compiledClassHash` the hash of its compiled CASM. It is sent by
+ * `StarknetRpc.addDeclareTransaction` only.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetDeclareTransaction {
+  readonly type: "DECLARE"
+  readonly chainId: StarknetChainId
+  readonly senderAddress: StarknetAddress
+  readonly compiledClassHash: string
+  readonly contractClass: { readonly [field: string]: Schema.Json }
+  readonly nonce: bigint
+  readonly resourceBounds: StarknetResourceBounds
+  readonly tip: bigint
+  readonly signature: ReadonlyArray<string>
+}

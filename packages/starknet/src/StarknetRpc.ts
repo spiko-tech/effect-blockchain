@@ -45,6 +45,7 @@ import type { StarknetBlock } from "./StarknetBlock.ts"
 import type { StarknetEvent } from "./StarknetEvent.ts"
 import * as StarknetNetwork from "./StarknetNetwork.ts"
 import type {
+  StarknetDeclareTransaction,
   StarknetDeployAccountTransaction,
   StarknetInvokeTransaction,
   StarknetResourceBounds,
@@ -171,12 +172,156 @@ export interface StarknetTransactionStatusResult {
 }
 
 /**
- * The block a state read is made at: the latest accepted block, or the pre-confirmed block being built on top of it.
+ * The block a state read is made at: the latest accepted block, the pre-confirmed block being built on top of it, or
+ * the latest block whose state update is final on L1 (`l1_accepted`, JSON-RPC spec v0.10).
  *
  * @since 0.2.0
  * @category models
  */
-export type StarknetBlockTag = "latest" | "pre_confirmed"
+export type StarknetBlockTag = "latest" | "pre_confirmed" | "l1_accepted"
+
+/**
+ * The block a call reads: a `blockNumber`, only answered by an endpoint whose head has reached it, a `blockHash`, or a
+ * moving `blockTag`.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export type StarknetBlockId =
+  | { readonly blockNumber: bigint }
+  | { readonly blockHash: string }
+  | { readonly blockTag: StarknetBlockTag }
+
+/**
+ * A {@link StarknetBlockId} of a closed block: every tag but `pre_confirmed`, whose block has no hash yet.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export type StarknetClosedBlockId =
+  | { readonly blockNumber: bigint }
+  | { readonly blockHash: string }
+  | { readonly blockTag: "latest" | "l1_accepted" }
+
+/**
+ * A JSON object left undecoded, under its JSON-RPC field names: a contract class, a trace, a storage proof.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export type StarknetJsonObject = { readonly [field: string]: Schema.Json }
+
+/**
+ * A transaction as a node returns it (`TXN_WITH_HASH`): its hash and type, and in `raw` every other field of its
+ * variant under its JSON-RPC name.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetTransactionWithHash {
+  readonly transactionHash: StarknetTransactionHash
+  readonly type: "INVOKE" | "L1_HANDLER" | "DECLARE" | "DEPLOY" | "DEPLOY_ACCOUNT"
+  readonly raw: StarknetJsonObject
+}
+
+/**
+ * A closed block with its transactions, in block order.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetBlockWithTransactions extends Omit<StarknetBlock, "transactions"> {
+  readonly transactions: ReadonlyArray<StarknetTransactionWithHash>
+}
+
+/**
+ * A closed block with each transaction and its receipt, in block order, both under their JSON-RPC names.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetBlockWithReceipts extends Omit<StarknetBlock, "transactions"> {
+  readonly transactions: ReadonlyArray<
+    { readonly transaction: StarknetJsonObject; readonly receipt: StarknetJsonObject }
+  >
+}
+
+/**
+ * A class hash and the hash of its compiled CASM.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetClassHashes {
+  readonly classHash: string
+  readonly compiledClassHash: string
+}
+
+/**
+ * The state changes of a closed block. `migratedCompiledClasses` lists the classes whose compiled class hash was
+ * recomputed, on nodes that return it (JSON-RPC spec v0.10).
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetStateUpdate {
+  readonly blockHash: string
+  readonly oldRoot: string
+  readonly newRoot: string
+  readonly stateDiff: {
+    readonly storageDiffs: ReadonlyArray<{
+      readonly address: StarknetAddress
+      readonly storageEntries: ReadonlyArray<{ readonly key: string; readonly value: string }>
+    }>
+    readonly deprecatedDeclaredClasses: ReadonlyArray<string>
+    readonly declaredClasses: ReadonlyArray<StarknetClassHashes>
+    readonly migratedCompiledClasses?: ReadonlyArray<StarknetClassHashes>
+    readonly replacedClasses: ReadonlyArray<{ readonly contractAddress: StarknetAddress; readonly classHash: string }>
+    readonly deployedContracts: ReadonlyArray<{ readonly address: StarknetAddress; readonly classHash: string }>
+    readonly nonces: ReadonlyArray<{ readonly contractAddress: StarknetAddress; readonly nonce: bigint }>
+  }
+}
+
+/**
+ * The sync progress of a node: the block it started from, the one it reached and the highest one it knows.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetSyncStatus {
+  readonly startingBlockHash: string
+  readonly startingBlockNumber: bigint
+  readonly currentBlockHash: string
+  readonly currentBlockNumber: bigint
+  readonly highestBlockHash: string
+  readonly highestBlockNumber: bigint
+}
+
+/**
+ * The status of the L2 transaction of one L1 to L2 message. `failureReason` is the revert message of a `REVERTED`
+ * transaction.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetMessageStatus {
+  readonly transactionHash: StarknetTransactionHash
+  readonly finalityStatus: "RECEIVED" | "CANDIDATE" | "PRE_CONFIRMED" | "ACCEPTED_ON_L2" | "ACCEPTED_ON_L1"
+  readonly executionStatus: "SUCCEEDED" | "REVERTED"
+  readonly failureReason?: string
+}
+
+/**
+ * One `starknet_simulateTransactions` result: the trace of the transaction under its JSON-RPC names and its fee
+ * estimate.
+ *
+ * @since 0.9.0
+ * @category models
+ */
+export interface StarknetSimulatedTransaction {
+  readonly trace: StarknetJsonObject
+  readonly feeEstimate: StarknetFeeEstimate
+}
 
 /**
  * One `starknet_estimateFee` result: the amount of each resource a transaction consumes and its price, in FRI (10^-18
@@ -296,11 +441,195 @@ export class StarknetRpc extends Context.Service<StarknetRpc, {
     { readonly transactionHash: StarknetTransactionHash; readonly contractAddress: StarknetAddress },
     StarknetRpcError
   >
+  /**
+   * `starknet_addDeclareTransaction`: submits a signed `DECLARE` transaction and returns its hash and the hash of the
+   * declared class. Retries, fallback and refusals are those of `addInvokeTransaction`.
+   *
+   * @since 0.9.0
+   */
+  readonly addDeclareTransaction: (options: {
+    readonly transaction: StarknetDeclareTransaction
+  }) => Effect.Effect<
+    { readonly transactionHash: StarknetTransactionHash; readonly classHash: string },
+    StarknetRpcError
+  >
+  /**
+   * `starknet_specVersion`: the JSON-RPC spec version of the answering endpoint.
+   *
+   * @since 0.9.0
+   */
+  readonly specVersion: Effect.Effect<string, StarknetRpcError>
+  /**
+   * `starknet_blockHashAndNumber`: the hash and number of the answering endpoint's latest block.
+   *
+   * @since 0.9.0
+   */
+  readonly blockHashAndNumber: Effect.Effect<
+    { readonly blockHash: string; readonly blockNumber: bigint },
+    StarknetRpcError
+  >
+  /**
+   * `starknet_syncing`: the sync progress of the answering endpoint, `false` when it is synced.
+   *
+   * @since 0.9.0
+   */
+  readonly syncing: Effect.Effect<StarknetSyncStatus | false, StarknetRpcError>
+  /**
+   * `starknet_getBlockWithTxs`: a closed block with its transactions. A block a node does not have fails `Lagging`
+   * with the code 24 (`BLOCK_NOT_FOUND`), then falls back.
+   *
+   * @since 0.9.0
+   */
+  readonly getBlockWithTxs: (
+    options: StarknetClosedBlockId
+  ) => Effect.Effect<StarknetBlockWithTransactions, StarknetRpcError>
+  /**
+   * `starknet_getBlockWithReceipts`: a closed block with each transaction and its receipt, failing like
+   * `getBlockWithTxs`.
+   *
+   * @since 0.9.0
+   */
+  readonly getBlockWithReceipts: (
+    options: StarknetClosedBlockId
+  ) => Effect.Effect<StarknetBlockWithReceipts, StarknetRpcError>
+  /**
+   * `starknet_getBlockTransactionCount`: the number of transactions of a block.
+   *
+   * @since 0.9.0
+   */
+  readonly getBlockTransactionCount: (options: StarknetBlockId) => Effect.Effect<number, StarknetRpcError>
+  /**
+   * `starknet_getStateUpdate`: the state changes of a closed block. `contractAddresses` keeps the changes of these
+   * contracts only, class declarations included.
+   *
+   * @since 0.9.0
+   */
+  readonly getStateUpdate: (
+    options: StarknetClosedBlockId & { readonly contractAddresses?: ReadonlyArray<StarknetAddress> | undefined }
+  ) => Effect.Effect<StarknetStateUpdate, StarknetRpcError>
+  /**
+   * `starknet_getStorageAt`: the value of the storage `key` of the contract at `address`, as a 64-digit felt. An
+   * address without a contract is `Rejected` with the code 20 (`CONTRACT_NOT_FOUND`).
+   *
+   * @since 0.9.0
+   */
+  readonly getStorageAt: (
+    options: { readonly address: StarknetAddress; readonly key: string } & StarknetBlockId
+  ) => Effect.Effect<string, StarknetRpcError>
+  /**
+   * `starknet_getTransactionByHash`: a transaction, pending or included. A transaction a node does not know fails
+   * `Lagging` with the code 29 (`TXN_HASH_NOT_FOUND`), then falls back.
+   *
+   * @since 0.9.0
+   */
+  readonly getTransactionByHash: (
+    options: { readonly transactionHash: StarknetTransactionHash }
+  ) => Effect.Effect<StarknetTransactionWithHash, StarknetRpcError>
+  /**
+   * `starknet_getTransactionByBlockIdAndIndex`: the transaction at `index` of a block. An index past the last
+   * transaction is `Rejected` with the code 27 (`INVALID_TXN_INDEX`).
+   *
+   * @since 0.9.0
+   */
+  readonly getTransactionByBlockIdAndIndex: (
+    options: { readonly index: number } & StarknetBlockId
+  ) => Effect.Effect<StarknetTransactionWithHash, StarknetRpcError>
+  /**
+   * `starknet_getClass`: the class `classHash` declared at a block, Sierra (`CONTRACT_CLASS`) or Cairo 0
+   * (`DEPRECATED_CONTRACT_CLASS`). An unknown class is `Rejected` with the code 28 (`CLASS_HASH_NOT_FOUND`).
+   *
+   * @since 0.9.0
+   */
+  readonly getClass: (
+    options: { readonly classHash: string } & StarknetBlockId
+  ) => Effect.Effect<StarknetJsonObject, StarknetRpcError>
+  /**
+   * `starknet_getClassAt`: the class of the contract at `address`, like `getClass`. An address without a contract is
+   * `Rejected` with the code 20 (`CONTRACT_NOT_FOUND`).
+   *
+   * @since 0.9.0
+   */
+  readonly getClassAt: (
+    options: { readonly address: StarknetAddress } & StarknetBlockId
+  ) => Effect.Effect<StarknetJsonObject, StarknetRpcError>
+  /**
+   * `starknet_getStorageProof`: the Merkle proofs of the classes, contracts and storage keys at a closed block,
+   * against its global roots. A node that does not keep the block's tries is `Rejected` with the code 42
+   * (`STORAGE_PROOF_NOT_SUPPORTED`), and the next endpoint is tried.
+   *
+   * @since 0.9.0
+   */
+  readonly getStorageProof: (
+    options: StarknetClosedBlockId & {
+      readonly classHashes?: ReadonlyArray<string> | undefined
+      readonly contractAddresses?: ReadonlyArray<StarknetAddress> | undefined
+      readonly contractsStorageKeys?:
+        | ReadonlyArray<{ readonly contractAddress: StarknetAddress; readonly storageKeys: ReadonlyArray<string> }>
+        | undefined
+    }
+  ) => Effect.Effect<StarknetJsonObject, StarknetRpcError>
+  /**
+   * `starknet_getMessagesStatus`: the L2 transactions of the L1 to L2 messages sent by the L1 transaction
+   * `l1TransactionHash`, in sending order.
+   *
+   * @since 0.9.0
+   */
+  readonly getMessagesStatus: (
+    options: { readonly l1TransactionHash: string }
+  ) => Effect.Effect<ReadonlyArray<StarknetMessageStatus>, StarknetRpcError>
+  /**
+   * `starknet_estimateMessageFee`: the fee of the L2 transaction an L1 to L2 message from `fromAddress` (an L1
+   * address) would run, in wei.
+   *
+   * @since 0.9.0
+   */
+  readonly estimateMessageFee: (
+    options: {
+      readonly fromAddress: string
+      readonly toAddress: StarknetAddress
+      readonly entryPointSelector: string
+      readonly payload: ReadonlyArray<string>
+    } & StarknetBlockId
+  ) => Effect.Effect<StarknetFeeEstimate, StarknetRpcError>
+  /**
+   * `starknet_traceTransaction`: the execution trace of an included transaction. A node without the trace is
+   * `Rejected` with the code 10 (`NO_TRACE_AVAILABLE`), and the next endpoint is tried.
+   *
+   * @since 0.9.0
+   */
+  readonly traceTransaction: (
+    options: { readonly transactionHash: StarknetTransactionHash }
+  ) => Effect.Effect<StarknetJsonObject, StarknetRpcError>
+  /**
+   * `starknet_traceBlockTransactions`: the trace of each transaction of a closed block, in block order.
+   *
+   * @since 0.9.0
+   */
+  readonly traceBlockTransactions: (
+    options: StarknetClosedBlockId
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly transactionHash: StarknetTransactionHash; readonly trace: StarknetJsonObject }>,
+    StarknetRpcError
+  >
+  /**
+   * `starknet_simulateTransactions`: runs `transactions` in order on top of a block without sending them, returning
+   * the trace and fee estimate of each. `skipValidate` accepts unsigned transactions, `skipFeeCharge` runs them
+   * without charging the fee.
+   *
+   * @since 0.9.0
+   */
+  readonly simulateTransactions: (
+    options: {
+      readonly transactions: ReadonlyArray<StarknetTransaction>
+      readonly skipValidate?: boolean | undefined
+      readonly skipFeeCharge?: boolean | undefined
+    } & StarknetBlockId
+  ) => Effect.Effect<ReadonlyArray<StarknetSimulatedTransaction>, StarknetRpcError>
 }>()("@effect-blockchain/starknet/StarknetRpc") {}
 
 const TXN_HASH_NOT_FOUND = 29
 
-// error codes from the Starknet JSON-RPC spec v0.9 (starknet_api_openrpc.json), plus the common provider ones
+// error codes from the Starknet JSON-RPC spec v0.10 (starknet_api_openrpc.json), plus the common provider ones
 const codes: ReadonlyMap<number, JsonRpc.CodeReason> = new Map([
   // UNEXPECTED_ERROR, JSON-RPC internal error and provider rate limits: the endpoint is struggling, retry then fall back
   [63, "Unavailable"],
@@ -317,7 +646,7 @@ const bound = (bound: StarknetResourceBounds["l1Gas"]) => ({
   max_price_per_unit: bound.maxPricePerUnit
 })
 
-const v3 = (transaction: StarknetTransaction) => ({
+const v3 = (transaction: StarknetTransaction | StarknetDeclareTransaction) => ({
   version: "0x3" as const,
   signature: transaction.signature,
   nonce: transaction.nonce,
@@ -347,6 +676,25 @@ const deployAccount = (transaction: StarknetDeployAccountTransaction) => ({
   constructor_calldata: transaction.constructorCalldata,
   ...v3(transaction)
 })
+
+const declare = (transaction: StarknetDeclareTransaction) => ({
+  type: transaction.type,
+  sender_address: transaction.senderAddress,
+  compiled_class_hash: transaction.compiledClassHash,
+  contract_class: transaction.contractClass,
+  account_deployment_data: [] as const,
+  ...v3(transaction)
+})
+
+const broadcasted = (transaction: StarknetTransaction) =>
+  transaction.type === "INVOKE" ? invoke(transaction) : deployAccount(transaction)
+
+const blockIdOf = (id: StarknetBlockId) =>
+  "blockNumber" in id
+    ? { block_number: id.blockNumber }
+    : "blockHash" in id
+    ? { block_hash: id.blockHash }
+    : id.blockTag
 
 /**
  * Builds a {@link StarknetRpc} over `endpoints`, tried in order, sending requests with the provided `HttpClient`
@@ -437,6 +785,10 @@ export const layer = (options: {
         return rpc.withCursor(RpcMethods.getEvents.name, filter.cursor, (endpoint) => getEventsOn(endpoint, filter))
       }
 
+      // a block number is only asked to an endpoint whose head has reached it
+      const atBlock = <Params, A>(method: JsonRpc.Method<Params, A>, params: Params, id: StarknetBlockId) =>
+        "blockNumber" in id ? rpc.requestAt(method, params, id.blockNumber) : rpc.request(method, params)
+
       return StarknetRpc.of({
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
@@ -469,10 +821,7 @@ export const layer = (options: {
           rpc.request(RpcMethods.getClassHashAt, { block_id: blockTag, contract_address: address }),
         estimateFee: ({ blockTag, skipValidate, transactions }) =>
           rpc.request(RpcMethods.estimateFee, {
-            request: Arr.map(
-              transactions,
-              (transaction) => transaction.type === "INVOKE" ? invoke(transaction) : deployAccount(transaction)
-            ),
+            request: Arr.map(transactions, broadcasted),
             simulation_flags: skipValidate === true ? ["SKIP_VALIDATE"] : [],
             block_id: blockTag
           }),
@@ -483,7 +832,73 @@ export const layer = (options: {
         addDeployAccountTransaction: ({ transaction }) =>
           rpc.request(RpcMethods.addDeployAccountTransaction, {
             deploy_account_transaction: deployAccount(transaction)
-          })
+          }),
+        addDeclareTransaction: ({ transaction }) =>
+          rpc.request(RpcMethods.addDeclareTransaction, { declare_transaction: declare(transaction) }),
+        specVersion: rpc.request(RpcMethods.specVersion, {}),
+        blockHashAndNumber: rpc.request(RpcMethods.blockHashAndNumber, {}),
+        syncing: rpc.request(RpcMethods.syncing, {}),
+        getBlockWithTxs: (id) => atBlock(RpcMethods.getBlockWithTxs, { block_id: blockIdOf(id) }, id),
+        getBlockWithReceipts: (id) => atBlock(RpcMethods.getBlockWithReceipts, { block_id: blockIdOf(id) }, id),
+        getBlockTransactionCount: (id) => atBlock(RpcMethods.getBlockTransactionCount, { block_id: blockIdOf(id) }, id),
+        getStateUpdate: (options) =>
+          atBlock(
+            RpcMethods.getStateUpdate,
+            { block_id: blockIdOf(options), contract_addresses: options.contractAddresses },
+            options
+          ),
+        getStorageAt: (options) =>
+          atBlock(
+            RpcMethods.getStorageAt,
+            { contract_address: options.address, key: options.key, block_id: blockIdOf(options) },
+            options
+          ),
+        getTransactionByHash: ({ transactionHash }) =>
+          rpc.request(RpcMethods.getTransactionByHash, { transaction_hash: transactionHash }),
+        getTransactionByBlockIdAndIndex: (options) =>
+          atBlock(
+            RpcMethods.getTransactionByBlockIdAndIndex,
+            { block_id: blockIdOf(options), index: options.index },
+            options
+          ),
+        getClass: (options) =>
+          atBlock(RpcMethods.getClass, { block_id: blockIdOf(options), class_hash: options.classHash }, options),
+        getClassAt: (options) =>
+          atBlock(RpcMethods.getClassAt, { block_id: blockIdOf(options), contract_address: options.address }, options),
+        getStorageProof: (options) =>
+          atBlock(RpcMethods.getStorageProof, {
+            block_id: blockIdOf(options),
+            class_hashes: options.classHashes,
+            contract_addresses: options.contractAddresses,
+            contracts_storage_keys: options.contractsStorageKeys?.map((each) => ({
+              contract_address: each.contractAddress,
+              storage_keys: each.storageKeys
+            }))
+          }, options),
+        getMessagesStatus: ({ l1TransactionHash }) =>
+          rpc.request(RpcMethods.getMessagesStatus, { transaction_hash: l1TransactionHash }),
+        estimateMessageFee: (options) =>
+          atBlock(RpcMethods.estimateMessageFee, {
+            message: {
+              from_address: options.fromAddress,
+              to_address: options.toAddress,
+              entry_point_selector: options.entryPointSelector,
+              payload: options.payload
+            },
+            block_id: blockIdOf(options)
+          }, options),
+        traceTransaction: ({ transactionHash }) =>
+          rpc.request(RpcMethods.traceTransaction, { transaction_hash: transactionHash }),
+        traceBlockTransactions: (id) => atBlock(RpcMethods.traceBlockTransactions, { block_id: blockIdOf(id) }, id),
+        simulateTransactions: (options) =>
+          atBlock(RpcMethods.simulateTransactions, {
+            block_id: blockIdOf(options),
+            transactions: options.transactions.map(broadcasted),
+            simulation_flags: [
+              ...(options.skipValidate === true ? ["SKIP_VALIDATE" as const] : []),
+              ...(options.skipFeeCharge === true ? ["SKIP_FEE_CHARGE" as const] : [])
+            ]
+          }, options)
       })
     })
   )
