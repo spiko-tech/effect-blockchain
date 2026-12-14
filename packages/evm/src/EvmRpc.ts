@@ -101,12 +101,13 @@ export interface EvmLogsFilter {
 }
 
 /**
- * The block a state read is made at: `latest` is the head, `pending` adds the transactions of the node's pool.
+ * The block a state read is made at: `latest` is the head, `pending` adds the transactions of the node's pool, `safe`
+ * and `finalized` are the heads the consensus layer marks safe and finalized, and `earliest` is the genesis block.
  *
  * @since 0.3.0
  * @category models
  */
-export type EvmBlockTag = "latest" | "pending"
+export type EvmBlockTag = "latest" | "pending" | "safe" | "finalized" | "earliest"
 
 /**
  * The block a state read is made at: a moving `blockTag`, or the end of a `blockNumber`, which only an endpoint whose
@@ -116,6 +117,141 @@ export type EvmBlockTag = "latest" | "pending"
  * @category models
  */
 export type EvmBlockPosition = { readonly blockTag: EvmBlockTag } | { readonly blockNumber: bigint }
+
+/**
+ * An {@link EvmBlockPosition}, or the end of the block `blockHash`
+ * ([EIP-1898](https://eips.ethereum.org/EIPS/eip-1898)).
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export type EvmBlockId = EvmBlockPosition | { readonly blockHash: EvmHexData }
+
+/**
+ * A JSON object left undecoded, under its JSON-RPC field names: a block or state override, a bad block.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export type EvmJsonObject = { readonly [field: string]: Schema.Json }
+
+/**
+ * The addresses and storage keys a transaction reads, which it can declare to pay less gas for them
+ * ([EIP-2930](https://eips.ethereum.org/EIPS/eip-2930)).
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export type EvmAccessList = ReadonlyArray<{
+  readonly address: EvmAddress
+  readonly storageKeys: ReadonlyArray<EvmHexData>
+}>
+
+/**
+ * A call that is not sent: every field is optional, as in the `GenericTransaction` of the execution-apis spec. Fees and
+ * `value` are in wei.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmCallRequest {
+  readonly from?: EvmAddress | undefined
+  readonly to?: EvmAddress | undefined
+  readonly gas?: bigint | undefined
+  readonly gasPrice?: bigint | undefined
+  readonly maxFeePerGas?: bigint | undefined
+  readonly maxPriorityFeePerGas?: bigint | undefined
+  readonly value?: bigint | undefined
+  readonly nonce?: bigint | undefined
+  readonly data?: EvmHexData | undefined
+  readonly accessList?: EvmAccessList | undefined
+}
+
+/**
+ * The Merkle proof of an account and of some of its storage slots
+ * ([EIP-1186](https://eips.ethereum.org/EIPS/eip-1186)), against the state root of the block.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmAccountProof {
+  readonly address: EvmAddress
+  readonly accountProof: ReadonlyArray<EvmHexData>
+  readonly balance: bigint
+  readonly codeHash: EvmHexData
+  readonly nonce: bigint
+  readonly storageHash: EvmHexData
+  readonly storageProof: ReadonlyArray<{
+    readonly key: bigint
+    readonly value: bigint
+    readonly proof: ReadonlyArray<EvmHexData>
+  }>
+}
+
+/**
+ * One call of an `eth_simulateV1` block: `status` is 1 for a success and 0 for a revert, with the node's `error`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmSimulatedCall {
+  readonly status: number
+  readonly returnData: EvmHexData
+  readonly gasUsed: bigint
+  readonly logs: ReadonlyArray<EvmLog>
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: string }
+}
+
+/**
+ * One block of an `eth_simulateV1` result, with the result of each of its calls in order.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmSimulatedBlock {
+  readonly number: bigint
+  readonly hash: EvmHexData
+  readonly parentHash: EvmHexData
+  readonly timestamp: bigint
+  readonly calls: ReadonlyArray<EvmSimulatedCall>
+}
+
+/**
+ * The calls of one simulated block, run in order, with the block fields (`number`, `time`, `baseFeePerGas`...) and the
+ * account state (`balance`, `nonce`, `code`, `state`...) replaced first, as in the execution-apis spec.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmBlockStateCalls {
+  readonly calls: ReadonlyArray<EvmCallRequest>
+  readonly blockOverrides?: EvmJsonObject | undefined
+  readonly stateOverrides?: EvmJsonObject | undefined
+}
+
+/**
+ * The sync progress of a node: the block it started from, the one it reached and the highest one it knows.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmSyncStatus {
+  readonly startingBlock: bigint
+  readonly currentBlock: bigint
+  readonly highestBlock: bigint
+}
+
+/**
+ * A block a node refused: its hash, its RLP encoding and the block as the node decoded it.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface EvmBadBlock {
+  readonly hash: EvmHexData
+  readonly rlp: EvmHexData
+  readonly block: EvmJsonObject
+}
 
 /**
  * @since 0.1.0
@@ -275,6 +411,191 @@ export class EvmRpc extends Context.Service<EvmRpc, {
   readonly traceBlockByNumber: (options: {
     readonly blockNumber: bigint
   }) => Effect.Effect<ReadonlyArray<EvmTransactionTrace>, EvmRpcError>
+  /**
+   * `eth_getBlockByHash`, with the transaction hashes or, when `fullTransactions` is `true`, the transactions, or
+   * `null` when the answering endpoint does not know the block. `null` does not fall back: a block off the canonical
+   * chain is unknown to every endpoint.
+   *
+   * @since 0.11.0
+   */
+  readonly getBlockByHash: {
+    (options: {
+      readonly blockHash: EvmHexData
+      readonly fullTransactions?: false | undefined
+    }): Effect.Effect<EvmBlock | null, EvmRpcError>
+    (options: {
+      readonly blockHash: EvmHexData
+      readonly fullTransactions: true
+    }): Effect.Effect<EvmBlockWithTransactions | null, EvmRpcError>
+  }
+  /**
+   * `eth_getBlockTransactionCountByHash`: the number of transactions of the block `blockHash`, or `null` when the
+   * answering endpoint does not know it. `null` does not fall back.
+   *
+   * @since 0.11.0
+   */
+  readonly getBlockTransactionCountByHash: (options: {
+    readonly blockHash: EvmHexData
+  }) => Effect.Effect<number | null, EvmRpcError>
+  /**
+   * `eth_getBlockTransactionCountByNumber`: the number of transactions of a block. A block unknown to an endpoint past
+   * it fails with `Lagging`, like `getBlockByNumber`.
+   *
+   * @since 0.11.0
+   */
+  readonly getBlockTransactionCountByNumber: (options: EvmBlockPosition) => Effect.Effect<number, EvmRpcError>
+  /**
+   * `eth_getTransactionByBlockHashAndIndex`: the transaction at `index` of the block `blockHash`, or `null` when the
+   * answering endpoint does not know the block or the block has no such index. `null` does not fall back.
+   *
+   * @since 0.11.0
+   */
+  readonly getTransactionByBlockHashAndIndex: (options: {
+    readonly blockHash: EvmHexData
+    readonly index: number
+  }) => Effect.Effect<EvmTransaction | null, EvmRpcError>
+  /**
+   * `eth_getTransactionByBlockNumberAndIndex`: the transaction at `index` of a block, or `null` when the block has no
+   * such index, only answered by an endpoint whose head has reached `blockNumber`.
+   *
+   * @since 0.11.0
+   */
+  readonly getTransactionByBlockNumberAndIndex: (
+    options: { readonly index: number } & EvmBlockPosition
+  ) => Effect.Effect<EvmTransaction | null, EvmRpcError>
+  /**
+   * `eth_getStorageAt`: the 32 bytes of the storage `slot` of `address`. A block older than the endpoint's state
+   * history needs an archive endpoint, as in `getBalance`.
+   *
+   * @since 0.11.0
+   */
+  readonly getStorageAt: (
+    options: { readonly address: EvmAddress; readonly slot: bigint } & EvmBlockId
+  ) => Effect.Effect<EvmHexData, EvmRpcError>
+  /**
+   * `eth_getProof`: the Merkle proof of `address` and of its `storageKeys` slots. A node without the state of the
+   * block answers `Rejected` and the next endpoint is tried.
+   *
+   * @since 0.11.0
+   */
+  readonly getProof: (
+    options: { readonly address: EvmAddress; readonly storageKeys: ReadonlyArray<bigint> } & EvmBlockId
+  ) => Effect.Effect<EvmAccountProof, EvmRpcError>
+  /**
+   * `eth_gasPrice`: the gas price the answering endpoint suggests for a legacy transaction, in wei.
+   *
+   * @since 0.11.0
+   */
+  readonly gasPrice: Effect.Effect<bigint, EvmRpcError>
+  /**
+   * `eth_maxPriorityFeePerGas`: the priority fee the answering endpoint suggests, in wei.
+   *
+   * @since 0.11.0
+   */
+  readonly maxPriorityFeePerGas: Effect.Effect<bigint, EvmRpcError>
+  /**
+   * `eth_blobBaseFee`: the base fee per blob gas of the next block, in wei
+   * ([EIP-4844](https://eips.ethereum.org/EIPS/eip-4844)).
+   *
+   * @since 0.11.0
+   */
+  readonly blobBaseFee: Effect.Effect<bigint, EvmRpcError>
+  /**
+   * `eth_createAccessList`: the access list `call` reads and the gas it uses with that list. A call that reverts keeps
+   * its list, with the node's message in `error`.
+   *
+   * @since 0.11.0
+   */
+  readonly createAccessList: (
+    options: { readonly call: EvmCallRequest } & EvmBlockId
+  ) => Effect.Effect<
+    { readonly accessList: EvmAccessList; readonly gasUsed: bigint; readonly error?: string },
+    EvmRpcError
+  >
+  /**
+   * `eth_simulateV1`: runs `blockStateCalls` as consecutive blocks on top of a block, without sending them.
+   * `validation` checks nonces, balances and fees as for a real transaction, `traceTransfers` adds a log for each
+   * native transfer. A node without the method answers `Rejected` and the next endpoint is tried.
+   *
+   * @since 0.11.0
+   */
+  readonly simulateV1: (
+    options: {
+      readonly blockStateCalls: ReadonlyArray<EvmBlockStateCalls>
+      readonly validation?: boolean | undefined
+      readonly traceTransfers?: boolean | undefined
+    } & EvmBlockId
+  ) => Effect.Effect<ReadonlyArray<EvmSimulatedBlock>, EvmRpcError>
+  /**
+   * `eth_syncing`: the sync progress of the answering endpoint, `false` when it is synced.
+   *
+   * @since 0.11.0
+   */
+  readonly syncing: Effect.Effect<EvmSyncStatus | false, EvmRpcError>
+  /**
+   * `net_version`: the network ID of the answering endpoint, as a decimal string.
+   *
+   * @since 0.11.0
+   */
+  readonly version: Effect.Effect<string, EvmRpcError>
+  /**
+   * `net_listening`: whether the answering endpoint accepts peer connections.
+   *
+   * @since 0.11.0
+   */
+  readonly listening: Effect.Effect<boolean, EvmRpcError>
+  /**
+   * `net_peerCount`: the number of peers of the answering endpoint.
+   *
+   * @since 0.11.0
+   */
+  readonly peerCount: Effect.Effect<number, EvmRpcError>
+  /**
+   * `web3_clientVersion`: the client name and version of the answering endpoint.
+   *
+   * @since 0.11.0
+   */
+  readonly clientVersion: Effect.Effect<string, EvmRpcError>
+  /**
+   * `web3_sha3`: the Keccak-256 hash of `data`, computed by the answering endpoint.
+   *
+   * @since 0.11.0
+   */
+  readonly sha3: (options: { readonly data: EvmHexData }) => Effect.Effect<EvmHexData, EvmRpcError>
+  /**
+   * `debug_getRawBlock`: the RLP encoding of a block. An endpoint without the `debug` namespace answers `Rejected`
+   * and the next one is tried, as for the other `debug` methods.
+   *
+   * @since 0.11.0
+   */
+  readonly getRawBlock: (options: EvmBlockId) => Effect.Effect<EvmHexData, EvmRpcError>
+  /**
+   * `debug_getRawHeader`: the RLP encoding of a block header.
+   *
+   * @since 0.11.0
+   */
+  readonly getRawHeader: (options: EvmBlockId) => Effect.Effect<EvmHexData, EvmRpcError>
+  /**
+   * `debug_getRawReceipts`: the binary encoding of each receipt of a block, in block order
+   * ([EIP-2718](https://eips.ethereum.org/EIPS/eip-2718)).
+   *
+   * @since 0.11.0
+   */
+  readonly getRawReceipts: (options: EvmBlockId) => Effect.Effect<ReadonlyArray<EvmHexData>, EvmRpcError>
+  /**
+   * `debug_getRawTransaction`: the binary encoding of a transaction, as signed.
+   *
+   * @since 0.11.0
+   */
+  readonly getRawTransaction: (options: {
+    readonly hash: EvmTransactionHash
+  }) => Effect.Effect<EvmHexData, EvmRpcError>
+  /**
+   * `debug_getBadBlocks`: the blocks the answering endpoint refused since it started.
+   *
+   * @since 0.11.0
+   */
+  readonly getBadBlocks: Effect.Effect<ReadonlyArray<EvmBadBlock>, EvmRpcError>
 }>()("@effect-blockchain/evm/EvmRpc") {}
 
 // the JSON-RPC codes viem 2.57.11 retries (`utils/buildRequest.ts`, `shouldRetry`): limit exceeded, internal error,
@@ -291,6 +612,15 @@ const byBlockThenIndex = Order.combine(
   Order.mapInput(Order.BigInt, (log: EvmLog) => log.blockNumber),
   Order.mapInput(Order.Number, (log: EvmLog) => log.logIndex)
 )
+
+const blockParamOf = (id: EvmBlockId) =>
+  "blockNumber" in id ? id.blockNumber : "blockHash" in id ? { blockHash: id.blockHash } : id.blockTag
+
+const rawBlockOf = (id: EvmBlockId) =>
+  "blockNumber" in id ? id.blockNumber : "blockHash" in id ? id.blockHash : id.blockTag
+
+const numberOrTagOf = (position: EvmBlockPosition) =>
+  "blockNumber" in position ? position.blockNumber : position.blockTag
 
 /**
  * Builds an {@link EvmRpc} over `endpoints`, tried in order, sending requests with the provided `HttpClient`
@@ -439,6 +769,47 @@ export const layer = (options: {
           return Arr.sort(logs.map(({ removed: _removed, ...log }) => log), byBlockThenIndex)
         })
 
+      // a block number is only asked to an endpoint whose head has reached it
+      const atBlock = <Params, A>(method: JsonRpc.Method<Params, A>, params: Params, id: EvmBlockId) =>
+        "blockNumber" in id ? rpc.requestAt(method, params, id.blockNumber) : rpc.request(method, params)
+
+      // a read of a block every node past it can answer: `null` is `Lagging`
+      const knownAt = <Params, A>(
+        method: JsonRpc.Method<Params, A | null>,
+        params: Params,
+        position: EvmBlockPosition
+      ) =>
+        rpc.withFallback((endpoint) =>
+          "blockNumber" in position
+            ? knownBlockOn(endpoint, method, params, position.blockNumber)
+            : rpc.call(endpoint, method, params).pipe(
+              Effect.flatMap((result) =>
+                result === null
+                  ? Effect.fail(
+                    rpc.fail(endpoint, method.name, new JsonRpc.Lagging({}), new Error(`no ${position.blockTag} block`))
+                  )
+                  : Effect.succeed(result)
+              )
+            )
+        )
+
+      function getBlockByHash(options: {
+        readonly blockHash: EvmHexData
+        readonly fullTransactions?: false | undefined
+      }): Effect.Effect<EvmBlock | null, EvmRpcError>
+      function getBlockByHash(options: {
+        readonly blockHash: EvmHexData
+        readonly fullTransactions: true
+      }): Effect.Effect<EvmBlockWithTransactions | null, EvmRpcError>
+      function getBlockByHash({ blockHash, fullTransactions }: {
+        readonly blockHash: EvmHexData
+        readonly fullTransactions?: boolean | undefined
+      }): Effect.Effect<EvmBlock | EvmBlockWithTransactions | null, EvmRpcError> {
+        return fullTransactions === true
+          ? rpc.request(RpcMethods.getBlockByHashFull, [blockHash, true])
+          : rpc.request(RpcMethods.getBlockByHash, [blockHash, false])
+      }
+
       return EvmRpc.of({
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
@@ -470,7 +841,42 @@ export const layer = (options: {
           rpc.request(RpcMethods.feeHistory, [blockCount, newestBlock, rewardPercentiles]),
         traceTransaction: ({ hash }) => rpc.request(RpcMethods.traceTransaction, [hash, callTracer]),
         traceBlockByNumber: ({ blockNumber }) =>
-          rpc.requestAt(RpcMethods.traceBlockByNumber, [blockNumber, callTracer], blockNumber)
+          rpc.requestAt(RpcMethods.traceBlockByNumber, [blockNumber, callTracer], blockNumber),
+        getBlockByHash,
+        getBlockTransactionCountByHash: ({ blockHash }) =>
+          rpc.request(RpcMethods.getBlockTransactionCountByHash, [blockHash]),
+        getBlockTransactionCountByNumber: (position) =>
+          knownAt(RpcMethods.getBlockTransactionCountByNumber, [numberOrTagOf(position)], position),
+        getTransactionByBlockHashAndIndex: ({ blockHash, index }) =>
+          rpc.request(RpcMethods.getTransactionByBlockHashAndIndex, [blockHash, index]),
+        getTransactionByBlockNumberAndIndex: (options) =>
+          atBlock(RpcMethods.getTransactionByBlockNumberAndIndex, [numberOrTagOf(options), options.index], options),
+        getStorageAt: (options) =>
+          atBlock(RpcMethods.getStorageAt, [options.address, options.slot, blockParamOf(options)], options),
+        getProof: (options) =>
+          atBlock(RpcMethods.getProof, [options.address, options.storageKeys, blockParamOf(options)], options),
+        gasPrice: rpc.request(RpcMethods.gasPrice, []),
+        maxPriorityFeePerGas: rpc.request(RpcMethods.maxPriorityFeePerGas, []),
+        blobBaseFee: rpc.request(RpcMethods.blobBaseFee, []),
+        createAccessList: (options) =>
+          atBlock(RpcMethods.createAccessList, [options.call, blockParamOf(options)], options),
+        simulateV1: (options) =>
+          atBlock(RpcMethods.simulateV1, [{
+            blockStateCalls: options.blockStateCalls,
+            validation: options.validation,
+            traceTransfers: options.traceTransfers
+          }, blockParamOf(options)], options),
+        syncing: rpc.request(RpcMethods.syncing, []),
+        version: rpc.request(RpcMethods.netVersion, []),
+        listening: rpc.request(RpcMethods.netListening, []),
+        peerCount: rpc.request(RpcMethods.netPeerCount, []),
+        clientVersion: rpc.request(RpcMethods.clientVersion, []),
+        sha3: ({ data }) => rpc.request(RpcMethods.sha3, [data]),
+        getRawBlock: (id) => atBlock(RpcMethods.getRawBlock, [rawBlockOf(id)], id),
+        getRawHeader: (id) => atBlock(RpcMethods.getRawHeader, [rawBlockOf(id)], id),
+        getRawReceipts: (id) => atBlock(RpcMethods.getRawReceipts, [rawBlockOf(id)], id),
+        getRawTransaction: ({ hash }) => rpc.request(RpcMethods.getRawTransaction, [hash]),
+        getBadBlocks: rpc.request(RpcMethods.getBadBlocks, [])
       })
     })
   )

@@ -121,6 +121,7 @@ const chain = (
     EvmRpc.EvmRpc,
     EvmRpc.EvmRpc.of({
       network: "Ethereum",
+      ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.die("unused"),
       getLogs: () => Effect.die("unused"),
@@ -181,6 +182,33 @@ const summary = (movements: ReadonlyArray<EvmIndexer.EvmNativeMovement>) =>
 
 const ENDS = (before: number, after: number) =>
   [before, after].flatMap((block) => [`getBalance ${block}`, `getTransactionCount ${block}`, `getCode ${block}`])
+
+// the members of EvmRpc these tests never call
+const unused = {
+  getBlockByHash: () => Effect.die("unused"),
+  getBlockTransactionCountByHash: () => Effect.die("unused"),
+  getBlockTransactionCountByNumber: () => Effect.die("unused"),
+  getTransactionByBlockHashAndIndex: () => Effect.die("unused"),
+  getTransactionByBlockNumberAndIndex: () => Effect.die("unused"),
+  getStorageAt: () => Effect.die("unused"),
+  getProof: () => Effect.die("unused"),
+  gasPrice: Effect.die("unused"),
+  maxPriorityFeePerGas: Effect.die("unused"),
+  blobBaseFee: Effect.die("unused"),
+  createAccessList: () => Effect.die("unused"),
+  simulateV1: () => Effect.die("unused"),
+  syncing: Effect.die("unused"),
+  version: Effect.die("unused"),
+  listening: Effect.die("unused"),
+  peerCount: Effect.die("unused"),
+  clientVersion: Effect.die("unused"),
+  sha3: () => Effect.die("unused"),
+  getRawBlock: () => Effect.die("unused"),
+  getRawHeader: () => Effect.die("unused"),
+  getRawReceipts: () => Effect.die("unused"),
+  getRawTransaction: () => Effect.die("unused"),
+  getBadBlocks: Effect.die("unused")
+}
 
 describe("EvmIndexer.fetchNativeMovements", () => {
   it.effect("returns no record and sends nothing for fromBlock > toBlock", () => {

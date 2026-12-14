@@ -83,6 +83,7 @@ const setup = (
     EvmRpc.EvmRpc,
     EvmRpc.EvmRpc.of({
       network: "Ethereum",
+      ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.sync(() => BigInt(node.current.head)),
       getBlockByNumber: () => Effect.die("unused"),
@@ -115,6 +116,33 @@ const setup = (
 
 const statusOf = (node: Node, options?: Parameters<typeof EvmRelayer.layer>[0]) =>
   setup(node, options).run((relayer) => relayer.fetchTransactionStatus({ hash: HASH }))
+
+// the members of EvmRpc these tests never call
+const unused = {
+  getBlockByHash: () => Effect.die("unused"),
+  getBlockTransactionCountByHash: () => Effect.die("unused"),
+  getBlockTransactionCountByNumber: () => Effect.die("unused"),
+  getTransactionByBlockHashAndIndex: () => Effect.die("unused"),
+  getTransactionByBlockNumberAndIndex: () => Effect.die("unused"),
+  getStorageAt: () => Effect.die("unused"),
+  getProof: () => Effect.die("unused"),
+  gasPrice: Effect.die("unused"),
+  maxPriorityFeePerGas: Effect.die("unused"),
+  blobBaseFee: Effect.die("unused"),
+  createAccessList: () => Effect.die("unused"),
+  simulateV1: () => Effect.die("unused"),
+  syncing: Effect.die("unused"),
+  version: Effect.die("unused"),
+  listening: Effect.die("unused"),
+  peerCount: Effect.die("unused"),
+  clientVersion: Effect.die("unused"),
+  sha3: () => Effect.die("unused"),
+  getRawBlock: () => Effect.die("unused"),
+  getRawHeader: () => Effect.die("unused"),
+  getRawReceipts: () => Effect.die("unused"),
+  getRawTransaction: () => Effect.die("unused"),
+  getBadBlocks: Effect.die("unused")
+}
 
 describe("EvmRelayer", () => {
   it.effect("maps what the node knows to a status", () =>
