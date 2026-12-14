@@ -733,23 +733,18 @@ export const layer = (options: {
           readonly minContextSlot?: bigint | undefined
         }
       ): Effect.Effect<SolanaAccountInfo, SolanaRpcError> {
-        return rpc.withFallback((endpoint) =>
-          rpc.call(endpoint, RpcMethods.getAccountInfo(config.encoding), [address, config]).pipe(
-            Effect.map(({ context, value }) => ({ slot: context.slot, value }))
-          )
+        return rpc.request(RpcMethods.getAccountInfo(config.encoding), [address, config]).pipe(
+          Effect.map(({ context, value }) => ({ slot: context.slot, value }))
         )
       }
 
       return SolanaRpc.of({
         network,
         getGenesisHash: rpc.withFallback(rpc.checkNetwork),
-        getSlot: ({ commitment }) =>
-          rpc.withFallback((endpoint) => rpc.call(endpoint, RpcMethods.getSlot, [{ commitment }])),
-        getBlockHeight: ({ commitment }) =>
-          rpc.withFallback((endpoint) => rpc.call(endpoint, RpcMethods.getBlockHeight, [{ commitment }])),
-        getEpochInfo: ({ commitment }) =>
-          rpc.withFallback((endpoint) => rpc.call(endpoint, RpcMethods.getEpochInfo, [{ commitment }])),
-        getBlockTime: ({ slot }) => rpc.withFallback((endpoint) => rpc.call(endpoint, RpcMethods.getBlockTime, [slot])),
+        getSlot: ({ commitment }) => rpc.request(RpcMethods.getSlot, [{ commitment }]),
+        getBlockHeight: ({ commitment }) => rpc.request(RpcMethods.getBlockHeight, [{ commitment }]),
+        getEpochInfo: ({ commitment }) => rpc.request(RpcMethods.getEpochInfo, [{ commitment }]),
+        getBlockTime: ({ slot }) => rpc.request(RpcMethods.getBlockTime, [slot]),
         getBlocksWithLimit: ({ commitment, limit, startSlot }) =>
           limit > RpcMethods.maxBlocksLimit
             ? Effect.fail(
@@ -760,52 +755,38 @@ export const layer = (options: {
                 cause: new Error(`limit ${limit} is above the maximum of ${RpcMethods.maxBlocksLimit}`)
               })
             )
-            : rpc.withFallback((endpoint) =>
-              rpc.call(endpoint, RpcMethods.getBlocksWithLimit, [startSlot, limit, { commitment }])
-            ),
+            : rpc.request(RpcMethods.getBlocksWithLimit, [startSlot, limit, { commitment }]),
         getTokenAccountsByOwner: ({ filter, owner, ...config }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getTokenAccountsByOwner, [owner, filter, {
-              ...config,
-              encoding: "base64",
-              dataSlice: { offset: 0, length: 0 }
-            }]).pipe(Effect.map(({ context, value }) => ({ slot: context.slot, value })))
-          ),
+          rpc.request(RpcMethods.getTokenAccountsByOwner, [owner, filter, {
+            ...config,
+            encoding: "base64",
+            dataSlice: { offset: 0, length: 0 }
+          }]).pipe(Effect.map(({ context, value }) => ({ slot: context.slot, value }))),
         // Agave refuses a config without `searchTransactionHistory`
         getSignatureStatuses: ({ searchTransactionHistory = false, signatures }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getSignatureStatuses, [signatures, { searchTransactionHistory }]).pipe(
-              Effect.map(({ context, value }) => ({ slot: context.slot, value }))
-            )
+          rpc.request(RpcMethods.getSignatureStatuses, [signatures, { searchTransactionHistory }]).pipe(
+            Effect.map(({ context, value }) => ({ slot: context.slot, value }))
           ),
         getAccountInfo,
         getBalance: ({ address }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getBalance, [address, { commitment: "finalized" }]).pipe(
-              Effect.map(({ context, value }) => ({ slot: context.slot, value }))
-            )
+          rpc.request(RpcMethods.getBalance, [address, { commitment: "finalized" }]).pipe(
+            Effect.map(({ context, value }) => ({ slot: context.slot, value }))
           ),
         getSignaturesForAddress: ({ address, ...config }) =>
-          rpc.withFallback((endpoint) => rpc.call(endpoint, RpcMethods.getSignaturesForAddress, [address, config])),
+          rpc.request(RpcMethods.getSignaturesForAddress, [address, config]),
         getTransaction,
         getLatestBlockhash: ({ commitment }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getLatestBlockhash, [{ commitment }]).pipe(
-              Effect.map(({ context, value }) => ({ slot: context.slot, ...value }))
-            )
+          rpc.request(RpcMethods.getLatestBlockhash, [{ commitment }]).pipe(
+            Effect.map(({ context, value }) => ({ slot: context.slot, ...value }))
           ),
         simulateTransaction: ({ transaction, ...config }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.simulateTransaction, [transaction, { encoding: "base64", ...config }]).pipe(
-              Effect.map(({ context, value }) => ({ slot: context.slot, ...value }))
-            )
+          rpc.request(RpcMethods.simulateTransaction, [transaction, { encoding: "base64", ...config }]).pipe(
+            Effect.map(({ context, value }) => ({ slot: context.slot, ...value }))
           ),
         getRecentPrioritizationFees: ({ addresses }) =>
-          rpc.withFallback((endpoint) => rpc.call(endpoint, RpcMethods.getRecentPrioritizationFees, [addresses])),
+          rpc.request(RpcMethods.getRecentPrioritizationFees, [addresses]),
         sendTransaction: ({ transaction, ...config }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.sendTransaction, [transaction, { encoding: "base64", ...config }])
-          )
+          rpc.request(RpcMethods.sendTransaction, [transaction, { encoding: "base64", ...config }])
       })
     })
   )

@@ -38,7 +38,6 @@ import * as Effect from "effect/Effect"
 import type * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
 import type * as Redacted from "effect/Redacted"
-import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as RpcMethods from "./internal/rpcMethods.ts"
 import type { StarknetAddress } from "./StarknetAddress.ts"
@@ -393,20 +392,15 @@ export const layer = (options: {
                 )
             )
           ),
+        latest: (call) => call(RpcMethods.blockNumber, {}),
         makeError: (fields: JsonRpc.ErrorFields) => new StarknetRpcError(fields)
       })
       type Endpoint = JsonRpc.Endpoint<StarknetNetwork.StarknetChainId, StarknetRpcError>
 
-      const blockNumberOn = (endpoint: Endpoint) =>
-        rpc.call(endpoint, RpcMethods.blockNumber, {}).pipe(
-          Effect.tap((head) => Ref.update(endpoint.head, (known) => head > known ? head : known))
-        )
-
       const getEventsOn = (endpoint: Endpoint, filter: StarknetEventsFilter) =>
         Effect.gen(function*() {
           const method = RpcMethods.getEvents.name
-          yield* rpc.requireHead(endpoint, method, filter.toBlock, blockNumberOn(endpoint))
-          const page = yield* rpc.call(endpoint, RpcMethods.getEvents, {
+          const page = yield* rpc.callAt(endpoint, RpcMethods.getEvents, {
             filter: {
               address: filter.address,
               from_block: { block_number: filter.fromBlock },
@@ -415,7 +409,7 @@ export const layer = (options: {
               chunk_size: filter.chunkSize ?? 1000,
               ...(filter.cursor !== undefined && { continuation_token: filter.cursor.cursor })
             }
-          })
+          }, filter.toBlock)
           const invalid = page.events.find((event) =>
             event.blockNumber < filter.fromBlock || event.blockNumber > filter.toBlock ||
             event.fromAddress !== filter.address
@@ -439,47 +433,30 @@ export const layer = (options: {
 
       const getEvents = (filter: StarknetEventsFilter): Effect.Effect<StarknetEventsPage, StarknetRpcError> => {
         if (filter.fromBlock > filter.toBlock) return Effect.succeed({ events: [], cursor: undefined })
-        if (filter.cursor === undefined) return rpc.withFallback((endpoint) => getEventsOn(endpoint, filter))
         // a cursor only means something to the endpoint that issued it
-        return rpc.endpointOf(RpcMethods.getEvents.name, filter.cursor).pipe(
-          Effect.flatMap((endpoint) => getEventsOn(endpoint, filter))
-        )
+        return rpc.withCursor(RpcMethods.getEvents.name, filter.cursor, (endpoint) => getEventsOn(endpoint, filter))
       }
 
       return StarknetRpc.of({
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
-        blockNumber: rpc.withFallback(blockNumberOn),
+        blockNumber: rpc.withFallback(rpc.head),
         getBlockWithTxHashes: ({ blockNumber }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.requireHead(endpoint, RpcMethods.getBlockWithTxHashes.name, blockNumber, blockNumberOn(endpoint)).pipe(
-              Effect.andThen(
-                rpc.call(endpoint, RpcMethods.getBlockWithTxHashes, { block_id: { block_number: blockNumber } })
-              )
-            )
-          ),
+          rpc.requestAt(RpcMethods.getBlockWithTxHashes, { block_id: { block_number: blockNumber } }, blockNumber),
         getEvents,
         call: (options) =>
-          rpc.withFallback((endpoint) =>
-            rpc.requireHead(endpoint, RpcMethods.call.name, options.blockNumber, blockNumberOn(endpoint)).pipe(
-              Effect.andThen(rpc.call(endpoint, RpcMethods.call, {
-                request: {
-                  contract_address: options.contractAddress,
-                  entry_point_selector: options.entryPointSelector,
-                  calldata: options.calldata
-                },
-                block_id: { block_number: options.blockNumber }
-              }))
-            )
-          ),
+          rpc.requestAt(RpcMethods.call, {
+            request: {
+              contract_address: options.contractAddress,
+              entry_point_selector: options.entryPointSelector,
+              calldata: options.calldata
+            },
+            block_id: { block_number: options.blockNumber }
+          }, options.blockNumber),
         getTransactionReceipt: ({ transactionHash }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getTransactionReceipt, { transaction_hash: transactionHash })
-          ),
+          rpc.request(RpcMethods.getTransactionReceipt, { transaction_hash: transactionHash }),
         getTransactionStatus: ({ transactionHash }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getTransactionStatus, { transaction_hash: transactionHash })
-          ).pipe(
+          rpc.request(RpcMethods.getTransactionStatus, { transaction_hash: transactionHash }).pipe(
             Effect.catchIf((error) => {
               const errors = JsonRpc.errorsOf(error).filter((each) => each instanceof StarknetRpcError)
               return errors.some((each) => each.code === TXN_HASH_NOT_FOUND) &&
@@ -487,34 +464,26 @@ export const layer = (options: {
             }, () => Effect.succeed(null))
           ),
         getNonce: ({ address, blockTag }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getNonce, { block_id: blockTag, contract_address: address })
-          ),
+          rpc.request(RpcMethods.getNonce, { block_id: blockTag, contract_address: address }),
         getClassHashAt: ({ address, blockTag }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.getClassHashAt, { block_id: blockTag, contract_address: address })
-          ),
+          rpc.request(RpcMethods.getClassHashAt, { block_id: blockTag, contract_address: address }),
         estimateFee: ({ blockTag, skipValidate, transactions }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.estimateFee, {
-              request: Arr.map(
-                transactions,
-                (transaction) => transaction.type === "INVOKE" ? invoke(transaction) : deployAccount(transaction)
-              ),
-              simulation_flags: skipValidate === true ? ["SKIP_VALIDATE"] : [],
-              block_id: blockTag
-            })
-          ),
+          rpc.request(RpcMethods.estimateFee, {
+            request: Arr.map(
+              transactions,
+              (transaction) => transaction.type === "INVOKE" ? invoke(transaction) : deployAccount(transaction)
+            ),
+            simulation_flags: skipValidate === true ? ["SKIP_VALIDATE"] : [],
+            block_id: blockTag
+          }),
         addInvokeTransaction: ({ transaction }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.addInvokeTransaction, { invoke_transaction: invoke(transaction) })
-          ).pipe(Effect.map(({ transactionHash }) => transactionHash)),
+          rpc.request(RpcMethods.addInvokeTransaction, { invoke_transaction: invoke(transaction) }).pipe(
+            Effect.map(({ transactionHash }) => transactionHash)
+          ),
         addDeployAccountTransaction: ({ transaction }) =>
-          rpc.withFallback((endpoint) =>
-            rpc.call(endpoint, RpcMethods.addDeployAccountTransaction, {
-              deploy_account_transaction: deployAccount(transaction)
-            })
-          )
+          rpc.request(RpcMethods.addDeployAccountTransaction, {
+            deploy_account_transaction: deployAccount(transaction)
+          })
       })
     })
   )

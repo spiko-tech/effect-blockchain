@@ -28,7 +28,6 @@
  */
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Arr from "effect/Array"
-import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
 import * as Context from "effect/Context"
 import type * as Duration from "effect/Duration"
@@ -336,14 +335,10 @@ export const layer = (options: {
                 )
             )
           ),
+        latest: (call) => call(RpcMethods.blockNumber, []),
         makeError: (fields: JsonRpc.ErrorFields) => new EvmRpcError(fields)
       })
       type Endpoint = JsonRpc.Endpoint<EvmNetwork.EvmChainId, EvmRpcError>
-
-      const blockNumberOn = (endpoint: Endpoint) =>
-        rpc.call(endpoint, RpcMethods.blockNumber, []).pipe(
-          Effect.tap((head) => Ref.update(endpoint.head, BigInt_.max(head)))
-        )
 
       const invalidBlock = (endpoint: Endpoint, method: string, answered: bigint, blockNumber: bigint) =>
         rpc.fail(
@@ -361,8 +356,7 @@ export const layer = (options: {
         blockNumber: bigint
       ) =>
         Effect.gen(function*() {
-          yield* rpc.requireHead(endpoint, method.name, blockNumber, blockNumberOn(endpoint))
-          const result = yield* rpc.call(endpoint, method, params)
+          const result = yield* rpc.callAt(endpoint, method, params, blockNumber)
           if (result === null) {
             const head = yield* Ref.get(endpoint.head)
             return yield* rpc.fail(
@@ -422,9 +416,13 @@ export const layer = (options: {
       const getLogsOn = (endpoint: Endpoint, filter: EvmLogsFilter) =>
         Effect.gen(function*() {
           const method = RpcMethods.getLogs.name
-          yield* rpc.requireHead(endpoint, method, filter.toBlock, blockNumberOn(endpoint))
           const { addresses, ...range } = filter
-          const logs = yield* rpc.call(endpoint, RpcMethods.getLogs, [{ ...range, address: addresses }])
+          const logs = yield* rpc.callAt(
+            endpoint,
+            RpcMethods.getLogs,
+            [{ ...range, address: addresses }],
+            filter.toBlock
+          )
           const allowed = new Set<string>(addresses)
           const invalid = logs.find((log) =>
             log.blockNumber < filter.fromBlock || log.blockNumber > filter.toBlock ||
@@ -441,48 +439,38 @@ export const layer = (options: {
           return Arr.sort(logs.map(({ removed: _removed, ...log }) => log), byBlockThenIndex)
         })
 
-      const callOn = <Params, A>(method: JsonRpc.Method<Params, A>, params: Params) =>
-        rpc.withFallback((endpoint) => rpc.call(endpoint, method, params))
-
-      const callAtBlock = <Params, A>(method: JsonRpc.Method<Params, A>, params: Params, blockNumber: bigint) =>
-        rpc.withFallback((endpoint) =>
-          rpc.requireHead(endpoint, method.name, blockNumber, blockNumberOn(endpoint)).pipe(
-            Effect.andThen(rpc.call(endpoint, method, params))
-          )
-        )
-
       return EvmRpc.of({
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
-        blockNumber: rpc.withFallback(blockNumberOn),
+        blockNumber: rpc.withFallback(rpc.head),
         getBlockByNumber,
         getBlockReceipts: ({ blockNumber }) =>
           rpc.withFallback((endpoint) => getBlockReceiptsOn(endpoint, blockNumber)),
         getBalance: ({ address, blockNumber }) =>
-          callAtBlock(RpcMethods.getBalance, [address, blockNumber], blockNumber),
-        getCode: ({ address, blockNumber }) => callAtBlock(RpcMethods.getCode, [address, blockNumber], blockNumber),
+          rpc.requestAt(RpcMethods.getBalance, [address, blockNumber], blockNumber),
+        getCode: ({ address, blockNumber }) => rpc.requestAt(RpcMethods.getCode, [address, blockNumber], blockNumber),
         getLogs: (filter) =>
           filter.fromBlock > filter.toBlock
             ? Effect.succeed([])
             : rpc.withFallback((endpoint) => getLogsOn(endpoint, filter)),
-        getTransactionByHash: ({ hash }) => callOn(RpcMethods.getTransactionByHash, [hash]),
-        getTransactionReceipt: ({ hash }) => callOn(RpcMethods.getTransactionReceipt, [hash]),
-        sendRawTransaction: ({ signed }) => callOn(RpcMethods.sendRawTransaction, [signed]),
+        getTransactionByHash: ({ hash }) => rpc.request(RpcMethods.getTransactionByHash, [hash]),
+        getTransactionReceipt: ({ hash }) => rpc.request(RpcMethods.getTransactionReceipt, [hash]),
+        sendRawTransaction: ({ signed }) => rpc.request(RpcMethods.sendRawTransaction, [signed]),
         getTransactionCount: (options) =>
           "blockNumber" in options
-            ? callAtBlock(
+            ? rpc.requestAt(
               RpcMethods.getTransactionCount,
               [options.address, options.blockNumber],
               options.blockNumber
             )
-            : callOn(RpcMethods.getTransactionCount, [options.address, options.blockTag]),
-        estimateGas: (call) => callOn(RpcMethods.estimateGas, [call]),
-        call: ({ blockTag, ...call }) => callOn(RpcMethods.call, [call, blockTag]),
+            : rpc.request(RpcMethods.getTransactionCount, [options.address, options.blockTag]),
+        estimateGas: (call) => rpc.request(RpcMethods.estimateGas, [call]),
+        call: ({ blockTag, ...call }) => rpc.request(RpcMethods.call, [call, blockTag]),
         feeHistory: ({ blockCount, newestBlock, rewardPercentiles }) =>
-          callOn(RpcMethods.feeHistory, [blockCount, newestBlock, rewardPercentiles]),
-        traceTransaction: ({ hash }) => callOn(RpcMethods.traceTransaction, [hash, callTracer]),
+          rpc.request(RpcMethods.feeHistory, [blockCount, newestBlock, rewardPercentiles]),
+        traceTransaction: ({ hash }) => rpc.request(RpcMethods.traceTransaction, [hash, callTracer]),
         traceBlockByNumber: ({ blockNumber }) =>
-          callAtBlock(RpcMethods.traceBlockByNumber, [blockNumber, callTracer], blockNumber)
+          rpc.requestAt(RpcMethods.traceBlockByNumber, [blockNumber, callTracer], blockNumber)
       })
     })
   )

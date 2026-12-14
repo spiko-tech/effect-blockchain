@@ -280,6 +280,8 @@ export const optionalOmitted = <S extends Schema.Top>(schema: S) =>
  *   reply. The code is the error's `code`, else the HTTP status of a non-2xx reply.
  * - `parseBody` parses a reply body, default `JSON.parse` (an empty body is `null`).
  * - `checkNetwork` asks `endpoint` for its network and fails `WrongNetwork` on a mismatch.
+ * - `latest` asks an endpoint for its head, through the network check: what `JsonRpc.head`, `callAt` and `requestAt`
+ *   read. A chain without it must not use them.
  * - `makeError` builds the chain's error. `E` is inferred from it alone, so annotate its parameter:
  *   `(fields: JsonRpc.ErrorFields) => new ChainRpcError(fields)`.
  *
@@ -297,6 +299,7 @@ export interface Options<Info, E, J = Schema.Json> {
   readonly codes: ReadonlyMap<number, CodeReason>
   readonly parseBody?: ((text: string) => J) | undefined
   readonly checkNetwork: (send: Send<NoInfer<E>, J>, endpoint: string) => Effect.Effect<Info, NoInfer<E>>
+  readonly latest?: ((call: Send<NoInfer<E>, J>) => Effect.Effect<bigint, NoInfer<E>>) | undefined
   readonly makeError: (fields: ErrorFields) => E
 }
 
@@ -342,6 +345,27 @@ export interface JsonRpc<Info, E, J = Schema.Json> {
     toBlock: bigint,
     latest: Effect.Effect<bigint, E>
   ) => Effect.Effect<void, E>
+  /** Records a head the endpoint reported, kept when below the highest known. */
+  readonly updateHead: (endpoint: Endpoint<Info, E>, head: bigint) => Effect.Effect<void>
+  /** The endpoint's head from `Options.latest`, recorded. */
+  readonly head: (endpoint: Endpoint<Info, E>) => Effect.Effect<bigint, E>
+  /** `call`, only on an endpoint whose head reached `toBlock`. */
+  readonly callAt: <Params, A>(
+    endpoint: Endpoint<Info, E>,
+    method: Method<Params, A, J>,
+    params: Params,
+    toBlock: bigint
+  ) => Effect.Effect<A, E>
+  /** `call` on each endpoint with `withFallback`. */
+  readonly request: <Params, A>(method: Method<Params, A, J>, params: Params) => Effect.Effect<A, E>
+  /** `callAt` on each endpoint with `withFallback`. */
+  readonly requestAt: <Params, A>(method: Method<Params, A, J>, params: Params, toBlock: bigint) => Effect.Effect<A, E>
+  /** `f` on the endpoint that issued `cursor`, or with `withFallback` when there is no cursor. */
+  readonly withCursor: <A>(
+    method: string,
+    cursor: { readonly endpoint: string } | undefined,
+    f: (endpoint: Endpoint<Info, E>) => Effect.Effect<A, E>
+  ) => Effect.Effect<A, E>
 }
 
 /**
@@ -651,5 +675,43 @@ export const make = Effect.fnUntraced(function*<Info, E extends ErrorShape, J = 
     }
   })
 
-  return { fail, endpoints, checkNetwork, call, withFallback, endpointOf, requireHead }
+  const updateHead = (endpoint: Endpoint, head: bigint) => Ref.update(endpoint.head, BigInt_.max(head))
+
+  const head = (endpoint: Endpoint): Effect.Effect<bigint, E> =>
+    options.latest === undefined
+      ? Effect.die(new Error(`${options.spanPrefix} has no latest method`))
+      : options.latest((method, params) => call(endpoint, method, params)).pipe(
+        Effect.tap((latest) => updateHead(endpoint, latest))
+      )
+
+  const callAt = <Params, A>(endpoint: Endpoint, method: Method<Params, A, J>, params: Params, toBlock: bigint) =>
+    requireHead(endpoint, method.name, toBlock, head(endpoint)).pipe(Effect.andThen(call(endpoint, method, params)))
+
+  const request = <Params, A>(method: Method<Params, A, J>, params: Params) =>
+    withFallback((endpoint) => call(endpoint, method, params))
+
+  const requestAt = <Params, A>(method: Method<Params, A, J>, params: Params, toBlock: bigint) =>
+    withFallback((endpoint) => callAt(endpoint, method, params, toBlock))
+
+  const withCursor = <A>(
+    method: string,
+    cursor: { readonly endpoint: string } | undefined,
+    f: (endpoint: Endpoint) => Effect.Effect<A, E>
+  ) => cursor === undefined ? withFallback(f) : Effect.flatMap(endpointOf(method, cursor), f)
+
+  return {
+    fail,
+    endpoints,
+    checkNetwork,
+    call,
+    withFallback,
+    endpointOf,
+    requireHead,
+    updateHead,
+    head,
+    callAt,
+    request,
+    requestAt,
+    withCursor
+  }
 })

@@ -4,9 +4,11 @@ import * as Arr from "effect/Array"
 import * as Clock from "effect/Clock"
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Metric from "effect/Metric"
 import * as Redacted from "effect/Redacted"
+import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as Tracer from "effect/Tracer"
 
@@ -51,6 +53,7 @@ const setup = (
     readonly timeout?: Duration.Input
     readonly defaults?: boolean
     readonly parseBody?: (text: string) => Schema.Json | bigint
+    readonly latest?: boolean
   } = {}
 ) => {
   const calls: Array<string> = []
@@ -86,6 +89,7 @@ const setup = (
             cause: new Error(`expected fake-1, got ${id}`)
           }))
       ),
+    latest: options.latest === false ? undefined : (call) => call(blockNumberMethod, []).pipe(Effect.map(BigInt)),
     makeError: (fields: JsonRpc.ErrorFields) => new FakeRpcError(fields)
   })
   const run = <A, E>(
@@ -101,16 +105,8 @@ const setup = (
       return yield* f({
         engine,
         chainId: engine.withFallback(engine.checkNetwork),
-        blockNumber: engine.withFallback((endpoint) => engine.call(endpoint, blockNumberMethod, [])),
-        getRange: (toBlock) =>
-          engine.withFallback((endpoint) =>
-            engine.requireHead(
-              endpoint,
-              getRangeMethod.name,
-              BigInt(toBlock),
-              engine.call(endpoint, blockNumberMethod, []).pipe(Effect.map(BigInt))
-            ).pipe(Effect.andThen(engine.call(endpoint, getRangeMethod, [toBlock])))
-          )
+        blockNumber: engine.request(blockNumberMethod, []),
+        getRange: (toBlock) => engine.requestAt(getRangeMethod, [toBlock], BigInt(toBlock))
       })
     }).pipe(Effect.provide(FetchHttpClient.layer), Effect.provideService(FetchHttpClient.Fetch, fetch))
   return { calls, bodies, run }
@@ -509,6 +505,33 @@ describe("JsonRpc", () => {
       })
     )
   })
+
+  it.effect("withCursor pins a cursor to its endpoint and falls back without one", () => {
+    const { calls, run } = setup({ a: { blockNumber: () => ({ error: { code: -32602, message: "bad" } }) }, b: {} })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        const blockNumberOn = (endpoint: typeof rpc.engine.endpoints[number]) =>
+          rpc.engine.call(endpoint, blockNumberMethod, [])
+        yield* Effect.flip(rpc.engine.withCursor("blockNumber", { endpoint: "a" }, blockNumberOn))
+        expect(calls).toStrictEqual(["a:chainId", "a:blockNumber"])
+        calls.length = 0
+        yield* Effect.flip(rpc.engine.withCursor("blockNumber", undefined, blockNumberOn))
+        expect(calls).toStrictEqual(["a:blockNumber", "b:chainId", "b:blockNumber"])
+      })
+    )
+  })
+
+  it.effect("head records the latest head and dies without a latest method", () =>
+    Effect.gen(function*() {
+      const recorded = yield* setup({ a: { blockNumber: head(42) } }).run(({ engine }) =>
+        engine.head(engine.endpoints[0]).pipe(Effect.andThen(Ref.get(engine.endpoints[0].head)))
+      )
+      expect(recorded).toBe(BigInt(42))
+      const exit = yield* setup({ a: {} }, { latest: false }).run(({ engine }) =>
+        Effect.exit(engine.head(engine.endpoints[0]))
+      )
+      assert.isTrue(Exit.hasDies(exit))
+    }))
 })
 
 // the engine's metrics as sorted `name attribute=value... count` lines, from a fresh registry around `effect`
