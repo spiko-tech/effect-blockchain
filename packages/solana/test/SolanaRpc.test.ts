@@ -623,3 +623,169 @@ describe("layerConfig", () => {
     })
   })
 })
+
+describe("SolanaRpc standard methods", () => {
+  // every request with its params, answered by `replies` by method
+  const recording = (replies: Record<string, Reply>) => {
+    const sent: Array<readonly [string, ReadonlyArray<Schema.Json>]> = []
+    const node: Node = Object.fromEntries(
+      Object.entries(replies).map(([method, reply]) => [method, (params) => {
+        sent.push([method, params])
+        return reply
+      }])
+    )
+    return { sent, ...setup({ a: node }) }
+  }
+
+  it.effect("sends getBlock with its defaults, decodes it and fails Pruned on a null block", () => {
+    const { run, sent } = recording({
+      getBlock: {
+        result: {
+          blockhash: "B",
+          previousBlockhash: "P",
+          parentSlot: 9,
+          blockTime: null,
+          blockHeight: 8,
+          transactions: [{
+            transaction: ["AQID", "base64"],
+            meta: { err: null, fee: 5000, preBalances: [1], postBalances: [2] },
+            version: "legacy"
+          }],
+          rewards: [{ pubkey: ADDRESS, lamports: -5, postBalance: 10, rewardType: "Fee", commission: null }]
+        }
+      }
+    })
+    return run((rpc) => rpc.getBlock({ slot: BigInt(10), ...confirmed })).pipe(
+      Effect.map((block) => {
+        expect(sent[0]).toStrictEqual(["getBlock", [10, {
+          commitment: "confirmed",
+          encoding: "base64",
+          transactionDetails: "full",
+          rewards: true,
+          maxSupportedTransactionVersion: 1
+        }]])
+        expect(block).toStrictEqual({
+          blockhash: "B",
+          previousBlockhash: "P",
+          parentSlot: BigInt(9),
+          blockTime: null,
+          blockHeight: BigInt(8),
+          transactions: [{
+            transaction: "AQID",
+            meta: { err: null, fee: BigInt(5000), preBalances: [BigInt(1)], postBalances: [BigInt(2)] },
+            version: "legacy"
+          }],
+          rewards: [{
+            pubkey: ADDRESS,
+            lamports: BigInt(-5),
+            postBalance: BigInt(10),
+            rewardType: "Fee",
+            commission: null
+          }]
+        })
+      }),
+      Effect.andThen(Effect.flip(
+        setup({ a: { getBlock: () => ({ result: null }) } }).run((rpc) =>
+          rpc.getBlock({ slot: BigInt(10), ...confirmed, transactionDetails: "none", rewards: false })
+        )
+      )),
+      Effect.map((error) => expect(error).toMatchObject({ reason: { _tag: "Pruned" }, method: "getBlock" }))
+    )
+  })
+
+  it.effect("flattens the context of account reads and asks getProgramAccounts for it", () => {
+    const account = { owner: ADDRESS, lamports: 7, executable: false, data: ["", "base64"], space: 0 }
+    const { run, sent } = recording({
+      getMultipleAccounts: { result: { context: { slot: 5 }, value: [account, null] } },
+      getProgramAccounts: { result: { context: { slot: 6 }, value: [{ pubkey: OWNER, account }] } }
+    })
+    const decoded = { owner: ADDRESS, lamports: BigInt(7), executable: false, data: ["", "base64"], space: "0" }
+    return run((rpc) =>
+      Effect.all([
+        rpc.getMultipleAccounts({ addresses: [OWNER, ADDRESS], encoding: "base64", ...confirmed }),
+        rpc.getProgramAccounts({
+          program: ADDRESS,
+          encoding: "base64",
+          filters: [{ dataSize: 165 }, { memcmp: { offset: 32, bytes: OWNER } }, "tokenAccountState"],
+          ...confirmed
+        })
+      ])
+    ).pipe(Effect.map(([accounts, program]) => {
+      expect(accounts).toStrictEqual({ slot: BigInt(5), value: [decoded, null] })
+      expect(program).toStrictEqual({ slot: BigInt(6), value: [{ pubkey: OWNER, account: decoded }] })
+      expect(sent[1]).toStrictEqual(["getProgramAccounts", [ADDRESS, {
+        commitment: "confirmed",
+        encoding: "base64",
+        filters: [{ dataSize: 165 }, { memcmp: { offset: 32, bytes: OWNER } }, "tokenAccountState"],
+        withContext: true
+      }]])
+    }))
+  })
+
+  it.effect("sends getBlocks and getRecentPerformanceSamples with or without their optional position", () => {
+    const { run, sent } = recording({ getBlocks: { result: [1, 2] }, getRecentPerformanceSamples: { result: [] } })
+    return run((rpc) =>
+      Effect.all([
+        rpc.getBlocks({ startSlot: BigInt(1), ...confirmed }),
+        rpc.getBlocks({ startSlot: BigInt(1), endSlot: BigInt(2), ...confirmed }),
+        rpc.getRecentPerformanceSamples(),
+        rpc.getRecentPerformanceSamples({ limit: 3 })
+      ])
+    ).pipe(Effect.map(([blocks]) => {
+      expect(blocks).toStrictEqual([BigInt(1), BigInt(2)])
+      expect(sent.map(([, params]) => params)).toStrictEqual([[1, confirmed], [1, 2, confirmed], [], [3]])
+    }))
+  })
+
+  it.effect("fails getSlotLeaders Rejected before any request when limit is above 5,000", () => {
+    const { calls, run } = setup({ a: {} })
+    return run((rpc) => Effect.flip(rpc.getSlotLeaders({ startSlot: BigInt(1), limit: 5001 }))).pipe(
+      Effect.map((error) => {
+        expect(error).toMatchObject({ reason: { _tag: "Rejected" }, method: "getSlotLeaders" })
+        expect(calls).toStrictEqual([])
+      })
+    )
+  })
+
+  it.effect("reads the cluster methods", () => {
+    const { run } = recording({
+      getHealth: { result: "ok" },
+      getVersion: { result: { "solana-core": "2.2.0", "feature-set": 123 } },
+      getIdentity: { result: { identity: ADDRESS } },
+      getClusterNodes: { result: [{ pubkey: ADDRESS, gossip: "1.2.3.4:8001", shredVersion: 1 }] },
+      // `foundation` as an integer, from a server that drops the fraction
+      getInflationGovernor: {
+        result: { initial: 0.08, terminal: 0.015, taper: 0.15, foundation: 0, foundationTerm: 0.0 }
+      },
+      getTokenLargestAccounts: {
+        result: {
+          context: { slot: 4 },
+          value: [{ address: OWNER, amount: "18446744073709551615", decimals: 6, uiAmountString: "1" }]
+        }
+      },
+      getFeeForMessage: { result: { context: { slot: 3 }, value: null } }
+    })
+    return run((rpc) =>
+      Effect.all([
+        rpc.getHealth,
+        rpc.getVersion,
+        rpc.getIdentity,
+        rpc.getClusterNodes,
+        rpc.getInflationGovernor(confirmed),
+        rpc.getTokenLargestAccounts({ mint: ADDRESS, ...confirmed }),
+        rpc.getFeeForMessage({ message: "AQ==", ...confirmed })
+      ])
+    ).pipe(Effect.map(([health, version, identity, nodes, governor, largest, fee]) => {
+      expect(health).toBeUndefined()
+      expect(version).toStrictEqual({ solanaCore: "2.2.0", featureSet: 123 })
+      expect(identity).toBe(ADDRESS)
+      expect(nodes).toStrictEqual([{ pubkey: ADDRESS, gossip: "1.2.3.4:8001", shredVersion: "1" }])
+      expect(governor).toStrictEqual({ initial: 0.08, terminal: 0.015, taper: 0.15, foundation: 0, foundationTerm: 0 })
+      expect(largest).toStrictEqual({
+        slot: BigInt(4),
+        value: [{ address: OWNER, amount: BigInt("18446744073709551615"), decimals: 6, uiAmountString: "1" }]
+      })
+      expect(fee).toStrictEqual({ slot: BigInt(3), value: null })
+    }))
+  })
+})
