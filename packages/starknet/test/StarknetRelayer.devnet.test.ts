@@ -65,6 +65,26 @@ describe.skipIf(url === "")("StarknetRelayer on starknet-devnet", { concurrent: 
       expect(status).toStrictEqual({ _tag: "Confirmed", block: receipt.blockNumber })
       expect(receipt.events.some((event) => event.fromAddress === STRK_TOKEN_ADDRESS)).toBe(true)
       expect(yield* rpc.getNonce({ address: ADDRESS, blockTag: "latest" })).toBe(next + BigInt(1))
+      // the standard reads around the transfer
+      const block = { blockNumber: receipt.blockNumber }
+      expect(yield* rpc.specVersion).toMatch(/^0\.\d+\.\d+/)
+      expect((yield* rpc.blockHashAndNumber).blockNumber >= receipt.blockNumber).toBe(true)
+      const withTxs = yield* rpc.getBlockWithTxs(block)
+      const index = withTxs.transactions.findIndex((transaction) => transaction.transactionHash === hash)
+      expect(withTxs.transactions[index]).toMatchObject({ transactionHash: hash, type: "INVOKE" })
+      expect((yield* rpc.getBlockWithReceipts(block)).transactions).toHaveLength(withTxs.transactions.length)
+      expect(yield* rpc.getBlockTransactionCount(block)).toBe(withTxs.transactions.length)
+      expect(yield* rpc.getTransactionByHash({ transactionHash: hash })).toMatchObject({ type: "INVOKE" })
+      expect(yield* rpc.getTransactionByBlockIdAndIndex({ ...block, index })).toMatchObject({ transactionHash: hash })
+      const update = yield* rpc.getStateUpdate(block)
+      expect(update.blockHash).toBe(receipt.blockHash)
+      expect(update.stateDiff.nonces).toContainEqual({ contractAddress: ADDRESS, nonce: next + BigInt(1) })
+      expect(yield* rpc.getClassAt({ address: ADDRESS, ...block })).toHaveProperty("sierra_program")
+      expect(yield* rpc.getClass({ classHash: ACCOUNT_CLASS_HASH, ...block })).toHaveProperty("sierra_program")
+      expect(yield* rpc.traceTransaction({ transactionHash: hash })).toMatchObject({ type: "INVOKE" })
+      expect(yield* rpc.traceBlockTransactions(block)).toContainEqual(
+        expect.objectContaining({ transactionHash: hash })
+      )
       // the transaction is in a block: its second copy is a success
       expect(yield* relayer.broadcast({ signed })).toBe(hash)
     }).pipe(Effect.provide(layer)))

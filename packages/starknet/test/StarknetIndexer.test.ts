@@ -50,6 +50,29 @@ const STAKING_BALANCE = BigInt("0xe22138cc9bba4363cc54cf")
 
 type FetchOptions = { readonly retry?: Schedule.Schedule<unknown, StarknetRpc.StarknetRpcError> | undefined }
 
+// the members of StarknetRpc these tests never call
+const unused = {
+  addDeclareTransaction: () => Effect.die("unused"),
+  specVersion: Effect.die("unused"),
+  blockHashAndNumber: Effect.die("unused"),
+  syncing: Effect.die("unused"),
+  getBlockWithTxs: () => Effect.die("unused"),
+  getBlockWithReceipts: () => Effect.die("unused"),
+  getBlockTransactionCount: () => Effect.die("unused"),
+  getStateUpdate: () => Effect.die("unused"),
+  getStorageAt: () => Effect.die("unused"),
+  getTransactionByHash: () => Effect.die("unused"),
+  getTransactionByBlockIdAndIndex: () => Effect.die("unused"),
+  getClass: () => Effect.die("unused"),
+  getClassAt: () => Effect.die("unused"),
+  getStorageProof: () => Effect.die("unused"),
+  getMessagesStatus: () => Effect.die("unused"),
+  estimateMessageFee: () => Effect.die("unused"),
+  traceTransaction: () => Effect.die("unused"),
+  traceBlockTransactions: () => Effect.die("unused"),
+  simulateTransactions: () => Effect.die("unused")
+}
+
 describe("StarknetIndexer fixtures", () => {
   for (const provider of ["alchemy", "infura"] as const) {
     it.effect(`fixture: ${provider} fetchEvents pages across the cursor`, () => {
@@ -314,6 +337,7 @@ const fakeRpc = (
     StarknetRpc.StarknetRpc,
     StarknetRpc.StarknetRpc.of({
       network: "Starknet",
+      ...unused,
       chainId: Effect.die("unused"),
       getBlockWithTxHashes: () => Effect.die("unused"),
       getTransactionReceipt: () => Effect.die("unused"),

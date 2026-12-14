@@ -47,6 +47,7 @@ const setup = (initial: Node, options?: Parameters<typeof StarknetRelayer.layer>
     StarknetRpc.StarknetRpc,
     StarknetRpc.StarknetRpc.of({
       network: "Starknet",
+      ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.sync(() => BigInt(node.current.head)),
       getBlockWithTxHashes: () => Effect.die("unused"),
@@ -87,6 +88,29 @@ const setup = (initial: Node, options?: Parameters<typeof StarknetRelayer.layer>
 
 const statusOf = (node: Node, options?: Parameters<typeof StarknetRelayer.layer>[0]) =>
   setup(node, options).run((relayer) => relayer.fetchTransactionStatus({ hash: HASH }))
+
+// the members of StarknetRpc these tests never call
+const unused = {
+  addDeclareTransaction: () => Effect.die("unused"),
+  specVersion: Effect.die("unused"),
+  blockHashAndNumber: Effect.die("unused"),
+  syncing: Effect.die("unused"),
+  getBlockWithTxs: () => Effect.die("unused"),
+  getBlockWithReceipts: () => Effect.die("unused"),
+  getBlockTransactionCount: () => Effect.die("unused"),
+  getStateUpdate: () => Effect.die("unused"),
+  getStorageAt: () => Effect.die("unused"),
+  getTransactionByHash: () => Effect.die("unused"),
+  getTransactionByBlockIdAndIndex: () => Effect.die("unused"),
+  getClass: () => Effect.die("unused"),
+  getClassAt: () => Effect.die("unused"),
+  getStorageProof: () => Effect.die("unused"),
+  getMessagesStatus: () => Effect.die("unused"),
+  estimateMessageFee: () => Effect.die("unused"),
+  traceTransaction: () => Effect.die("unused"),
+  traceBlockTransactions: () => Effect.die("unused"),
+  simulateTransactions: () => Effect.die("unused")
+}
 
 describe("StarknetRelayer", () => {
   it.effect("maps what the node knows to a status", () =>
@@ -221,6 +245,7 @@ const sender = (
     StarknetRpc.StarknetRpc,
     StarknetRpc.StarknetRpc.of({
       network: "StarknetSepolia",
+      ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.die("unused"),
       getBlockWithTxHashes: () => Effect.die("unused"),

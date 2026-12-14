@@ -662,6 +662,330 @@ describe("StarknetRpc", () => {
       Effect.map((error) => expect(error).toMatchObject({ reason: { _tag: "Rejected" }, code: 52 }))
     )
   })
+  describe("standard methods", () => {
+    const HASH = "0x" + "ab".repeat(32)
+    const felt = (value: number) => "0x" + value.toString(16).padStart(64, "0")
+    const rawTransaction = { transaction_hash: TX, type: "INVOKE", version: "0x3", sender_address: TOKEN }
+    const transactionWithHash = {
+      transactionHash: TX,
+      type: "INVOKE",
+      raw: { version: "0x3", sender_address: TOKEN }
+    }
+    const header = {
+      block_number: 10,
+      block_hash: HASH,
+      parent_hash: HASH,
+      timestamp: 1700000000,
+      status: "ACCEPTED_ON_L2",
+      sequencer_address: "0x1"
+    }
+    const decodedHeader = {
+      blockNumber: BigInt(10),
+      blockHash: HASH,
+      parentHash: HASH,
+      timestamp: BigInt(1700000000),
+      status: "ACCEPTED_ON_L2"
+    }
+    const estimate = {
+      l1_gas_consumed: "0x1",
+      l1_gas_price: "0x2",
+      l1_data_gas_consumed: "0x3",
+      l1_data_gas_price: "0x4",
+      l2_gas_consumed: "0x5",
+      l2_gas_price: "0x6",
+      overall_fee: "0x7",
+      unit: "WEI"
+    }
+    const decodedEstimate = {
+      l1GasConsumed: BigInt(1),
+      l1GasPrice: BigInt(2),
+      l1DataGasConsumed: BigInt(3),
+      l1DataGasPrice: BigInt(4),
+      l2GasConsumed: BigInt(5),
+      l2GasPrice: BigInt(6),
+      overallFee: BigInt(7)
+    }
+
+    // one endpoint answering `replies`, recording the params of each method
+    const recording = (replies: Record<string, Schema.Json>) => {
+      const params: Record<string, Array<Schema.Json>> = {}
+      const node: Node = { starknet_blockNumber: head(20) }
+      for (const [method, result] of Object.entries(replies)) {
+        node[method] = (p) => {
+          ;(params[method] ??= []).push(p)
+          return { result }
+        }
+      }
+      return { params, ...setup({ a: node }) }
+    }
+
+    it.effect("reads the spec version, the head and the sync status", () => {
+      const sync = {
+        starting_block_hash: "0x1",
+        starting_block_num: 1,
+        current_block_hash: "0x2",
+        current_block_num: 2,
+        highest_block_hash: "0x3",
+        highest_block_num: 3
+      }
+      const { run } = recording({
+        starknet_specVersion: "0.10.2",
+        starknet_blockHashAndNumber: { block_hash: "0xab", block_number: 20 },
+        starknet_syncing: sync
+      })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.specVersion).toBe("0.10.2")
+          expect(yield* rpc.blockHashAndNumber).toStrictEqual({ blockHash: felt(0xab), blockNumber: BigInt(20) })
+          expect(yield* rpc.syncing).toStrictEqual({
+            startingBlockHash: felt(1),
+            startingBlockNumber: BigInt(1),
+            currentBlockHash: felt(2),
+            currentBlockNumber: BigInt(2),
+            highestBlockHash: felt(3),
+            highestBlockNumber: BigInt(3)
+          })
+        })
+      )
+    })
+
+    it.effect("reads a synced node's status as false", () =>
+      recording({ starknet_syncing: false }).run((rpc) => rpc.syncing).pipe(
+        Effect.map((status) => expect(status).toBe(false))
+      ))
+
+    it.effect("sends a block number, hash or tag, checking the head for a number only", () => {
+      const { calls, params, run } = recording({ starknet_getBlockTransactionCount: 4 })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.getBlockTransactionCount({ blockNumber: BigInt(12) })).toBe(4)
+          yield* rpc.getBlockTransactionCount({ blockHash: HASH })
+          yield* rpc.getBlockTransactionCount({ blockTag: "l1_accepted" })
+          expect(params.starknet_getBlockTransactionCount).toStrictEqual([
+            { block_id: { block_number: 12 } },
+            { block_id: { block_hash: HASH } },
+            { block_id: "l1_accepted" }
+          ])
+          expect(calls.filter((call) => call === "a:starknet_blockNumber")).toHaveLength(1)
+          const lagging = yield* Effect.flip(rpc.getBlockTransactionCount({ blockNumber: BigInt(21) }))
+          expect(lagging).toMatchObject({ reason: { _tag: "Lagging" } })
+        })
+      )
+    })
+
+    it.effect("decodes a block with its transactions or receipts and a transaction by hash or index", () => {
+      const { params, run } = recording({
+        starknet_getBlockWithTxs: { ...header, transactions: [rawTransaction] },
+        starknet_getBlockWithReceipts: {
+          ...header,
+          transactions: [{ transaction: { type: "INVOKE" }, receipt: { transaction_hash: TX } }]
+        },
+        starknet_getTransactionByHash: rawTransaction,
+        starknet_getTransactionByBlockIdAndIndex: rawTransaction
+      })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.getBlockWithTxs({ blockTag: "latest" })).toStrictEqual({
+            ...decodedHeader,
+            transactions: [transactionWithHash]
+          })
+          expect(yield* rpc.getBlockWithReceipts({ blockHash: HASH })).toStrictEqual({
+            ...decodedHeader,
+            transactions: [{ transaction: { type: "INVOKE" }, receipt: { transaction_hash: TX } }]
+          })
+          expect(yield* rpc.getTransactionByHash({ transactionHash: TX })).toStrictEqual(transactionWithHash)
+          expect(yield* rpc.getTransactionByBlockIdAndIndex({ blockNumber: BigInt(10), index: 2 })).toStrictEqual(
+            transactionWithHash
+          )
+          expect(params.starknet_getTransactionByHash).toStrictEqual([{ transaction_hash: TX }])
+          expect(params.starknet_getTransactionByBlockIdAndIndex).toStrictEqual([
+            { block_id: { block_number: 10 }, index: 2 }
+          ])
+        })
+      )
+    })
+
+    it.effect("decodes a state update and filters it by contract", () => {
+      const { params, run } = recording({
+        starknet_getStateUpdate: {
+          block_hash: HASH,
+          old_root: "0x1",
+          new_root: "0x2",
+          state_diff: {
+            storage_diffs: [{ address: TOKEN, storage_entries: [{ key: "0x5", value: "0x6" }] }],
+            deprecated_declared_classes: ["0x7"],
+            declared_classes: [{ class_hash: "0x8", compiled_class_hash: "0x9" }],
+            replaced_classes: [{ contract_address: OTHER, class_hash: "0xa" }],
+            deployed_contracts: [{ address: OTHER, class_hash: "0xb" }],
+            nonces: [{ contract_address: TOKEN, nonce: "0xc" }]
+          }
+        }
+      })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.getStateUpdate({ blockNumber: BigInt(10), contractAddresses: [TOKEN] })).toStrictEqual({
+            blockHash: HASH,
+            oldRoot: felt(1),
+            newRoot: felt(2),
+            stateDiff: {
+              storageDiffs: [{ address: TOKEN, storageEntries: [{ key: felt(5), value: felt(6) }] }],
+              deprecatedDeclaredClasses: [felt(7)],
+              declaredClasses: [{ classHash: felt(8), compiledClassHash: felt(9) }],
+              replacedClasses: [{ contractAddress: OTHER, classHash: felt(0xa) }],
+              deployedContracts: [{ address: OTHER, classHash: felt(0xb) }],
+              nonces: [{ contractAddress: TOKEN, nonce: BigInt(12) }]
+            }
+          })
+          yield* rpc.getStateUpdate({ blockTag: "latest" })
+          expect(params.starknet_getStateUpdate).toStrictEqual([
+            { block_id: { block_number: 10 }, contract_addresses: [TOKEN] },
+            { block_id: "latest" }
+          ])
+        })
+      )
+    })
+
+    it.effect("sends the storage, class and proof reads by name", () => {
+      const { params, run } = recording({
+        starknet_getStorageAt: "0x2a",
+        starknet_getClass: { sierra_program: ["0x1"], contract_class_version: "0.1.0" },
+        starknet_getClassAt: { program: "AAAA" },
+        starknet_getStorageProof: { global_roots: { block_hash: HASH } }
+      })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.getStorageAt({ address: TOKEN, key: "0x5", blockTag: "pre_confirmed" })).toBe(felt(42))
+          expect(yield* rpc.getClass({ classHash: "0xc1a55", blockTag: "latest" })).toStrictEqual({
+            sierra_program: ["0x1"],
+            contract_class_version: "0.1.0"
+          })
+          expect(yield* rpc.getClassAt({ address: TOKEN, blockHash: HASH })).toStrictEqual({ program: "AAAA" })
+          yield* rpc.getStorageProof({
+            blockTag: "latest",
+            contractsStorageKeys: [{ contractAddress: TOKEN, storageKeys: ["0x1"] }]
+          })
+          expect(params).toMatchObject({
+            starknet_getStorageAt: [{ contract_address: TOKEN, key: "0x5", block_id: "pre_confirmed" }],
+            starknet_getClass: [{ block_id: "latest", class_hash: "0xc1a55" }],
+            starknet_getClassAt: [{ block_id: { block_hash: HASH }, contract_address: TOKEN }],
+            starknet_getStorageProof: [{
+              block_id: "latest",
+              contracts_storage_keys: [{ contract_address: TOKEN, storage_keys: ["0x1"] }]
+            }]
+          })
+          // the optional lists that are not set are not sent
+          expect(Object.keys(params.starknet_getStorageProof[0] as object)).toStrictEqual([
+            "block_id",
+            "contracts_storage_keys"
+          ])
+        })
+      )
+    })
+
+    it.effect("reads the status and fee of L1 to L2 messages", () => {
+      const L1_HASH = "0x" + "12".repeat(32)
+      const L1_ADDRESS = "0x" + "34".repeat(20)
+      const { params, run } = recording({
+        starknet_getMessagesStatus: [{
+          transaction_hash: TX,
+          finality_status: "ACCEPTED_ON_L2",
+          execution_status: "REVERTED",
+          failure_reason: "boom"
+        }],
+        starknet_estimateMessageFee: estimate
+      })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.getMessagesStatus({ l1TransactionHash: L1_HASH })).toStrictEqual([{
+            transactionHash: TX,
+            finalityStatus: "ACCEPTED_ON_L2",
+            executionStatus: "REVERTED",
+            failureReason: "boom"
+          }])
+          expect(
+            yield* rpc.estimateMessageFee({
+              fromAddress: L1_ADDRESS,
+              toAddress: TOKEN,
+              entryPointSelector: "0x99",
+              payload: ["0x1"],
+              blockTag: "latest"
+            })
+          ).toStrictEqual(decodedEstimate)
+          expect(params.starknet_getMessagesStatus).toStrictEqual([{ transaction_hash: L1_HASH }])
+          expect(params.starknet_estimateMessageFee).toStrictEqual([{
+            message: { from_address: L1_ADDRESS, to_address: TOKEN, entry_point_selector: "0x99", payload: ["0x1"] },
+            block_id: "latest"
+          }])
+        })
+      )
+    })
+
+    it.effect("reads traces and simulates transactions with their flags", () => {
+      const trace = { type: "INVOKE", execute_invocation: { revert_reason: "no" }, execution_resources: {} }
+      const { params, run } = recording({
+        starknet_traceTransaction: trace,
+        starknet_traceBlockTransactions: [{ transaction_hash: TX, trace_root: trace }],
+        starknet_simulateTransactions: [{ transaction_trace: trace, fee_estimation: estimate }]
+      })
+      return run((rpc) =>
+        Effect.gen(function*() {
+          expect(yield* rpc.traceTransaction({ transactionHash: TX })).toStrictEqual(trace)
+          expect(yield* rpc.traceBlockTransactions({ blockNumber: BigInt(10) })).toStrictEqual([
+            { transactionHash: TX, trace }
+          ])
+          expect(
+            yield* rpc.simulateTransactions({
+              transactions: [invoke],
+              skipValidate: true,
+              skipFeeCharge: true,
+              blockTag: "latest"
+            })
+          ).toStrictEqual([{ trace, feeEstimate: decodedEstimate }])
+          yield* rpc.simulateTransactions({ transactions: [deployAccount], blockTag: "latest" })
+          expect(params.starknet_simulateTransactions).toStrictEqual([
+            { block_id: "latest", transactions: [rawInvoke], simulation_flags: ["SKIP_VALIDATE", "SKIP_FEE_CHARGE"] },
+            { block_id: "latest", transactions: [rawDeployAccount], simulation_flags: [] }
+          ])
+        })
+      )
+    })
+
+    it.effect("addDeclareTransaction submits a V3 DECLARE with its class", () => {
+      const contractClass = { sierra_program: ["0x1"], contract_class_version: "0.1.0", entry_points_by_type: {} }
+      const { params, run } = recording({
+        starknet_addDeclareTransaction: { transaction_hash: TX, class_hash: "0xc1a55" }
+      })
+      return run((rpc) =>
+        rpc.addDeclareTransaction({
+          transaction: {
+            type: "DECLARE",
+            chainId: "SN_MAIN",
+            senderAddress: TOKEN,
+            compiledClassHash: "0xcafe",
+            contractClass,
+            nonce: BigInt(7),
+            resourceBounds,
+            tip: BigInt(0),
+            signature: ["0xa", "0xb"]
+          }
+        })
+      ).pipe(Effect.map((declared) => {
+        expect(declared).toStrictEqual({ transactionHash: TX, classHash: felt(0xc1a55) })
+        expect(params.starknet_addDeclareTransaction).toStrictEqual([{
+          declare_transaction: {
+            type: "DECLARE",
+            sender_address: TOKEN,
+            compiled_class_hash: "0xcafe",
+            contract_class: contractClass,
+            account_deployment_data: [],
+            signature: ["0xa", "0xb"],
+            nonce: "0x7",
+            ...v3
+          }
+        }])
+      }))
+    })
+  })
 })
 
 describe("layerConfig", () => {
