@@ -35,9 +35,9 @@ appears in errors, spans and metrics. Its `url` is `Redacted` and never does.
 `JsonRpc.isTransient(reason)` is `true` for `Unavailable`, `InvalidResponse` and `Lagging`: a later attempt can
 succeed. The other reasons answer the same at the same block.
 
-A paging cursor (`getEvents` on Starknet and Stellar, `getLedgers` on Stellar) records the name of the endpoint that
-issued it, and the next page is only sent to that endpoint, with no fallback. The first endpoint with that name
-receives it, so give each endpoint its own name.
+A paging cursor (`getEvents` on Starknet and Stellar, `getLedgers` and `getTransactions` on Stellar) records the name
+of the endpoint that issued it, and the next page is only sent to that endpoint, with no fallback. The first endpoint
+with that name receives it, so give each endpoint its own name.
 
 ## Archive endpoints on Stellar
 

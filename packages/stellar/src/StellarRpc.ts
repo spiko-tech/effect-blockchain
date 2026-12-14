@@ -222,6 +222,89 @@ export interface StellarLedgersPage {
 }
 
 /**
+ * Where a `getTransactions` page stopped: the RPC paging cursor and the endpoint that issued it. Opaque: only pass it
+ * back to `getTransactions`.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StellarTransactionsCursor = Schema.Struct({
+  endpoint: Schema.String,
+  cursor: Schema.String
+}).pipe(Schema.brand("StellarTransactionsCursor"))
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StellarTransactionsCursor = typeof StellarTransactionsCursor.Type
+
+/**
+ * Which `getTransactions` page to read: the one starting at `startLedger`, or the one after `cursor`, on the endpoint
+ * that issued it. `limit`: page size, 1 to 200, default 50
+ * (https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getTransactions).
+ *
+ * @since 0.12.0
+ * @category models
+ */
+export type StellarTransactionsOptions =
+  | { readonly startLedger: bigint; readonly limit?: number | undefined }
+  | { readonly cursor: StellarTransactionsCursor; readonly limit?: number | undefined }
+
+/**
+ * A transaction applied in a ledger, from `getTransactions`: its close time `createdAt` in unix seconds, its
+ * `applicationOrder` in the ledger and its envelope, result and meta as base64 XDR, left undecoded. `FAILED` is in a
+ * ledger too: its operations had no effect. `diagnosticEventsXdr` is only set by nodes that record diagnostic events,
+ * `events` by stellar-rpc 23 and later.
+ *
+ * @since 0.12.0
+ * @category models
+ */
+export interface StellarLedgerTransaction {
+  readonly status: "SUCCESS" | "FAILED"
+  readonly hash: StellarTransactionHash
+  readonly ledger: bigint
+  readonly createdAt: number
+  readonly applicationOrder: number
+  readonly feeBump: boolean
+  readonly envelopeXdr: string
+  readonly resultXdr: string
+  readonly resultMetaXdr: string
+  readonly diagnosticEventsXdr?: ReadonlyArray<string>
+  readonly events?: {
+    readonly transactionEventsXdr: ReadonlyArray<string>
+    readonly contractEventsXdr: ReadonlyArray<ReadonlyArray<string>>
+  }
+}
+
+/**
+ * One `getTransactions` page, in application order, with the ledger range the endpoint retains.
+ *
+ * @since 0.12.0
+ * @category models
+ */
+export interface StellarTransactionsPage {
+  readonly transactions: ReadonlyArray<StellarLedgerTransaction>
+  readonly cursor: StellarTransactionsCursor
+  readonly latestLedger: bigint
+  readonly oldestLedger: bigint
+}
+
+/**
+ * A `getVersionInfo` reply: the version of the RPC and of its captive core, and the protocol version it runs.
+ *
+ * @since 0.12.0
+ * @category models
+ */
+export interface StellarVersionInfo {
+  readonly version: string
+  readonly commitHash: string
+  readonly buildTimestamp: string
+  readonly captiveCoreVersion: string
+  readonly protocolVersion: number
+}
+
+/**
  * A ledger entry from `getLedgerEntries`: its base64 `LedgerEntryData` XDR, the last ledger that changed it and, on
  * the nodes that return it, its base64 `LedgerEntryExt` XDR, which holds the account sponsoring its reserve.
  *
@@ -386,6 +469,22 @@ export class StellarRpc extends Context.Service<StellarRpc, {
   readonly getTransaction: (options: {
     readonly hash: StellarTransactionHash
   }) => Effect.Effect<StellarTransactionInfo, StellarRpcError>
+  /**
+   * `getTransactions`, one page: up to `limit` transactions from `startLedger` on, or after `cursor`. A page can be
+   * shorter than `limit`. Fails `Pruned` on an endpoint that no longer retains the start and `Lagging` on one that has
+   * not closed it yet, then falls back, except after a cursor. A transaction below the start fails `InvalidResponse`.
+   *
+   * @since 0.12.0
+   */
+  readonly getTransactions: (
+    options: StellarTransactionsOptions
+  ) => Effect.Effect<StellarTransactionsPage, StellarRpcError>
+  /**
+   * `getVersionInfo` of the answering endpoint.
+   *
+   * @since 0.12.0
+   */
+  readonly getVersionInfo: Effect.Effect<StellarVersionInfo, StellarRpcError>
   /** `getFeeStats` */
   readonly getFeeStats: Effect.Effect<StellarFeeStats, StellarRpcError>
   /**
@@ -586,6 +685,29 @@ export const layer = (options: {
         return { ...page, cursor: StellarLedgersCursor.make({ endpoint: endpoint.name, cursor: page.cursor }) }
       })
 
+      const getTransactionsOn = Effect.fnUntraced(function*(endpoint: Endpoint, options: StellarTransactionsOptions) {
+        const cursor = "cursor" in options ? options.cursor.cursor : undefined
+        const start = "cursor" in options ? cursorLedger(options.cursor.cursor) : options.startLedger
+        const page = yield* call(endpoint, RpcMethods.getTransactions, {
+          ...(cursor === undefined ? { startLedger: start } : {}),
+          pagination: {
+            ...(options.limit === undefined ? {} : { limit: options.limit }),
+            ...(cursor === undefined ? {} : { cursor })
+          }
+        }).pipe(Effect.mapError((error) => outOfRange(error, () => start)))
+        yield* rpc.updateHead(endpoint, page.latestLedger)
+        const invalid = page.transactions.find((transaction) => transaction.ledger < start)
+        if (invalid !== undefined) {
+          return yield* fail(
+            endpoint,
+            RpcMethods.getTransactions.name,
+            new JsonRpc.InvalidResponse(),
+            new Error(`transaction ${invalid.hash} of ledger ${invalid.ledger} is below ${start}`)
+          )
+        }
+        return { ...page, cursor: StellarTransactionsCursor.make({ endpoint: endpoint.name, cursor: page.cursor }) }
+      })
+
       const archives = rpc.endpoints.filter((_, index) => options.endpoints[index].archive === true)
 
       return StellarRpc.of({
@@ -636,6 +758,13 @@ export const layer = (options: {
               Effect.map((transaction) => ({ ...transaction, endpoint: endpoint.name }))
             )
           ),
+        getTransactions: (options) =>
+          rpc.withCursor(
+            RpcMethods.getTransactions.name,
+            "cursor" in options ? options.cursor : undefined,
+            (endpoint) => getTransactionsOn(endpoint, options)
+          ),
+        getVersionInfo: rpc.request(RpcMethods.getVersionInfo, undefined),
         getFeeStats: withFallback((endpoint) =>
           call(endpoint, RpcMethods.getFeeStats, undefined).pipe(
             Effect.tap(({ latestLedger }) => rpc.updateHead(endpoint, latestLedger))

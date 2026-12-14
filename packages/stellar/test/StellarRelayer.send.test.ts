@@ -101,6 +101,8 @@ const setup = <E = never>(
       getLatestLedger: Effect.die("unused"),
       getEvents: () => Effect.die("unused"),
       getLedgers: () => Effect.die("unused"),
+      getTransactions: () => Effect.die("unused"),
+      getVersionInfo: Effect.die("unused"),
       getLedgerEntries: ({ keys }) =>
         Effect.sync(() => {
           calls.push("getLedgerEntries")

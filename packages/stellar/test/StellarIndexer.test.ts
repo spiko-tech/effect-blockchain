@@ -383,6 +383,8 @@ const fakeRpc = (
       network: "Stellar",
       getNetwork: Effect.die("unused"),
       getLedgers: () => Effect.die("unused"),
+      getTransactions: () => Effect.die("unused"),
+      getVersionInfo: Effect.die("unused"),
       getLedgerEntries: () => Effect.die("unused"),
       getFeeStats: Effect.die("unused"),
       simulateTransaction: () => Effect.die("unused"),

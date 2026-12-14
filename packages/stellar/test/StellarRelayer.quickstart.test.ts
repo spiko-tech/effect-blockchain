@@ -101,6 +101,15 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
       const transaction = yield* rpc.getTransaction({ hash })
       expect(transaction).toMatchObject({ status: "SUCCESS" })
       expect(status).toMatchObject({ _tag: "Confirmed", block: "ledger" in transaction ? transaction.ledger : 0 })
+      if ("ledger" in transaction) {
+        const page = yield* rpc.getTransactions({ startLedger: transaction.ledger, limit: 200 })
+        expect(page.transactions.find((each) => each.hash === hash)).toMatchObject({
+          status: "SUCCESS",
+          ledger: transaction.ledger,
+          envelopeXdr: transaction.envelopeXdr
+        })
+      }
+      expect((yield* rpc.getVersionInfo).protocolVersion).toBeGreaterThan(0)
       // the transaction is in a ledger: the node refuses its second copy
       expect(yield* relayer.broadcast({ signed })).toBe(hash)
       const next = yield* relayer.sign({ signer, operations: [payment(receiver, "1")], maxLedger })
