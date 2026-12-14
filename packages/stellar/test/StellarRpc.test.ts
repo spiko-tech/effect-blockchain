@@ -549,6 +549,133 @@ describe("StellarRpc", () => {
     )
   })
 
+  it.effect("sends getTransactions params, decodes a page and pins its cursor to the endpoint", () => {
+    const params: Array<Params | undefined> = []
+    const reply = (ledger: number, cursor: string) => ({
+      result: {
+        transactions: [{
+          status: "SUCCESS",
+          txHash: TX_HASH.toUpperCase(),
+          applicationOrder: 1,
+          feeBump: false,
+          envelopeXdr: "AAAA",
+          resultXdr: "AAAB",
+          resultMetaXdr: "AAAC",
+          events: { transactionEventsXdr: [], contractEventsXdr: [["AAAD"]] },
+          ledger,
+          createdAt: 1700000000
+        }],
+        latestLedger: 100,
+        latestLedgerCloseTimestamp: 1700000500,
+        oldestLedger: 1,
+        oldestLedgerCloseTimestamp: 1690000000,
+        cursor
+      }
+    })
+    const { calls, run } = setup({
+      a: {
+        getTransactions: (p) => {
+          params.push(p)
+          return reply(12, String(toid(12) | BigInt(4096)))
+        }
+      },
+      b: {}
+    })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        const first = yield* rpc.getTransactions({ startLedger: BigInt(12), limit: 1 })
+        expect(first).toStrictEqual({
+          transactions: [{
+            status: "SUCCESS",
+            hash: `0x${TX_HASH}`,
+            applicationOrder: 1,
+            feeBump: false,
+            envelopeXdr: "AAAA",
+            resultXdr: "AAAB",
+            resultMetaXdr: "AAAC",
+            events: { transactionEventsXdr: [], contractEventsXdr: [["AAAD"]] },
+            ledger: BigInt(12),
+            createdAt: 1700000000
+          }],
+          cursor: StellarRpc.StellarTransactionsCursor.make({
+            endpoint: "a",
+            cursor: String(toid(12) | BigInt(4096))
+          }),
+          latestLedger: BigInt(100),
+          oldestLedger: BigInt(1)
+        })
+        yield* rpc.getTransactions({ cursor: first.cursor })
+        expect(params).toStrictEqual([
+          { startLedger: 12, pagination: { limit: 1 } },
+          { pagination: { cursor: String(toid(12) | BigInt(4096)) } }
+        ])
+        expect(calls).toStrictEqual(["a:getNetwork", "a:getTransactions", "a:getTransactions"])
+      })
+    )
+  })
+
+  it.effect("fails getTransactions Pruned on an out-of-range start and InvalidResponse below the start", () =>
+    Effect.gen(function*() {
+      const pruned = yield* setup({
+        a: {
+          getTransactions: () => ({
+            error: {
+              code: -32602,
+              message:
+                "start ledger (5) must be between the oldest ledger: 10 and the latest ledger: 100 for this rpc instance"
+            }
+          })
+        }
+      }).run((rpc) => Effect.flip(rpc.getTransactions({ startLedger: BigInt(5) })))
+      expect(pruned).toMatchObject({ reason: { _tag: "Pruned" }, method: "getTransactions" })
+      const below = yield* setup({
+        a: {
+          getTransactions: () => ({
+            result: {
+              transactions: [{
+                status: "FAILED",
+                txHash: TX_HASH,
+                applicationOrder: 1,
+                feeBump: true,
+                envelopeXdr: "AAAA",
+                resultXdr: "AAAB",
+                resultMetaXdr: "AAAC",
+                ledger: 11,
+                createdAt: 1700000000
+              }],
+              latestLedger: 100,
+              oldestLedger: 1,
+              cursor: String(toid(11))
+            }
+          })
+        }
+      }).run((rpc) => Effect.flip(rpc.getTransactions({ startLedger: BigInt(12) })))
+      expect(below).toMatchObject({ reason: { _tag: "InvalidResponse" }, method: "getTransactions" })
+    }))
+
+  it.effect("decodes getVersionInfo", () =>
+    setup({
+      a: {
+        getVersionInfo: () => ({
+          result: {
+            version: "23.0.0",
+            commitHash: "abc",
+            buildTimestamp: "2026-01-01T00:00:00",
+            captiveCoreVersion: "stellar-core 23.0.0",
+            protocolVersion: 23
+          }
+        })
+      }
+    }).run((rpc) => rpc.getVersionInfo).pipe(Effect.map((info) => {
+      expect(info).toStrictEqual({
+        version: "23.0.0",
+        commitHash: "abc",
+        buildTimestamp: "2026-01-01T00:00:00",
+        captiveCoreVersion: "stellar-core 23.0.0",
+        protocolVersion: 23
+      })
+    })))
+
   it.effect("sends getLedgerEntries keys and reads lastModifiedLedgerSeq", () => {
     const params: Array<Params | undefined> = []
     const xdr = accountEntryXdr(ACCOUNT)

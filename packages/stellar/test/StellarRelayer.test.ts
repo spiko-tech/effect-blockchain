@@ -44,6 +44,8 @@ const setup = (initial: Node, options?: Parameters<typeof StellarRelayer.layer>[
       getLatestLedger: Effect.die("unused"),
       getEvents: () => Effect.die("unused"),
       getLedgers: () => Effect.die("unused"),
+      getTransactions: () => Effect.die("unused"),
+      getVersionInfo: Effect.die("unused"),
       getFeeStats: Effect.die("unused"),
       simulateTransaction: () => Effect.die("unused"),
       sendTransaction: () => Effect.die("unused"),

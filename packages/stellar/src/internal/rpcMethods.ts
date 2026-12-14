@@ -29,6 +29,19 @@ export const getLatestLedger = JsonRpc.method({
 })
 
 /** @internal */
+export const getVersionInfo = JsonRpc.method({
+  name: "getVersionInfo",
+  params: NoParams,
+  result: Schema.Struct({
+    version: Schema.String,
+    commitHash: Schema.String,
+    buildTimestamp: Schema.String,
+    captiveCoreVersion: Schema.String,
+    protocolVersion: Schema.Int
+  })
+})
+
+/** @internal */
 export const getHealth = JsonRpc.method({
   name: "getHealth",
   params: NoParams,
@@ -169,6 +182,42 @@ export const simulateTransaction = JsonRpc.method({
 })
 
 const ledgerRange = { latestLedger: LedgerFromNumber, oldestLedger: LedgerFromNumber }
+
+/** @internal */
+export const getTransactions = JsonRpc.method({
+  name: "getTransactions",
+  params: Schema.Struct({
+    // must be left out when paging with a cursor
+    startLedger: Schema.optionalKey(LedgerFromNumber),
+    pagination: Schema.Struct({ limit: Schema.optionalKey(Schema.Int), cursor: Schema.optionalKey(Schema.String) })
+  }),
+  result: Schema.Struct({
+    transactions: Schema.Array(
+      Schema.Struct({
+        status: Schema.Literals(["SUCCESS", "FAILED"]),
+        hash: StellarTransactionHash,
+        ledger: LedgerFromNumber,
+        // a number here, a string in `getTransaction`
+        createdAt: Schema.Int,
+        applicationOrder: Schema.Int,
+        feeBump: Schema.Boolean,
+        envelopeXdr: Schema.String,
+        resultXdr: Schema.String,
+        resultMetaXdr: Schema.String,
+        // only on nodes with `ENABLE_SOROBAN_DIAGNOSTIC_EVENTS`
+        diagnosticEventsXdr: Schema.optionalKey(Schema.Array(Schema.String)),
+        // stellar-rpc 23 and later
+        events: Schema.optionalKey(Schema.Struct({
+          transactionEventsXdr: Schema.Array(Schema.String),
+          contractEventsXdr: Schema.Array(Schema.Array(Schema.String))
+        }))
+      }).pipe(Schema.encodeKeys({ hash: "txHash" }))
+    ),
+    // the TOID of the last transaction of the page
+    cursor: Schema.String.check(Schema.isPattern(/^\d+$/u)),
+    ...ledgerRange
+  })
+})
 
 /** @internal */
 export const getTransaction = JsonRpc.method({
