@@ -238,11 +238,7 @@ export type SolanaTokenBalance = {
   readonly mint: SolanaAddress
   readonly owner?: SolanaAddress
   readonly programId?: SolanaAddress
-  readonly uiTokenAmount: {
-    readonly amount: bigint
-    readonly decimals: number
-    readonly [field: string]: SolanaRpcJson
-  }
+  readonly uiTokenAmount: SolanaTokenAmount
 }
 
 /**
@@ -481,6 +477,319 @@ export interface SolanaPrioritizationFee {
 }
 
 /**
+ * A reply read at a context slot: the `value` the node had at `slot`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaAtSlot<A> {
+  readonly slot: bigint
+  readonly value: A
+}
+
+/**
+ * An amount of a token: the exact `amount` in base units and the mint's `decimals`. Every other field (`uiAmount`,
+ * `uiAmountString`) is kept as raw JSON.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaTokenAmount {
+  readonly amount: bigint
+  readonly decimals: number
+  readonly [field: string]: SolanaRpcJson
+}
+
+/**
+ * What a `getBlock` reply lists: every transaction with its meta, their signatures only, or neither.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export type SolanaTransactionDetails = "full" | "signatures" | "none"
+
+/**
+ * A reward credited by a block: `lamports` is the change of the balance (negative for a burnt fee), `postBalance` the
+ * balance after it. `rewardType` is `Fee`, `Rent`, `Staking` or `Voting`, `commission` is set on vote and staking
+ * rewards.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaReward {
+  readonly pubkey: SolanaAddress
+  readonly lamports: bigint
+  readonly postBalance: bigint
+  readonly rewardType: string | null
+  readonly commission?: number | null
+}
+
+/**
+ * A transaction of a `getBlock` reply: the base64 wire `transaction`, its meta (`null` when the node does not have it)
+ * and its `version`, `legacy` or a number.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaBlockTransaction {
+  readonly transaction: string
+  readonly meta: SolanaTransactionMeta | null
+  readonly version?: "legacy" | number
+}
+
+/**
+ * A `getBlock` result. `transactions` is set with `transactionDetails: "full"`, `signatures` with `"signatures"`, and
+ * `rewards` unless they were left out. `blockTime` and `blockHeight` are `null` when the node does not know them.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaBlock {
+  readonly blockhash: string
+  readonly previousBlockhash: string
+  readonly parentSlot: bigint
+  readonly blockTime: bigint | null
+  readonly blockHeight: bigint | null
+  readonly transactions?: ReadonlyArray<SolanaBlockTransaction>
+  readonly signatures?: ReadonlyArray<SolanaTransactionHash>
+  readonly rewards?: ReadonlyArray<SolanaReward>
+}
+
+/**
+ * A `getBlockCommitment` result: the stake, in lamports, that voted on the block at each depth of the lockout tower
+ * (`null` for a block the node does not know), out of the `totalStake` of the current epoch.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaBlockCommitment {
+  readonly commitment: ReadonlyArray<bigint> | null
+  readonly totalStake: bigint
+}
+
+/**
+ * A `getBlockProduction` value: for each validator identity, its `[leaderSlots, blocksProduced]` over `range`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaBlockProduction {
+  readonly byIdentity: { readonly [identity: SolanaAddress]: readonly [leaderSlots: bigint, blocksProduced: bigint] }
+  readonly range: { readonly firstSlot: bigint; readonly lastSlot: bigint }
+}
+
+/**
+ * A `getHighestSnapshotSlot` result: the slot of the node's highest full snapshot, and of its highest incremental one
+ * on top of it when it has one.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaSnapshotSlots {
+  readonly full: bigint
+  readonly incremental?: bigint | null
+}
+
+/**
+ * A `getRecentPerformanceSamples` entry: the transactions and slots processed in the `samplePeriodSecs` seconds
+ * before `slot`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaPerformanceSample {
+  readonly slot: bigint
+  readonly numTransactions: bigint
+  readonly numNonVoteTransactions: bigint
+  readonly numSlots: bigint
+  readonly samplePeriodSecs: number
+}
+
+/**
+ * A `getLeaderSchedule` result: for each validator identity, the slots it leads, as indexes in the epoch.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaLeaderSchedule {
+  readonly [identity: SolanaAddress]: ReadonlyArray<number>
+}
+
+/**
+ * A `getProgramAccounts` filter: the account data is `dataSize` bytes long, holds `bytes` (base58 by default) at
+ * `offset`, or is a valid token account (`tokenAccountState`). An account is returned when it passes every filter.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export type SolanaAccountFilter =
+  | { readonly dataSize: number }
+  | {
+    readonly memcmp: {
+      readonly offset: number
+      readonly bytes: string
+      readonly encoding?: "base58" | "base64" | undefined
+    }
+  }
+  | "tokenAccountState"
+
+/**
+ * A `getProgramAccounts` entry: the account at `pubkey`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaProgramAccount<Encoding extends SolanaAccountEncoding = SolanaAccountEncoding> {
+  readonly pubkey: SolanaAddress
+  readonly account: SolanaAccount<Encoding>
+}
+
+/**
+ * A `getLargestAccounts` entry: the account at `address` and its lamports.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaAccountBalance {
+  readonly address: SolanaAddress
+  readonly lamports: bigint
+}
+
+/**
+ * A `getTokenLargestAccounts` entry: the token account at `address` and its balance.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaTokenAccountBalance extends SolanaTokenAmount {
+  readonly address: SolanaAddress
+}
+
+/**
+ * A `getVersion` result: the node's software version and the identifier of its feature set, `null` when it gives none.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaVersion {
+  readonly solanaCore: string
+  readonly featureSet: number | null
+}
+
+/**
+ * A `getClusterNodes` entry: a node of the cluster by its identity `pubkey`. Every other field (its gossip, TPU and
+ * RPC addresses, `version`, `featureSet`, `shredVersion`...) is kept as raw JSON.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaClusterNode {
+  readonly pubkey: SolanaAddress
+  readonly [field: string]: SolanaRpcJson
+}
+
+/**
+ * A `getEpochSchedule` result, from the genesis config: epochs grow from `MINIMUM_SLOTS_PER_EPOCH` up to
+ * `slotsPerEpoch` while `warmup` lasts, until `firstNormalEpoch` at `firstNormalSlot`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaEpochSchedule {
+  readonly slotsPerEpoch: bigint
+  readonly leaderScheduleSlotOffset: bigint
+  readonly warmup: boolean
+  readonly firstNormalEpoch: bigint
+  readonly firstNormalSlot: bigint
+}
+
+/**
+ * A `getSupply` value, in lamports. `nonCirculatingAccounts` is empty with `excludeNonCirculatingAccountsList`.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaSupply {
+  readonly total: bigint
+  readonly circulating: bigint
+  readonly nonCirculating: bigint
+  readonly nonCirculatingAccounts: ReadonlyArray<SolanaAddress>
+}
+
+/**
+ * A vote account of `getVoteAccounts`. `activatedStake` is in lamports, `epochCredits` lists
+ * `[epoch, credits, previousCredits]` for its latest epochs, and `epochVoteAccount` says whether it is staked for the
+ * current epoch.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaVoteAccount {
+  readonly votePubkey: SolanaAddress
+  readonly nodePubkey: SolanaAddress
+  readonly activatedStake: bigint
+  readonly epochVoteAccount: boolean
+  readonly commission: number
+  readonly lastVote: bigint
+  readonly epochCredits: ReadonlyArray<readonly [epoch: bigint, credits: bigint, previousCredits: bigint]>
+  readonly rootSlot: bigint
+}
+
+/**
+ * A `getVoteAccounts` result: the vote accounts voting, and those behind by more than the delinquent slot distance.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaVoteAccounts {
+  readonly current: ReadonlyArray<SolanaVoteAccount>
+  readonly delinquent: ReadonlyArray<SolanaVoteAccount>
+}
+
+/**
+ * A `getInflationGovernor` result: the yearly inflation starts at `initial`, falls by `taper` each year down to
+ * `terminal`, and gives `foundation` of it to the foundation for `foundationTerm` years.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaInflationGovernor {
+  readonly initial: number
+  readonly terminal: number
+  readonly taper: number
+  readonly foundation: number
+  readonly foundationTerm: number
+}
+
+/**
+ * A `getInflationRate` result: the yearly inflation of `epoch`, `total` split between validators and the foundation.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaInflationRate {
+  readonly total: number
+  readonly validator: number
+  readonly foundation: number
+  readonly epoch: bigint
+}
+
+/**
+ * A `getInflationReward` entry: the staking or voting reward of `epoch` credited at `effectiveSlot`, in lamports, and
+ * the balance after it.
+ *
+ * @since 0.11.0
+ * @category models
+ */
+export interface SolanaInflationReward {
+  readonly epoch: bigint
+  readonly effectiveSlot: bigint
+  readonly amount: bigint
+  readonly postBalance: bigint
+  readonly commission?: number | null
+}
+
+/**
  * The `getTransaction` options.
  *
  * @since 0.1.0
@@ -614,6 +923,208 @@ export class SolanaRpc extends Context.Service<SolanaRpc, {
     readonly preflightCommitment?: SolanaCommitment | undefined
     readonly maxRetries?: number | undefined
   }) => Effect.Effect<SolanaTransactionHash, SolanaRpcError>
+  /**
+   * `getBlock` at `slot`, its transactions as base64 wire transactions, listing `transactionDetails` (`full` by
+   * default) and the rewards unless `rewards` is `false`. A skipped or cleaned-up slot fails `Pruned`, a slot not
+   * produced yet `Lagging`, and a block the node answers `null` for `Pruned`.
+   */
+  readonly getBlock: (options: {
+    readonly slot: bigint
+    readonly commitment: SolanaCommitment
+    readonly transactionDetails?: SolanaTransactionDetails | undefined
+    readonly rewards?: boolean | undefined
+  }) => Effect.Effect<SolanaBlock, SolanaRpcError>
+  /** `getBlockCommitment` of the block at `slot`. */
+  readonly getBlockCommitment: (options: {
+    readonly slot: bigint
+  }) => Effect.Effect<SolanaBlockCommitment, SolanaRpcError>
+  /**
+   * `getBlockProduction` of the validators, or of `identity` only, over the slots from `firstSlot` to `lastSlot` (the
+   * current epoch by default, up to the head when `lastSlot` is left out).
+   */
+  readonly getBlockProduction: (options: {
+    readonly commitment: SolanaCommitment
+    readonly identity?: SolanaAddress | undefined
+    readonly range?: { readonly firstSlot: bigint; readonly lastSlot?: bigint | undefined } | undefined
+  }) => Effect.Effect<SolanaAtSlot<SolanaBlockProduction>, SolanaRpcError>
+  /**
+   * `getBlocks`: the produced slots from `startSlot` to `endSlot` (the head when left out), ascending. The node refuses
+   * a range above 500,000 slots, which fails `Rejected`.
+   */
+  readonly getBlocks: (options: {
+    readonly startSlot: bigint
+    readonly endSlot?: bigint | undefined
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<ReadonlyArray<bigint>, SolanaRpcError>
+  /** `getFirstAvailableBlock`: the lowest slot whose block the node can serve, from its ledger or long-term storage. */
+  readonly getFirstAvailableBlock: Effect.Effect<bigint, SolanaRpcError>
+  /** `minimumLedgerSlot`: the lowest slot the node's own ledger holds. */
+  readonly minimumLedgerSlot: Effect.Effect<bigint, SolanaRpcError>
+  /** `getHighestSnapshotSlot` of the node. A node without a snapshot fails `Rejected`. */
+  readonly getHighestSnapshotSlot: Effect.Effect<SolanaSnapshotSlots, SolanaRpcError>
+  /** `getMaxRetransmitSlot`: the highest slot the node has seen in its retransmit stage. */
+  readonly getMaxRetransmitSlot: Effect.Effect<bigint, SolanaRpcError>
+  /** `getMaxShredInsertSlot`: the highest slot the node has inserted shreds for. */
+  readonly getMaxShredInsertSlot: Effect.Effect<bigint, SolanaRpcError>
+  /** `getSlotLeader`: the identity of the current slot's leader. `minContextSlot` works as in {@link SolanaSignaturesQuery}. */
+  readonly getSlotLeader: (options: {
+    readonly commitment: SolanaCommitment
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<SolanaAddress, SolanaRpcError>
+  /**
+   * `getSlotLeaders`: the leaders of the `limit` slots from `startSlot` on, in order. A `limit` above the node's maximum
+   * of 5,000 fails `Rejected` before any request.
+   */
+  readonly getSlotLeaders: (options: {
+    readonly startSlot: bigint
+    readonly limit: number
+  }) => Effect.Effect<ReadonlyArray<SolanaAddress>, SolanaRpcError>
+  /**
+   * `getLeaderSchedule` of the epoch holding `slot` (the current epoch by default), for every validator or `identity`
+   * only. `null` for an epoch the node has no schedule for.
+   */
+  readonly getLeaderSchedule: (options: {
+    readonly slot?: bigint | undefined
+    readonly commitment: SolanaCommitment
+    readonly identity?: SolanaAddress | undefined
+  }) => Effect.Effect<SolanaLeaderSchedule | null, SolanaRpcError>
+  /** `getRecentPerformanceSamples`: the latest `limit` samples (at most 720, all by default), newest first, one a minute. */
+  readonly getRecentPerformanceSamples: (options?: {
+    readonly limit?: number | undefined
+  }) => Effect.Effect<ReadonlyArray<SolanaPerformanceSample>, SolanaRpcError>
+  /**
+   * `getMultipleAccounts`: the accounts at `addresses` (at most 100), in order, `null` for an address that holds none.
+   * `minContextSlot` works as in {@link SolanaSignaturesQuery}.
+   */
+  readonly getMultipleAccounts: <Encoding extends SolanaAccountEncoding>(options: {
+    readonly addresses: ReadonlyArray<SolanaAddress>
+    readonly commitment: SolanaCommitment
+    readonly encoding: Encoding
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaAccount<Encoding> | null>>, SolanaRpcError>
+  /**
+   * `getProgramAccounts`: the accounts owned by `program` that pass every one of `filters`. Many providers refuse it on
+   * the large programs, or without filters. `minContextSlot` works as in {@link SolanaSignaturesQuery}.
+   */
+  readonly getProgramAccounts: <Encoding extends SolanaAccountEncoding>(options: {
+    readonly program: SolanaAddress
+    readonly commitment: SolanaCommitment
+    readonly encoding: Encoding
+    readonly filters?: ReadonlyArray<SolanaAccountFilter> | undefined
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaProgramAccount<Encoding>>>, SolanaRpcError>
+  /** `getLargestAccounts`: the 20 accounts holding the most lamports, among the circulating or non-circulating ones. */
+  readonly getLargestAccounts: (options: {
+    readonly commitment: SolanaCommitment
+    readonly filter?: "circulating" | "nonCirculating" | undefined
+  }) => Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaAccountBalance>>, SolanaRpcError>
+  /** `getMinimumBalanceForRentExemption`: the lamports an account of `dataLength` bytes needs to be rent exempt. */
+  readonly getMinimumBalanceForRentExemption: (options: {
+    readonly dataLength: number
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<bigint, SolanaRpcError>
+  /** `getTokenAccountBalance` of the token account at `account`. An account that is not one fails `Rejected`. */
+  readonly getTokenAccountBalance: (options: {
+    readonly account: SolanaAddress
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<SolanaAtSlot<SolanaTokenAmount>, SolanaRpcError>
+  /**
+   * `getTokenAccountsByDelegate`: the token accounts approving `delegate`, holding `mint` or owned by the token program
+   * `programId`, like `getTokenAccountsByOwner`.
+   */
+  readonly getTokenAccountsByDelegate: (options: {
+    readonly delegate: SolanaAddress
+    readonly filter: { readonly mint: SolanaAddress } | { readonly programId: SolanaAddress }
+    readonly commitment: SolanaCommitment
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<SolanaTokenAccounts, SolanaRpcError>
+  /** `getTokenLargestAccounts`: the 20 token accounts of `mint` holding the most. */
+  readonly getTokenLargestAccounts: (options: {
+    readonly mint: SolanaAddress
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaTokenAccountBalance>>, SolanaRpcError>
+  /** `getTokenSupply` of `mint`. */
+  readonly getTokenSupply: (options: {
+    readonly mint: SolanaAddress
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<SolanaAtSlot<SolanaTokenAmount>, SolanaRpcError>
+  /**
+   * `getFeeForMessage`: the fee in lamports the network charges for the base64 compiled `message`, `null` once its
+   * blockhash has expired. `minContextSlot` works as in {@link SolanaSignaturesQuery}.
+   */
+  readonly getFeeForMessage: (options: {
+    readonly message: string
+    readonly commitment: SolanaCommitment
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<SolanaAtSlot<bigint | null>, SolanaRpcError>
+  /** `getTransactionCount`: the transactions processed since genesis. */
+  readonly getTransactionCount: (options: {
+    readonly commitment: SolanaCommitment
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<bigint, SolanaRpcError>
+  /** `isBlockhashValid`: whether a transaction signed with `blockhash` can still land. */
+  readonly isBlockhashValid: (options: {
+    readonly blockhash: string
+    readonly commitment: SolanaCommitment
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<SolanaAtSlot<boolean>, SolanaRpcError>
+  /**
+   * `requestAirdrop` of `lamports` to `address`, on a test validator, devnet or testnet, and returns the signature of
+   * the transfer. Mainnet and a faucet out of funds or rate limited fail `Rejected`.
+   */
+  readonly requestAirdrop: (options: {
+    readonly address: SolanaAddress
+    readonly lamports: bigint
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<SolanaTransactionHash, SolanaRpcError>
+  /**
+   * `getHealth`: succeeds when an endpoint is within the health check slot distance of the cluster. An unhealthy
+   * endpoint fails `Unavailable` (`-32005`), so this falls back until one is healthy.
+   */
+  readonly getHealth: Effect.Effect<void, SolanaRpcError>
+  /** `getVersion` of the node software. */
+  readonly getVersion: Effect.Effect<SolanaVersion, SolanaRpcError>
+  /** `getIdentity`: the identity of the answering node. */
+  readonly getIdentity: Effect.Effect<SolanaAddress, SolanaRpcError>
+  /** `getClusterNodes`: the nodes of the cluster, as the answering node sees them through gossip. */
+  readonly getClusterNodes: Effect.Effect<ReadonlyArray<SolanaClusterNode>, SolanaRpcError>
+  /** `getEpochSchedule` of the cluster. */
+  readonly getEpochSchedule: Effect.Effect<SolanaEpochSchedule, SolanaRpcError>
+  /** `getSupply` of SOL. */
+  readonly getSupply: (options: {
+    readonly commitment: SolanaCommitment
+    readonly excludeNonCirculatingAccountsList?: boolean | undefined
+  }) => Effect.Effect<SolanaAtSlot<SolanaSupply>, SolanaRpcError>
+  /**
+   * `getVoteAccounts`, or `votePubkey` only. `delinquentSlotDistance` overrides the node's slot distance for a
+   * delinquent validator, and `keepUnstakedDelinquents` keeps the delinquent ones without stake.
+   */
+  readonly getVoteAccounts: (options: {
+    readonly commitment: SolanaCommitment
+    readonly votePubkey?: SolanaAddress | undefined
+    readonly keepUnstakedDelinquents?: boolean | undefined
+    readonly delinquentSlotDistance?: number | undefined
+  }) => Effect.Effect<SolanaVoteAccounts, SolanaRpcError>
+  /** `getStakeMinimumDelegation`: the smallest stake delegation, in lamports. */
+  readonly getStakeMinimumDelegation: (options: {
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<SolanaAtSlot<bigint>, SolanaRpcError>
+  /** `getInflationGovernor` of the cluster. */
+  readonly getInflationGovernor: (options: {
+    readonly commitment: SolanaCommitment
+  }) => Effect.Effect<SolanaInflationGovernor, SolanaRpcError>
+  /** `getInflationRate` of the current epoch. */
+  readonly getInflationRate: Effect.Effect<SolanaInflationRate, SolanaRpcError>
+  /**
+   * `getInflationReward` of `addresses` for `epoch` (the previous one by default), in order, `null` for an address
+   * without a reward. `minContextSlot` works as in {@link SolanaSignaturesQuery}.
+   */
+  readonly getInflationReward: (options: {
+    readonly addresses: ReadonlyArray<SolanaAddress>
+    readonly commitment: SolanaCommitment
+    readonly epoch?: bigint | undefined
+    readonly minContextSlot?: bigint | undefined
+  }) => Effect.Effect<ReadonlyArray<SolanaInflationReward | null>, SolanaRpcError>
 }>()("@effect-blockchain/solana/SolanaRpc") {}
 
 // JSON-RPC codes from @solana/errors, any other code is `Rejected`
@@ -738,6 +1249,60 @@ export const layer = (options: {
         )
       }
 
+      const flatten = <A>({ context, value }: { readonly context: { readonly slot: bigint }; readonly value: A }) => ({
+        slot: context.slot,
+        value
+      })
+
+      function getMultipleAccounts<Encoding extends SolanaAccountEncoding>(options: {
+        readonly addresses: ReadonlyArray<SolanaAddress>
+        readonly commitment: SolanaCommitment
+        readonly encoding: Encoding
+        readonly minContextSlot?: bigint | undefined
+      }): Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaAccount<Encoding> | null>>, SolanaRpcError>
+      function getMultipleAccounts(
+        { addresses, ...config }: {
+          readonly addresses: ReadonlyArray<SolanaAddress>
+          readonly commitment: SolanaCommitment
+          readonly encoding: SolanaAccountEncoding
+          readonly minContextSlot?: bigint | undefined
+        }
+      ): Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaAccount | null>>, SolanaRpcError> {
+        return rpc.request(RpcMethods.getMultipleAccounts(config.encoding), [addresses, config]).pipe(
+          Effect.map(flatten)
+        )
+      }
+
+      function getProgramAccounts<Encoding extends SolanaAccountEncoding>(options: {
+        readonly program: SolanaAddress
+        readonly commitment: SolanaCommitment
+        readonly encoding: Encoding
+        readonly filters?: ReadonlyArray<SolanaAccountFilter> | undefined
+        readonly minContextSlot?: bigint | undefined
+      }): Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaProgramAccount<Encoding>>>, SolanaRpcError>
+      function getProgramAccounts(
+        { program, ...config }: {
+          readonly program: SolanaAddress
+          readonly commitment: SolanaCommitment
+          readonly encoding: SolanaAccountEncoding
+          readonly filters?: ReadonlyArray<SolanaAccountFilter> | undefined
+          readonly minContextSlot?: bigint | undefined
+        }
+      ): Effect.Effect<SolanaAtSlot<ReadonlyArray<SolanaProgramAccount>>, SolanaRpcError> {
+        return rpc.request(RpcMethods.getProgramAccounts(config.encoding), [program, { ...config, withContext: true }])
+          .pipe(Effect.map(flatten))
+      }
+
+      const tooMany = (method: string, limit: number, max: number) =>
+        Effect.fail(
+          new SolanaRpcError({
+            reason: new JsonRpc.Rejected(),
+            method,
+            endpoint: "none",
+            cause: new Error(`limit ${limit} is above the maximum of ${max}`)
+          })
+        )
+
       return SolanaRpc.of({
         network,
         getGenesisHash: rpc.withFallback(rpc.checkNetwork),
@@ -747,14 +1312,7 @@ export const layer = (options: {
         getBlockTime: ({ slot }) => rpc.request(RpcMethods.getBlockTime, [slot]),
         getBlocksWithLimit: ({ commitment, limit, startSlot }) =>
           limit > RpcMethods.maxBlocksLimit
-            ? Effect.fail(
-              new SolanaRpcError({
-                reason: new JsonRpc.Rejected(),
-                method: RpcMethods.getBlocksWithLimit.name,
-                endpoint: "none",
-                cause: new Error(`limit ${limit} is above the maximum of ${RpcMethods.maxBlocksLimit}`)
-              })
-            )
+            ? tooMany(RpcMethods.getBlocksWithLimit.name, limit, RpcMethods.maxBlocksLimit)
             : rpc.request(RpcMethods.getBlocksWithLimit, [startSlot, limit, { commitment }]),
         getTokenAccountsByOwner: ({ filter, owner, ...config }) =>
           rpc.request(RpcMethods.getTokenAccountsByOwner, [owner, filter, {
@@ -786,7 +1344,92 @@ export const layer = (options: {
         getRecentPrioritizationFees: ({ addresses }) =>
           rpc.request(RpcMethods.getRecentPrioritizationFees, [addresses]),
         sendTransaction: ({ transaction, ...config }) =>
-          rpc.request(RpcMethods.sendTransaction, [transaction, { encoding: "base64", ...config }])
+          rpc.request(RpcMethods.sendTransaction, [transaction, { encoding: "base64", ...config }]),
+        getBlock: ({ commitment, rewards = true, slot, transactionDetails = "full" }) =>
+          rpc.withFallback((endpoint) =>
+            rpc.call(endpoint, RpcMethods.getBlock, [slot, {
+              commitment,
+              encoding: "base64",
+              transactionDetails,
+              rewards,
+              maxSupportedTransactionVersion: RpcMethods.maxSupportedTransactionVersion
+            }]).pipe(
+              Effect.flatMap((block) =>
+                block === null
+                  ? Effect.fail(
+                    rpc.fail(
+                      endpoint,
+                      RpcMethods.getBlock.name,
+                      new JsonRpc.Pruned(),
+                      new Error(`block ${slot} not found`)
+                    )
+                  )
+                  : Effect.succeed(block)
+              )
+            )
+          ),
+        getBlockCommitment: ({ slot }) => rpc.request(RpcMethods.getBlockCommitment, [slot]),
+        getBlockProduction: (config) => rpc.request(RpcMethods.getBlockProduction, [config]).pipe(Effect.map(flatten)),
+        getBlocks: ({ commitment, endSlot, startSlot }) =>
+          rpc.request(
+            RpcMethods.getBlocks,
+            endSlot === undefined ? [startSlot, { commitment }] : [startSlot, endSlot, { commitment }]
+          ),
+        getFirstAvailableBlock: rpc.request(RpcMethods.getFirstAvailableBlock, []),
+        minimumLedgerSlot: rpc.request(RpcMethods.minimumLedgerSlot, []),
+        getHighestSnapshotSlot: rpc.request(RpcMethods.getHighestSnapshotSlot, []),
+        getMaxRetransmitSlot: rpc.request(RpcMethods.getMaxRetransmitSlot, []),
+        getMaxShredInsertSlot: rpc.request(RpcMethods.getMaxShredInsertSlot, []),
+        getSlotLeader: (config) => rpc.request(RpcMethods.getSlotLeader, [config]),
+        getSlotLeaders: ({ limit, startSlot }) =>
+          limit > RpcMethods.maxSlotLeadersLimit
+            ? tooMany(RpcMethods.getSlotLeaders.name, limit, RpcMethods.maxSlotLeadersLimit)
+            : rpc.request(RpcMethods.getSlotLeaders, [startSlot, limit]),
+        getLeaderSchedule: ({ slot, ...config }) => rpc.request(RpcMethods.getLeaderSchedule, [slot ?? null, config]),
+        getRecentPerformanceSamples: (options) =>
+          rpc.request(RpcMethods.getRecentPerformanceSamples, options?.limit === undefined ? [] : [options.limit]),
+        getMultipleAccounts,
+        getProgramAccounts,
+        getLargestAccounts: (config) => rpc.request(RpcMethods.getLargestAccounts, [config]).pipe(Effect.map(flatten)),
+        getMinimumBalanceForRentExemption: ({ commitment, dataLength }) =>
+          rpc.request(RpcMethods.getMinimumBalanceForRentExemption, [dataLength, { commitment }]),
+        getTokenAccountBalance: ({ account, commitment }) =>
+          rpc.request(RpcMethods.getTokenAccountBalance, [account, { commitment }]).pipe(Effect.map(flatten)),
+        getTokenAccountsByDelegate: ({ delegate, filter, ...config }) =>
+          rpc.request(RpcMethods.getTokenAccountsByDelegate, [delegate, filter, {
+            ...config,
+            encoding: "base64",
+            dataSlice: { offset: 0, length: 0 }
+          }]).pipe(Effect.map(flatten)),
+        getTokenLargestAccounts: ({ commitment, mint }) =>
+          rpc.request(RpcMethods.getTokenLargestAccounts, [mint, { commitment }]).pipe(Effect.map(flatten)),
+        getTokenSupply: ({ commitment, mint }) =>
+          rpc.request(RpcMethods.getTokenSupply, [mint, { commitment }]).pipe(Effect.map(flatten)),
+        getFeeForMessage: ({ message, ...config }) =>
+          rpc.request(RpcMethods.getFeeForMessage, [message, config]).pipe(Effect.map(flatten)),
+        getTransactionCount: (config) => rpc.request(RpcMethods.getTransactionCount, [config]),
+        isBlockhashValid: ({ blockhash, ...config }) =>
+          rpc.request(RpcMethods.isBlockhashValid, [blockhash, config]).pipe(Effect.map(flatten)),
+        requestAirdrop: ({ address, commitment, lamports }) =>
+          rpc.request(RpcMethods.requestAirdrop, [address, lamports, { commitment }]),
+        getHealth: Effect.asVoid(rpc.request(RpcMethods.getHealth, [])),
+        getVersion: rpc.request(RpcMethods.getVersion, []).pipe(
+          Effect.map((version) => ({
+            solanaCore: version["solana-core"],
+            featureSet: version["feature-set"] ?? null
+          }))
+        ),
+        getIdentity: rpc.request(RpcMethods.getIdentity, []).pipe(Effect.map(({ identity }) => identity)),
+        getClusterNodes: rpc.request(RpcMethods.getClusterNodes, []),
+        getEpochSchedule: rpc.request(RpcMethods.getEpochSchedule, []),
+        getSupply: (config) => rpc.request(RpcMethods.getSupply, [config]).pipe(Effect.map(flatten)),
+        getVoteAccounts: (config) => rpc.request(RpcMethods.getVoteAccounts, [config]),
+        getStakeMinimumDelegation: ({ commitment }) =>
+          rpc.request(RpcMethods.getStakeMinimumDelegation, [{ commitment }]).pipe(Effect.map(flatten)),
+        getInflationGovernor: ({ commitment }) => rpc.request(RpcMethods.getInflationGovernor, [{ commitment }]),
+        getInflationRate: rpc.request(RpcMethods.getInflationRate, []),
+        getInflationReward: ({ addresses, ...config }) =>
+          rpc.request(RpcMethods.getInflationReward, [addresses, config])
       })
     })
   )

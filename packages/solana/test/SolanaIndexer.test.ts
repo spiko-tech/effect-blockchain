@@ -21,6 +21,46 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 
+// the `SolanaRpc` members these tests never call
+const unused = {
+  getFirstAvailableBlock: Effect.die("unused"),
+  minimumLedgerSlot: Effect.die("unused"),
+  getHighestSnapshotSlot: Effect.die("unused"),
+  getMaxRetransmitSlot: Effect.die("unused"),
+  getMaxShredInsertSlot: Effect.die("unused"),
+  getHealth: Effect.die("unused"),
+  getVersion: Effect.die("unused"),
+  getIdentity: Effect.die("unused"),
+  getClusterNodes: Effect.die("unused"),
+  getEpochSchedule: Effect.die("unused"),
+  getInflationRate: Effect.die("unused"),
+  getBlock: () => Effect.die("unused"),
+  getBlockCommitment: () => Effect.die("unused"),
+  getBlockProduction: () => Effect.die("unused"),
+  getBlocks: () => Effect.die("unused"),
+  getSlotLeader: () => Effect.die("unused"),
+  getSlotLeaders: () => Effect.die("unused"),
+  getLeaderSchedule: () => Effect.die("unused"),
+  getRecentPerformanceSamples: () => Effect.die("unused"),
+  getMultipleAccounts: () => Effect.die("unused"),
+  getProgramAccounts: () => Effect.die("unused"),
+  getLargestAccounts: () => Effect.die("unused"),
+  getMinimumBalanceForRentExemption: () => Effect.die("unused"),
+  getTokenAccountBalance: () => Effect.die("unused"),
+  getTokenAccountsByDelegate: () => Effect.die("unused"),
+  getTokenLargestAccounts: () => Effect.die("unused"),
+  getTokenSupply: () => Effect.die("unused"),
+  getFeeForMessage: () => Effect.die("unused"),
+  getTransactionCount: () => Effect.die("unused"),
+  isBlockhashValid: () => Effect.die("unused"),
+  requestAirdrop: () => Effect.die("unused"),
+  getSupply: () => Effect.die("unused"),
+  getVoteAccounts: () => Effect.die("unused"),
+  getStakeMinimumDelegation: () => Effect.die("unused"),
+  getInflationGovernor: () => Effect.die("unused"),
+  getInflationReward: () => Effect.die("unused")
+}
+
 const fixtures = new URL("fixtures/", import.meta.url)
 
 const Entry = Schema.Struct({
@@ -392,6 +432,7 @@ const fakeRpc = (head: bigint, failAt: ReadonlyMap<number, JsonRpc.Reason> = new
     SolanaRpc.SolanaRpc,
     SolanaRpc.SolanaRpc.of({
       network: "Solana",
+      ...unused,
       getGenesisHash: Effect.die("unused"),
       getSlot: () => call("getSlot", () => state.head),
       getBlockHeight: () => Effect.die("unused"),

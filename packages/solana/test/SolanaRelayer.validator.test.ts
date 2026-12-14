@@ -1,9 +1,8 @@
-import { type SolanaAddress, SYSTEM_PROGRAM_ADDRESS } from "@effect-blockchain/solana/SolanaAddress"
+import { SolanaAddress, SYSTEM_PROGRAM_ADDRESS } from "@effect-blockchain/solana/SolanaAddress"
 import { SolanaGenesisHash } from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import * as SolanaSigner from "@effect-blockchain/solana/SolanaSigner"
-import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
 import { describe, expect, it } from "@effect/vitest"
 import {
   createKeyPairFromPrivateKeyBytes,
@@ -25,7 +24,7 @@ const url = process.env.SOLANA_TEST_VALIDATOR_RPC_URL ?? ""
 const SOL = BigInt(1_000_000_000)
 const Reply = Schema.Struct({ result: Schema.String })
 
-// the calls outside `SolanaRpc`: the validator's own `requestAirdrop`, and its genesis hash before the layer exists
+// the genesis hash, read before the layer exists
 const call = (method: string, params: ReadonlyArray<Schema.Json>) =>
   Effect.promise(() =>
     fetch(url, {
@@ -60,7 +59,7 @@ const generate = Effect.promise(async () => {
 const funded = Effect.gen(function*() {
   const rpc = yield* SolanaRpc.SolanaRpc
   const signer = yield* generate
-  const airdrop = SolanaTransactionHash.make(yield* call("requestAirdrop", [signer.address, Number(SOL)]))
+  const airdrop = yield* rpc.requestAirdrop({ address: signer.address, lamports: SOL, commitment: "confirmed" })
   // Agave refuses a config without `searchTransactionHistory`: left out here, it is sent as `false`
   yield* rpc.getSignatureStatuses({ signatures: [airdrop] }).pipe(
     Effect.repeat({
@@ -84,6 +83,81 @@ const transfer = (from: SolanaAddress, to: SolanaAddress, lamports: bigint): Sol
 }
 
 describe.skipIf(url === "")("SolanaRelayer on solana-test-validator", { timeout: 120_000 }, () => {
+  it.live("reads the standard methods around a confirmed transfer", () =>
+    Effect.gen(function*() {
+      const relayer = yield* SolanaRelayer.SolanaRelayer
+      const rpc = yield* SolanaRpc.SolanaRpc
+      const payer = yield* funded
+      const other = yield* generate
+      const sent = yield* relayer.sign({
+        signer: payer,
+        instructions: [transfer(payer.address, other.address, SOL / BigInt(10))]
+      })
+      // the compiled message follows the signature count (one byte below 128) and the signatures
+      const wire = Buffer.from(sent.signed, "base64")
+      const message = wire.subarray(1 + 64 * wire[0]!).toString("base64")
+      const fee = yield* rpc.getFeeForMessage({ message, commitment: "confirmed" })
+      // the base fee of one signature, plus the priority fee the relayer sets
+      expect((fee.value ?? BigInt(0)) >= BigInt(5000)).toBe(true)
+      yield* relayer.broadcast(sent)
+      yield* relayer.awaitConfirmation({ ...sent, poll })
+      const { slot } = yield* rpc.getTransaction({ signature: sent.hash, commitment: "finalized" })
+
+      const block = yield* rpc.getBlock({ slot, commitment: "finalized" })
+      expect(block.parentSlot < slot).toBe(true)
+      expect(block.transactions?.some(({ transaction }) => transaction === sent.signed)).toBe(true)
+      const signatures = yield* rpc.getBlock({ slot, commitment: "finalized", transactionDetails: "signatures" })
+      expect(signatures.signatures).toContain(sent.hash)
+      expect(signatures.transactions).toBeUndefined()
+      expect(yield* rpc.getBlocks({ startSlot: slot, endSlot: slot, commitment: "finalized" })).toStrictEqual([slot])
+      expect((yield* rpc.getBlockCommitment({ slot })).totalStake > BigInt(0)).toBe(true)
+      const production = yield* rpc.getBlockProduction({ commitment: "finalized" })
+      expect(Object.keys(production.value.byIdentity)).toStrictEqual([yield* rpc.getIdentity])
+      expect((yield* rpc.getFirstAvailableBlock) <= slot).toBe(true)
+      expect((yield* rpc.minimumLedgerSlot) <= slot).toBe(true)
+      expect((yield* rpc.getMaxRetransmitSlot) >= BigInt(0)).toBe(true)
+      expect((yield* rpc.getMaxShredInsertSlot) >= BigInt(0)).toBe(true)
+      const leaders = yield* rpc.getSlotLeaders({ startSlot: slot, limit: 2 })
+      expect(leaders).toStrictEqual([yield* rpc.getIdentity, yield* rpc.getIdentity])
+      expect(yield* rpc.getSlotLeader({ commitment: "finalized" })).toBe(leaders[0])
+      const schedule = yield* rpc.getLeaderSchedule({ commitment: "finalized" })
+      expect(Object.keys(schedule ?? {})).toStrictEqual([leaders[0]])
+      // the node records a sample a minute: a validator started less than a minute ago has none
+      expect((yield* rpc.getRecentPerformanceSamples({ limit: 1 })).length <= 1).toBe(true)
+
+      const accounts = yield* rpc.getMultipleAccounts({
+        addresses: [other.address, (yield* generate).address],
+        encoding: "base64",
+        commitment: "finalized"
+      })
+      expect(accounts.value).toMatchObject([{ owner: SYSTEM_PROGRAM_ADDRESS, lamports: SOL / BigInt(10) }, null])
+      const minimum = yield* rpc.getMinimumBalanceForRentExemption({ dataLength: 0, commitment: "finalized" })
+      expect(minimum > BigInt(0)).toBe(true)
+      const largest = yield* rpc.getLargestAccounts({ commitment: "finalized" })
+      expect(largest.value.length > 0).toBe(true)
+      const delegated = yield* rpc.getTokenAccountsByDelegate({
+        delegate: payer.address,
+        filter: { programId: SolanaAddress.make("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA") },
+        commitment: "finalized"
+      })
+      expect(delegated.value).toStrictEqual([])
+      expect((yield* rpc.getTransactionCount({ commitment: "finalized" })) > BigInt(0)).toBe(true)
+      const latest = yield* rpc.getLatestBlockhash({ commitment: "finalized" })
+      expect((yield* rpc.isBlockhashValid({ ...latest, commitment: "finalized" })).value).toBe(true)
+
+      yield* rpc.getHealth
+      expect((yield* rpc.getVersion).solanaCore).toMatch(/^\d+\.\d+\.\d+/)
+      expect((yield* rpc.getClusterNodes).map(({ pubkey }) => pubkey)).toStrictEqual([leaders[0]])
+      expect((yield* rpc.getEpochSchedule).slotsPerEpoch > BigInt(0)).toBe(true)
+      const supply = yield* rpc.getSupply({ commitment: "finalized", excludeNonCirculatingAccountsList: true })
+      expect(supply.value.total >= supply.value.circulating).toBe(true)
+      const votes = yield* rpc.getVoteAccounts({ commitment: "finalized" })
+      expect(votes.current.map(({ nodePubkey }) => nodePubkey)).toStrictEqual([leaders[0]])
+      expect((yield* rpc.getStakeMinimumDelegation({ commitment: "finalized" })).value >= BigInt(0)).toBe(true)
+      expect((yield* rpc.getInflationGovernor({ commitment: "finalized" })).initial > 0).toBe(true)
+      expect((yield* rpc.getInflationRate).total >= 0).toBe(true)
+    }).pipe(Effect.provide(layer)))
+
   it.live("signs, broadcasts and confirms a transfer, then one with a second signer", () =>
     Effect.gen(function*() {
       const relayer = yield* SolanaRelayer.SolanaRelayer
