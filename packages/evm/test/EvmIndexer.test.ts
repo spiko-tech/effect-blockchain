@@ -102,6 +102,33 @@ const lastConfirmedBlock = Effect.gen(function*() {
 
 type FetchOptions = { readonly retry?: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined }
 
+// the members of EvmRpc these tests never call
+const unused = {
+  getBlockByHash: () => Effect.die("unused"),
+  getBlockTransactionCountByHash: () => Effect.die("unused"),
+  getBlockTransactionCountByNumber: () => Effect.die("unused"),
+  getTransactionByBlockHashAndIndex: () => Effect.die("unused"),
+  getTransactionByBlockNumberAndIndex: () => Effect.die("unused"),
+  getStorageAt: () => Effect.die("unused"),
+  getProof: () => Effect.die("unused"),
+  gasPrice: Effect.die("unused"),
+  maxPriorityFeePerGas: Effect.die("unused"),
+  blobBaseFee: Effect.die("unused"),
+  createAccessList: () => Effect.die("unused"),
+  simulateV1: () => Effect.die("unused"),
+  syncing: Effect.die("unused"),
+  version: Effect.die("unused"),
+  listening: Effect.die("unused"),
+  peerCount: Effect.die("unused"),
+  clientVersion: Effect.die("unused"),
+  sha3: () => Effect.die("unused"),
+  getRawBlock: () => Effect.die("unused"),
+  getRawHeader: () => Effect.die("unused"),
+  getRawReceipts: () => Effect.die("unused"),
+  getRawTransaction: () => Effect.die("unused"),
+  getBadBlocks: Effect.die("unused")
+}
+
 describe("EvmIndexer", () => {
   for (const provider of ["alchemy", "infura"]) {
     // the recorded request covers the whole pinned range: the default maxBlockRange sends it as one chunk
@@ -239,6 +266,7 @@ const fakeRpc = (
     EvmRpc.EvmRpc,
     EvmRpc.EvmRpc.of({
       network: "Ethereum",
+      ...unused,
       chainId: Effect.die("unused"),
       getBlockByNumber: () => Effect.die("unused"),
       getBlockReceipts: () => Effect.die("unused"),

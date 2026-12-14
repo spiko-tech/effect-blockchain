@@ -814,6 +814,229 @@ describe("EvmRpc traces", () => {
   })
 })
 
+describe("EvmRpc standard methods", () => {
+  const HASH = EvmHexData.make("0x" + "ab".repeat(32))
+  const TX = EvmTransactionHash.make("0x" + "cd".repeat(32))
+  const rawTransaction = {
+    hash: TX,
+    from: TOKEN,
+    to: OTHER,
+    nonce: "0x1",
+    value: "0x0",
+    input: "0x",
+    gas: "0x5208",
+    blockNumber: "0xa",
+    blockHash: HASH,
+    transactionIndex: "0x0"
+  }
+  const rawBlock = { number: "0xa", hash: HASH, parentHash: HASH, timestamp: "0x64", transactions: [TX] }
+
+  // one endpoint at head 20 answering `replies`, recording the params of each method
+  const recording = (replies: Record<string, Schema.Json>) => {
+    const params: Record<string, Array<ReadonlyArray<Schema.Json>>> = {}
+    const node: Node = { eth_blockNumber: head(20) }
+    for (const [method, result] of Object.entries(replies)) {
+      node[method] = (p) => {
+        ;(params[method] ??= []).push(p)
+        return { result }
+      }
+    }
+    return { params, ...setup({ a: node }) }
+  }
+
+  it.effect("reads the node, fee and network methods", () => {
+    const { params, run } = recording({
+      eth_gasPrice: "0x3b9aca00",
+      eth_maxPriorityFeePerGas: "0x1",
+      eth_blobBaseFee: "0x2",
+      eth_syncing: { startingBlock: "0x1", currentBlock: "0x2", highestBlock: "0x3", healedBytecodes: "0x0" },
+      net_version: "1",
+      net_listening: true,
+      net_peerCount: "0x19",
+      web3_clientVersion: "Geth/v1.16.0",
+      web3_sha3: HASH
+    })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.gasPrice).toBe(BigInt(1000000000))
+        expect(yield* rpc.maxPriorityFeePerGas).toBe(BigInt(1))
+        expect(yield* rpc.blobBaseFee).toBe(BigInt(2))
+        expect(yield* rpc.syncing).toStrictEqual({
+          startingBlock: BigInt(1),
+          currentBlock: BigInt(2),
+          highestBlock: BigInt(3)
+        })
+        expect(yield* rpc.version).toBe("1")
+        expect(yield* rpc.listening).toBe(true)
+        expect(yield* rpc.peerCount).toBe(25)
+        expect(yield* rpc.clientVersion).toBe("Geth/v1.16.0")
+        expect(yield* rpc.sha3({ data: EvmHexData.make("0x68656c6c6f") })).toBe(HASH)
+        expect(params.eth_gasPrice).toStrictEqual([[]])
+        expect(params.web3_sha3).toStrictEqual([["0x68656c6c6f"]])
+      })
+    )
+  })
+
+  it.effect("reads a synced node's status as false", () =>
+    recording({ eth_syncing: false }).run((rpc) => rpc.syncing).pipe(
+      Effect.map((status) => expect(status).toBe(false))
+    ))
+
+  it.effect("reads a block, its transaction count and a transaction by hash and index", () => {
+    const { params, run } = recording({
+      eth_getBlockByHash: rawBlock,
+      eth_getBlockTransactionCountByHash: "0x1",
+      eth_getBlockTransactionCountByNumber: "0x2",
+      eth_getTransactionByBlockHashAndIndex: rawTransaction,
+      eth_getTransactionByBlockNumberAndIndex: null
+    })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.getBlockByHash({ blockHash: HASH })).toMatchObject({ number: BigInt(10), hash: HASH })
+        expect(yield* rpc.getBlockTransactionCountByHash({ blockHash: HASH })).toBe(1)
+        expect(yield* rpc.getBlockTransactionCountByNumber({ blockNumber: BigInt(10) })).toBe(2)
+        expect(yield* rpc.getBlockTransactionCountByNumber({ blockTag: "finalized" })).toBe(2)
+        expect(yield* rpc.getTransactionByBlockHashAndIndex({ blockHash: HASH, index: 0 })).toMatchObject({
+          hash: TX,
+          nonce: BigInt(1)
+        })
+        expect(yield* rpc.getTransactionByBlockNumberAndIndex({ blockNumber: BigInt(10), index: 3 })).toBeNull()
+        expect(params).toMatchObject({
+          eth_getBlockByHash: [[HASH, false]],
+          eth_getBlockTransactionCountByNumber: [["0xa"], ["finalized"]],
+          eth_getTransactionByBlockHashAndIndex: [[HASH, "0x0"]],
+          eth_getTransactionByBlockNumberAndIndex: [["0xa", "0x3"]]
+        })
+      })
+    )
+  })
+
+  it.effect("fails a block count Lagging on an unknown block and above the head", () =>
+    Effect.gen(function*() {
+      const { run } = recording({ eth_getBlockTransactionCountByNumber: null })
+      const unknown = yield* run((rpc) =>
+        Effect.flip(rpc.getBlockTransactionCountByNumber({ blockNumber: BigInt(10) }))
+      )
+      expect(unknown).toMatchObject({ reason: { _tag: "Lagging" } })
+      const ahead = yield* run((rpc) => Effect.flip(rpc.getBlockTransactionCountByNumber({ blockNumber: BigInt(21) })))
+      expect(ahead).toMatchObject({ reason: { _tag: "Lagging", head: BigInt(20), toBlock: BigInt(21) } })
+    }))
+
+  it.effect("sends a block by number, tag or EIP-1898 hash to the state reads", () => {
+    const { params, run } = recording({
+      eth_getStorageAt: "0x" + "00".repeat(31) + "2a",
+      eth_getProof: {
+        address: TOKEN,
+        accountProof: ["0xf8"],
+        balance: "0x64",
+        codeHash: HASH,
+        nonce: "0x1",
+        storageHash: HASH,
+        storageProof: [{ key: "0x0", value: "0x2a", proof: ["0xe2"] }]
+      }
+    })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.getStorageAt({ address: TOKEN, slot: BigInt(0), blockNumber: BigInt(10) })).toBe(
+          "0x" + "00".repeat(31) + "2a"
+        )
+        yield* rpc.getStorageAt({ address: TOKEN, slot: BigInt(1), blockHash: HASH })
+        expect(yield* rpc.getProof({ address: TOKEN, storageKeys: [BigInt(0)], blockTag: "safe" })).toStrictEqual({
+          address: TOKEN,
+          accountProof: ["0xf8"],
+          balance: BigInt(100),
+          codeHash: HASH,
+          nonce: BigInt(1),
+          storageHash: HASH,
+          storageProof: [{ key: BigInt(0), value: BigInt(42), proof: ["0xe2"] }]
+        })
+        expect(params).toStrictEqual({
+          eth_getStorageAt: [[TOKEN, "0x0000000000000000000000000000000000000000000000000000000000000000", "0xa"], [
+            TOKEN,
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+            { blockHash: HASH }
+          ]],
+          eth_getProof: [[TOKEN, ["0x0000000000000000000000000000000000000000000000000000000000000000"], "safe"]]
+        })
+      })
+    )
+  })
+
+  it.effect("creates an access list and simulates calls, sending only the fields set", () => {
+    const simulated = [{
+      ...rawBlock,
+      calls: [{ status: "0x1", returnData: "0x", gasUsed: "0x5208", logs: [rawLog()] }, {
+        status: "0x0",
+        returnData: "0x",
+        gasUsed: "0x6000",
+        logs: [],
+        error: { code: 3, message: "execution reverted", data: "0x08c379a0" }
+      }]
+    }]
+    const { params, run } = recording({
+      eth_createAccessList: { accessList: [{ address: TOKEN, storageKeys: [HASH] }], gasUsed: "0x6000" },
+      eth_simulateV1: simulated
+    })
+    const call = { from: TOKEN, to: OTHER, data: EvmHexData.make("0xab"), maxFeePerGas: BigInt(2) }
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.createAccessList({ call, blockTag: "latest" })).toStrictEqual({
+          accessList: [{ address: TOKEN, storageKeys: [HASH] }],
+          gasUsed: BigInt(0x6000)
+        })
+        const blocks = yield* rpc.simulateV1({
+          blockStateCalls: [{ calls: [call, { to: TOKEN }], stateOverrides: { [TOKEN]: { balance: "0x1" } } }],
+          traceTransfers: true,
+          blockTag: "latest"
+        })
+        expect(blocks).toMatchObject([{
+          number: BigInt(10),
+          calls: [{ status: 1, gasUsed: BigInt(21000), logs: [{ address: TOKEN }] }, {
+            status: 0,
+            error: { code: 3, message: "execution reverted" }
+          }]
+        }])
+        expect(params).toStrictEqual({
+          eth_createAccessList: [[{ from: TOKEN, to: OTHER, maxFeePerGas: "0x2", data: "0xab" }, "latest"]],
+          eth_simulateV1: [[{
+            blockStateCalls: [{
+              stateOverrides: { [TOKEN]: { balance: "0x1" } },
+              calls: [{ from: TOKEN, to: OTHER, maxFeePerGas: "0x2", data: "0xab" }, { to: TOKEN }]
+            }],
+            traceTransfers: true
+          }, "latest"]]
+        })
+      })
+    )
+  })
+
+  it.effect("reads the raw encodings and the bad blocks of the debug namespace", () => {
+    const { params, run } = recording({
+      debug_getRawBlock: "0xf9",
+      debug_getRawHeader: "0xf8",
+      debug_getRawReceipts: ["0x02f9"],
+      debug_getRawTransaction: "0x02f8",
+      debug_getBadBlocks: [{ hash: HASH, rlp: "0xf9", block: { number: "0xa" } }]
+    })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.getRawBlock({ blockNumber: BigInt(10) })).toBe("0xf9")
+        expect(yield* rpc.getRawHeader({ blockHash: HASH })).toBe("0xf8")
+        expect(yield* rpc.getRawReceipts({ blockTag: "latest" })).toStrictEqual(["0x02f9"])
+        expect(yield* rpc.getRawTransaction({ hash: TX })).toBe("0x02f8")
+        expect(yield* rpc.getBadBlocks).toStrictEqual([{ hash: HASH, rlp: "0xf9", block: { number: "0xa" } }])
+        // the debug namespace takes a block hash as a plain string
+        expect(params).toMatchObject({
+          debug_getRawBlock: [["0xa"]],
+          debug_getRawHeader: [[HASH]],
+          debug_getRawReceipts: [["latest"]],
+          debug_getRawTransaction: [[TX]]
+        })
+      })
+    )
+  })
+})
+
 describe("layerConfig", () => {
   const endpoints = Config.all([Config.all({ name: Config.succeed("a"), url: Config.Redacted("ETHEREUM_RPC_URL") })])
   const run = (env: Record<string, string>) => {

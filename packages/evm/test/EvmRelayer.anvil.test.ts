@@ -53,6 +53,38 @@ describe.skipIf(url === "")("EvmRelayer on Anvil", { concurrent: false }, () => 
       const receipt = yield* rpc.getTransactionReceipt({ hash })
       expect(receipt).not.toBeNull()
       expect(status).toStrictEqual({ _tag: "Confirmed", block: receipt?.blockNumber })
+      if (receipt !== null) {
+        // the standard reads around the transfer
+        const { blockHash, blockNumber, transactionIndex } = receipt
+        expect(yield* rpc.getBlockByHash({ blockHash })).toMatchObject({ number: blockNumber, hash: blockHash })
+        const count = yield* rpc.getBlockTransactionCountByNumber({ blockNumber })
+        expect(yield* rpc.getBlockTransactionCountByHash({ blockHash })).toBe(count)
+        expect(yield* rpc.getTransactionByBlockHashAndIndex({ blockHash, index: transactionIndex })).toMatchObject({
+          hash
+        })
+        expect(yield* rpc.getTransactionByBlockNumberAndIndex({ blockNumber, index: transactionIndex })).toMatchObject(
+          { hash }
+        )
+        expect(yield* rpc.getStorageAt({ address: TO, slot: BigInt(0), blockHash })).toBe("0x" + "00".repeat(32))
+        const proof = yield* rpc.getProof({ address: TO, storageKeys: [BigInt(0)], blockNumber })
+        expect(proof.balance).toBe(yield* rpc.getBalance({ address: TO, blockNumber }))
+        expect((yield* rpc.gasPrice) > BigInt(0)).toBe(true)
+        expect(yield* rpc.maxPriorityFeePerGas).toBeTypeOf("bigint")
+        expect(yield* rpc.blobBaseFee).toBeTypeOf("bigint")
+        const access = yield* rpc.createAccessList({ call: { from: signer.address, to: TO }, blockTag: "latest" })
+        expect(access.gasUsed > BigInt(0)).toBe(true)
+        const [simulated] = yield* rpc.simulateV1({
+          blockStateCalls: [{ calls: [{ from: signer.address, to: TO, value: BigInt(1) }] }],
+          blockTag: "latest"
+        })
+        expect(simulated?.calls).toMatchObject([{ status: 1 }])
+        expect(yield* rpc.syncing).toBe(false)
+        expect(yield* rpc.version).toBe("31337")
+        expect(yield* rpc.clientVersion).toMatch(/anvil/i)
+        expect(yield* rpc.sha3({ data: EvmHexData.make("0x") })).toBe(
+          "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        )
+      }
       // the transaction is in a block: Anvil answers `nonce too low` to its second copy
       expect(yield* relayer.broadcast({ signed })).toBe(hash)
     }).pipe(Effect.provide(layer)))
