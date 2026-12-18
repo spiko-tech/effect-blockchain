@@ -1,5 +1,17 @@
 # @effect-blockchain/stellar
 
+## 0.12.0
+
+### Minor Changes
+
+- [#150](https://github.com/spiko-tech/effect-blockchain/pull/150) [`83e4b1f`](https://github.com/spiko-tech/effect-blockchain/commit/83e4b1fcdb318832e56c6765906391b8452dfaed) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `StellarRpc` covers every Stellar RPC method with `getTransactions` and `getVersionInfo`. `getTransactions` reads one page of the transactions applied from `startLedger` on, or after a cursor pinned to the endpoint that issued it, like `getLedgers`. `getVersionInfo` reads the version of the answering endpoint. A stub of the `StellarRpc` service needs both members.
+
+### Patch Changes
+
+- [#148](https://github.com/spiko-tech/effect-blockchain/pull/148) [`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - The JSON-RPC engine holds the call policies every chain repeated: a call with fallback, a call only answered by an endpoint whose head reached a block, a call pinned to the endpoint of its cursor, and the head of an endpoint. The four chain RPC layers use them. No public API or behavior changes.
+- Updated dependencies [[`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a)]:
+  - @effect-blockchain/core@0.3.1
+
 ## 0.11.0
 
 ### Minor Changes

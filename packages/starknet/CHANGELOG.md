@@ -1,5 +1,19 @@
 # @effect-blockchain/starknet
 
+## 0.9.0
+
+### Minor Changes
+
+- [#151](https://github.com/spiko-tech/effect-blockchain/pull/151) [`1f1a889`](https://github.com/spiko-tech/effect-blockchain/commit/1f1a889a442a30f067f2c16e7c9938c21c1d1560) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `StarknetRpc` covers every method of the Starknet JSON-RPC spec v0.10 read, trace and write APIs. New methods: `specVersion`, `blockHashAndNumber`, `syncing`, `getBlockWithTxs`, `getBlockWithReceipts`, `getBlockTransactionCount`, `getStateUpdate`, `getStorageAt`, `getTransactionByHash`, `getTransactionByBlockIdAndIndex`, `getClass`, `getClassAt`, `getStorageProof`, `getMessagesStatus`, `estimateMessageFee`, `traceTransaction`, `traceBlockTransactions`, `simulateTransactions` and `addDeclareTransaction`, with the `StarknetDeclareTransaction` model.
+  
+  Each new read takes a `StarknetBlockId`: a `blockNumber`, only asked to an endpoint whose head has reached it, a `blockHash` or a `blockTag`. `StarknetBlockTag` adds `l1_accepted`. Contract classes, traces and storage proofs are returned as JSON objects under their JSON-RPC names. A stub of the `StarknetRpc` service needs the new members.
+
+### Patch Changes
+
+- [#148](https://github.com/spiko-tech/effect-blockchain/pull/148) [`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - The JSON-RPC engine holds the call policies every chain repeated: a call with fallback, a call only answered by an endpoint whose head reached a block, a call pinned to the endpoint of its cursor, and the head of an endpoint. The four chain RPC layers use them. No public API or behavior changes.
+- Updated dependencies [[`d0597ce`](https://github.com/spiko-tech/effect-blockchain/commit/d0597ce2e350e72f22b4ad74fcf3cbe8dd5b579a)]:
+  - @effect-blockchain/core@0.3.1
+
 ## 0.8.0
 
 ### Minor Changes
