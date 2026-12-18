@@ -5,8 +5,8 @@
   "description": "Isolated classic TypeScript toolchain for documentation generation",
   "type": "module",
   "devDependencies": {
-    "@effect/docgen": "^4.2.0",
-    "tsx": "^4.23.15",
+    "@effect/docgen": "^4.2.1",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   }
 }
