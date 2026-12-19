@@ -421,8 +421,6 @@ interface StreamPosition {
   readonly cap: bigint
   readonly groups: ReadonlyArray<Arr.NonEmptyReadonlyArray<SolanaSignatureInfo>>
 }
-// a sample, then the next stream position: the previous sample, none for the first
-type Sample = readonly [ReadonlyArray<SolanaNativeBalance>, Option.Option<Option.Option<SolanaNativeBalance>>]
 type Step = readonly [ReadonlyArray<SolanaIndexerBatch<SolanaTransactionEncoding>>, Option.Option<StreamPosition>]
 
 // the lamports of `address` before and after `transaction`, none when it is not one of its accounts. An account's
@@ -501,11 +499,6 @@ const noBlockTime = (signature: SolanaTransactionHash, slot: bigint) =>
 
 type Retry = Schedule.Schedule<unknown, SolanaRpcError> | undefined
 
-const retrying = <A>(effect: Effect.Effect<A, SolanaRpcError>, retry: Retry) =>
-  retry === undefined
-    ? effect
-    : Effect.retry(effect, { schedule: retry, while: (error) => JsonRpc.isTransient(error.reason) })
-
 const LayerOptions = Schema.Struct({
   confirmations: Schema.optional(Options.NonNegativeInt),
   maxBatchSize: Schema.optional(Options.PositiveInt)
@@ -553,7 +546,7 @@ export const layer = (options: {
         Stream.paginate(
           before,
           (before) =>
-            retrying(
+            Confirmations.retryTransient(
               rpc.getSignaturesForAddress({
                 address,
                 before: Option.getOrUndefined(before),
@@ -618,7 +611,7 @@ export const layer = (options: {
         retry: Retry
       ) =>
         Effect.forEach(signatures, ({ err, signature }) =>
-          retrying(rpc.getTransaction({ signature, commitment: COMMITMENT, encoding }), retry).pipe(
+          Confirmations.retryTransient(rpc.getTransaction({ signature, commitment: COMMITMENT, encoding }), retry).pipe(
             Effect.map((tx) => ({ signature, err, ...tx }))
           ))
       const fetchRange = Effect.fn("SolanaIndexer.fetchTransactions")(
@@ -753,19 +746,20 @@ export const layer = (options: {
         return Stream.paginate(
           { next: fromBlock, cap: fromBlock, groups: [] } satisfies StreamPosition as StreamPosition,
           (position) =>
-            retrying(step(position), retry)
+            Confirmations.retryTransient(step(position), retry)
         )
       }
 
       const balanceChangeOf = (address: SolanaAddress, signature: SolanaTransactionHash, retry: Retry) =>
-        retrying(rpc.getTransaction({ signature, commitment: COMMITMENT, encoding: "json" }), retry).pipe(
-          Effect.flatMap((tx) =>
-            Option.match(balanceChange(tx, address), {
-              onSome: Effect.succeed,
-              onNone: () => Effect.fail(noBalance(signature, address))
-            })
+        Confirmations.retryTransient(rpc.getTransaction({ signature, commitment: COMMITMENT, encoding: "json" }), retry)
+          .pipe(
+            Effect.flatMap((tx) =>
+              Option.match(balanceChange(tx, address), {
+                onSome: Effect.succeed,
+                onNone: () => Effect.fail(noBalance(signature, address))
+              })
+            )
           )
-        )
       // the balances at the end of the non-empty `blocks`, given the sample before them when there is one
       const balancesAt = Effect.fnUntraced(function*(
         address: SolanaAddress,
@@ -777,7 +771,7 @@ export const layer = (options: {
         const highest = Arr.max(blocks, BigInt_.Order)
         // read before the signatures, so that a transaction landing in between is listed
         const current = Option.isNone(previous) && highest >= confirmed
-          ? Option.some(yield* retrying(rpc.getBalance({ address }), retry))
+          ? Option.some(yield* Confirmations.retryTransient(rpc.getBalance({ address }), retry))
           : Option.none()
         // newest first, so the newest signature at or before each block is the first one at or before it
         const descending = Arr.sort(new Set(blocks), Order.flip(BigInt_.Order))
@@ -833,7 +827,13 @@ export const layer = (options: {
           readonly retry?: Retry
         }) {
           if (!Arr.isReadonlyArrayNonEmpty(blocks)) return []
-          return yield* balancesAt(address, blocks, yield* retrying(lastConfirmedBlock, retry), Option.none(), retry)
+          return yield* balancesAt(
+            address,
+            blocks,
+            yield* Confirmations.retryTransient(lastConfirmedBlock, retry),
+            Option.none(),
+            retry
+          )
         }
       )
       const fetchNativeBalance = Effect.fn("SolanaIndexer.fetchNativeBalance")(
@@ -878,39 +878,23 @@ export const layer = (options: {
       )
 
       const balanceStream = (
-        { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }:
-          SolanaIndexerNativeBalanceOptions
-      ): Stream.Stream<SolanaNativeBalance, SolanaRpcError> => {
-        if (toBlock !== undefined && fromBlock > toBlock) {
-          return Stream.empty
-        }
-        const sample = (
-          previous: Option.Option<SolanaNativeBalance>
-        ): Effect.Effect<Sample, SolanaRpcError> => {
-          const block = Option.match(previous, {
-            onNone: () => fromBlock,
-            onSome: (p) => p.block + BigInt(step)
-          })
-          return lastConfirmedBlock.pipe(
-            Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= block }),
-            Effect.flatMap((confirmed) =>
-              confirmed < block
-                ? Effect.succeed<Sample>([[], Option.none()])
-                : balancesAt(address, [block], confirmed, previous, undefined).pipe(Effect.map(([balance]): Sample => {
-                  const current = { block, balance }
-                  return [
-                    [current],
-                    toBlock !== undefined && block + BigInt(step) > toBlock
-                      ? Option.none()
-                      : Option.some(Option.some(current))
-                  ]
-                }))
-            ),
-            Effect.withSpan("SolanaIndexer.streamNativeBalance.sample")
-          )
-        }
-        return Stream.paginate(Option.none<SolanaNativeBalance>(), (position) => retrying(sample(position), retry))
-      }
+        { address, fromBlock, poll, retry, step, toBlock }: SolanaIndexerNativeBalanceOptions
+      ): Stream.Stream<SolanaNativeBalance, SolanaRpcError> =>
+        Confirmations.sampleConfirmed({
+          lastConfirmedBlock,
+          fromBlock,
+          toBlock,
+          poll,
+          retry,
+          step,
+          // one head read per sample, the request order of the SolanaIndexer.streamNativeBalance tests
+          reuseHead: false,
+          sample: ({ block, head, previous }) =>
+            balancesAt(address, [block], head, previous, undefined).pipe(
+              Effect.map(([balance]) => ({ block, balance })),
+              Effect.withSpan("SolanaIndexer.streamNativeBalance.sample")
+            )
+        })
       const streamNativeBalance = (options: SolanaIndexerNativeBalanceOptions) =>
         Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), balanceStream))
 
