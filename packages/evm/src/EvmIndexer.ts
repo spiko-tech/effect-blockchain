@@ -462,7 +462,7 @@ export const layer = (options: {
             )
             const receipts = yield* Confirmations.retryTransient(rpc.getBlockReceipts({ blockNumber: block }), retry)
             const movements = NativeMovements.movementsOf(address, full, receipts)
-            if (NativeMovements.netOf(movements) === change) return movements
+            if (Confirmations.netOf(movements) === change) return movements
             const traces = yield* Confirmations.retryTransient(rpc.traceBlockByNumber({ blockNumber: block }), retry)
             return NativeMovements.movementsOf(address, full, receipts, traces)
           })
@@ -488,7 +488,7 @@ export const layer = (options: {
                 ])
               const movements = Arr.flatten(yield* Effect.forEach(changes, movementsOfBlock))
               const expected = after.state.balance - before.state.balance
-              const actual = NativeMovements.netOf(movements)
+              const actual = Confirmations.netOf(movements)
               return expected === actual
                 ? movements
                 : yield* new EvmNativeMovementsMismatch({ address, ...range, expected, actual })

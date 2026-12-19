@@ -147,14 +147,6 @@ export const transfersOf = (address: EvmAddress, frame: EvmCallFrame, internal =
   ]
 }
 
-/**
- * The sum of `valueIn - valueOut - fee` over `movements`: what they changed in the balance of their address.
- *
- * @internal
- */
-export const netOf = (movements: ReadonlyArray<Movement>): bigint =>
-  movements.reduce((total, movement) => total + movement.valueIn - movement.valueOut - movement.fee, zero)
-
 const sum = (transfers: ReadonlyArray<Transfer>) => transfers.reduce((total, { value }) => total + value, zero)
 
 const ownTransfer = (
