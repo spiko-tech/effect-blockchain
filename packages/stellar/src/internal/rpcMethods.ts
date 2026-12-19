@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import { StellarContractAddress } from "../StellarAddress.ts"
 import { StellarContractEvent } from "../StellarContractEvent.ts"
 import { StellarTransactionHash } from "../StellarTransactionHash.ts"
+import { StellarTransactionEnvelopeXdr } from "../StellarXdr.ts"
 import { LedgerFromNumber } from "./LedgerFromNumber.ts"
 
 const NoParams = Schema.Undefined
@@ -150,7 +151,7 @@ export const getFeeStats = JsonRpc.method({
 /** @internal */
 export const sendTransaction = JsonRpc.method({
   name: "sendTransaction",
-  params: Schema.Struct({ transaction: Schema.String }),
+  params: Schema.Struct({ transaction: StellarTransactionEnvelopeXdr }),
   result: Schema.Struct({
     status: Schema.Literals(["PENDING", "DUPLICATE", "TRY_AGAIN_LATER", "ERROR"]),
     hash: StellarTransactionHash,
@@ -162,7 +163,7 @@ export const sendTransaction = JsonRpc.method({
 /** @internal */
 export const simulateTransaction = JsonRpc.method({
   name: "simulateTransaction",
-  params: Schema.Struct({ transaction: Schema.String }),
+  params: Schema.Struct({ transaction: StellarTransactionEnvelopeXdr }),
   result: Schema.Union([
     Schema.Struct({ error: Schema.String, latestLedger: LedgerFromNumber }),
     Schema.Struct({

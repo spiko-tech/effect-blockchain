@@ -51,6 +51,7 @@ import * as RpcMethods from "./internal/rpcMethods.ts"
 import type { SolanaAddress } from "./SolanaAddress.ts"
 import { type SolanaGenesisHash, type SolanaNetwork, toGenesisHash } from "./SolanaNetwork.ts"
 import type { SolanaTransactionHash } from "./SolanaTransactionHash.ts"
+import type { SolanaWireTransaction } from "./SolanaWireTransaction.ts"
 
 /**
  * A JSON-RPC endpoint. The `name` is shown in errors and spans, the `url` is never logged.
@@ -904,7 +905,7 @@ export class SolanaRpc extends Context.Service<SolanaRpc, {
    * refuses both together.
    */
   readonly simulateTransaction: (options: {
-    readonly transaction: string
+    readonly transaction: SolanaWireTransaction
     readonly commitment: SolanaCommitment
     readonly sigVerify?: boolean | undefined
     readonly replaceRecentBlockhash?: boolean | undefined
@@ -922,10 +923,10 @@ export class SolanaRpc extends Context.Service<SolanaRpc, {
    * and rebroadcasts it `maxRetries` times, or until its blockhash expires when left out. A retry or a fallback sends
    * the same bytes, so it never creates a second transaction, but a node that has processed them refuses the second
    * copy. A refusal (a failed preflight, `BlockhashNotFound`, `AlreadyProcessed`...) is `Rejected`, with the node's
-   * message in `cause`.
+   * message in `cause`. A `transaction` that is not base64 fails `Rejected` without a request.
    */
   readonly sendTransaction: (options: {
-    readonly transaction: string
+    readonly transaction: SolanaWireTransaction
     readonly skipPreflight?: boolean | undefined
     readonly preflightCommitment?: SolanaCommitment | undefined
     readonly maxRetries?: number | undefined

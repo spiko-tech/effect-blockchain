@@ -24,6 +24,7 @@
  * import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
  * import type { StellarSigner } from "@effect-blockchain/stellar/StellarSigner"
  * import type { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
+ * import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
  * import { Asset, Operation } from "@stellar/stellar-sdk"
  * import * as Config from "effect/Config"
  * import * as Effect from "effect/Effect"
@@ -36,7 +37,7 @@
  *
  * const program = Effect.gen(function*() {
  *   const relayer = yield* StellarRelayer.StellarRelayer
- *   const payment = Operation.payment({ destination, asset: Asset.native(), amount: "1" }).toXdr("base64")
+ *   const payment = StellarXdr.fromOperation(Operation.payment({ destination, asset: Asset.native(), amount: "1" }))
  *   const { hash, maxLedger, sequence, signed } = yield* relayer.sign({ signer, operations: [payment] })
  *   yield* store(hash, sequence, maxLedger)
  *   yield* relayer.broadcast({ signed })
@@ -85,8 +86,9 @@ import { accountEntry } from "./internal/accountChange.ts"
 import type { StellarAccountAddress } from "./StellarAddress.ts"
 import * as StellarNetwork from "./StellarNetwork.ts"
 import * as StellarRpc from "./StellarRpc.ts"
-import { type StellarSigner, StellarSignerError } from "./StellarSigner.ts"
+import { type StellarSigner, StellarSignerError, type StellarUnsignedTransaction } from "./StellarSigner.ts"
 import { StellarTransactionHash } from "./StellarTransactionHash.ts"
+import * as StellarXdr from "./StellarXdr.ts"
 
 /**
  * Why a transaction failed, from its result XDR: its result code and, when that is `txFailed`, the result code of each
@@ -126,7 +128,7 @@ export type StellarTransactionStatus =
  */
 export interface StellarSignedTransaction {
   readonly hash: StellarTransactionHash
-  readonly signed: string
+  readonly signed: StellarXdr.StellarTransactionEnvelopeXdr
   readonly sequence: bigint
   readonly maxLedger: bigint
 }
@@ -171,12 +173,13 @@ export interface StellarTransactionStatusOptions {
  * ```ts
  * import { StellarRelayer } from "@effect-blockchain/stellar/StellarRelayer"
  * import type { StellarSigner } from "@effect-blockchain/stellar/StellarSigner"
+ * import type { StellarOperationXdr } from "@effect-blockchain/stellar/StellarXdr"
  * import type * as Arr from "effect/Array"
  * import * as Effect from "effect/Effect"
  *
  * declare const signer: StellarSigner
  * declare const channel: StellarSigner
- * declare const operations: Arr.NonEmptyReadonlyArray<string>
+ * declare const operations: Arr.NonEmptyReadonlyArray<StellarOperationXdr>
  *
  * const program = Effect.gen(function*() {
  *   const relayer = yield* StellarRelayer
@@ -219,7 +222,7 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    */
   readonly sign: (options: {
     readonly signer: StellarSigner
-    readonly operations: Arr.NonEmptyReadonlyArray<string>
+    readonly operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>
     readonly channel?: StellarSigner | undefined
     readonly cosigners?: ReadonlyArray<StellarSigner> | undefined
     readonly sequence?: bigint | undefined
@@ -243,7 +246,7 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    */
   readonly feeBump: (options: {
     readonly signer: StellarSigner
-    readonly signed: string
+    readonly signed: StellarXdr.StellarTransactionEnvelopeXdr
     readonly fees?: StellarFees | undefined
   }) => Effect.Effect<StellarSignedTransaction, StellarRpc.StellarRpcError | StellarSignerError>
   /**
@@ -252,7 +255,7 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * fail with a {@link StellarBroadcastError}.
    */
   readonly broadcast: (options: {
-    readonly signed: string
+    readonly signed: StellarXdr.StellarTransactionEnvelopeXdr
   }) => Effect.Effect<StellarTransactionHash, StellarBroadcastError | StellarRpc.StellarRpcError>
   /**
    * The status of the transaction as the answering endpoint sees it. An endpoint behind the head, or one that no
@@ -327,14 +330,26 @@ export const defaultFees = (estimate: StellarFeeEstimate): StellarFees => ({
 export const createSponsoredAccount = (options: {
   readonly sponsor: StellarAccountAddress
   readonly account: StellarAccountAddress
-}): readonly [string, string, string] => [
-  Operation.beginSponsoringFutureReserves({ sponsoredId: options.account, source: options.sponsor }).toXdr("base64"),
-  Operation.createAccount({ destination: options.account, startingBalance: "0", source: options.sponsor })
-    .toXdr("base64"),
-  Operation.endSponsoringFutureReserves({ source: options.account }).toXdr("base64")
+}): readonly [StellarXdr.StellarOperationXdr, StellarXdr.StellarOperationXdr, StellarXdr.StellarOperationXdr] => [
+  StellarXdr.fromOperation(
+    Operation.beginSponsoringFutureReserves({ sponsoredId: options.account, source: options.sponsor })
+  ),
+  StellarXdr.fromOperation(
+    Operation.createAccount({ destination: options.account, startingBalance: "0", source: options.sponsor })
+  ),
+  StellarXdr.fromOperation(Operation.endSponsoringFutureReserves({ source: options.account }))
 ]
 
 const toSignerError = (cause: unknown) => new StellarSignerError({ cause })
+
+// `@stellar/stellar-sdk` writes valid XDR: only the reply of a signer is decoded
+const fromSdk = (envelope: xdr.TransactionEnvelope): StellarXdr.StellarTransactionEnvelopeXdr =>
+  StellarXdr.StellarTransactionEnvelopeXdr.make(envelope.toXdr("base64"), { disableChecks: true })
+
+const signedBy = Effect.fnUntraced(function*(signer: StellarSigner, transaction: StellarUnsignedTransaction) {
+  const signed = yield* signer.signTransaction(transaction)
+  return yield* Effect.mapError(Schema.decodeEffect(StellarXdr.StellarTransactionEnvelopeXdr)(signed), toSignerError)
+})
 
 const accountKey = (address: string) =>
   xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrAccountId() }))
@@ -440,7 +455,7 @@ export const layer = (options: {
                   ...(sorobanData === undefined ? {} : { sorobanData: withMargin(sorobanData) })
                 })
                 operations.forEach((operation) => builder.addOperation(operation))
-                return builder.build().toEnvelope().toXdr("base64")
+                return fromSdk(builder.build().toEnvelope())
               },
               catch: toSignerError
             })
@@ -519,7 +534,7 @@ export const layer = (options: {
           for (const each of [...(channel === undefined ? [] : [channel]), signer, ...cosigners]) {
             // a signature the transaction does not need makes the network refuse it (`txBadAuthExtra`)
             if (authorizers.has(each) && each.address !== source && !sources.has(each.address)) continue
-            signed = yield* each.signTransaction({ network: rpc.network, envelope: signed })
+            signed = yield* signedBy(each, { network: rpc.network, envelope: signed })
           }
           return { hash: yield* hashOf(signed), signed, sequence, maxLedger }
         }
@@ -544,11 +559,13 @@ export const layer = (options: {
           const fee = given.fees?.fee ?? BigInt_.max(innerFee, yield* estimateFee(sorobanData !== undefined))
           const envelope = yield* Effect.try({
             try: () =>
-              TransactionBuilder.buildFeeBumpTransaction(signer.address, fee.toString(), inner, networkPassphrase)
-                .toEnvelope().toXdr("base64"),
+              fromSdk(
+                TransactionBuilder.buildFeeBumpTransaction(signer.address, fee.toString(), inner, networkPassphrase)
+                  .toEnvelope()
+              ),
             catch: toSignerError
           })
-          const bumped = yield* signer.signTransaction({ network: rpc.network, envelope })
+          const bumped = yield* signedBy(signer, { network: rpc.network, envelope })
           return {
             hash: yield* hashOf(bumped),
             signed: bumped,
@@ -558,7 +575,7 @@ export const layer = (options: {
         }
       )
       const broadcast = Effect.fn("StellarRelayer.broadcast")(
-        function*({ signed }: { readonly signed: string }) {
+        function*({ signed }: { readonly signed: StellarXdr.StellarTransactionEnvelopeXdr }) {
           const sent = yield* rpc.sendTransaction({ transaction: signed })
           if (sent.status === "PENDING" || sent.status === "DUPLICATE") return sent.hash
           const failure = failureOf(sent.errorResultXdr ?? "")

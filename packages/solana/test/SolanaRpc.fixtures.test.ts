@@ -2,6 +2,7 @@ import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
+import { SolanaWireTransaction } from "@effect-blockchain/solana/SolanaWireTransaction"
 import { describe, expect, it } from "@effect/vitest"
 import {
   getBase58Decoder,
@@ -67,10 +68,12 @@ const TOKEN_PROGRAM = SolanaAddress.make("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623
 // slots 400001264 to 400001267 were skipped
 const SKIPPED_SLOT = 400_001_264
 // unsigned v0 transfers of 1 lamport to EUTBL: from BINANCE, then from an address that holds no account
-const TRANSFER =
+const TRANSFER = SolanaWireTransaction.make(
   "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQABA0jAG1BZAFRV2dywxrzs3LT7Wy6rwamoK1c5K6qkDwTmVvRNf1zV6IwhSfE1H6LSw93Y1mp8rd/3ORnMY9EIQE4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQICAAEMAgAAAAEAAAAAAAAAAA=="
-const TRANSFER_UNFUNDED =
+)
+const TRANSFER_UNFUNDED = SolanaWireTransaction.make(
   "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQABAzmZGF4hAZXnrjzCLzvpuAbmKzGFNed473dzSiOxrvGWVvRNf1zV6IwhSfE1H6LSw93Y1mp8rd/3ORnMY9EIQE4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQICAAEMAgAAAAEAAAAAAAAAAA=="
+)
 const finalized = { commitment: "finalized" } as const
 const simulation = { ...finalized, sigVerify: false, replaceRecentBlockhash: true } as const
 const page1 = { address: EUTBL, before: BEFORE, until: UNTIL, limit: 5, ...finalized }

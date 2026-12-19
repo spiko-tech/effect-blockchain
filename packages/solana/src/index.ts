@@ -38,3 +38,8 @@ export * as SolanaSigner from "./SolanaSigner.ts"
  * @since 0.1.0
  */
 export * as SolanaTransactionHash from "./SolanaTransactionHash.ts"
+
+/**
+ * @since 0.12.0
+ */
+export * as SolanaWireTransaction from "./SolanaWireTransaction.ts"

@@ -43,3 +43,8 @@ export * as StellarSigner from "./StellarSigner.ts"
  * @since 0.1.0
  */
 export * as StellarTransactionHash from "./StellarTransactionHash.ts"
+
+/**
+ * @since 0.13.0
+ */
+export * as StellarXdr from "./StellarXdr.ts"

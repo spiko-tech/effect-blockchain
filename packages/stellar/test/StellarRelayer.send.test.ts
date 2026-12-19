@@ -3,6 +3,7 @@ import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
 import { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
+import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
 import { describe, expect, it, vi } from "@effect/vitest"
 import {
   Account,
@@ -26,11 +27,11 @@ import { account, accountKey } from "./utils/ledgerMeta.ts"
 const keypair = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 1))
 const ADDRESS = StellarAccountAddress.make(keypair.publicKey())
 const HASH = StellarTransactionHash.make("0x" + "cd".repeat(32))
-const PAYMENT = Operation.payment({
+const PAYMENT = StellarXdr.fromOperation(Operation.payment({
   destination: Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2)).publicKey(),
   asset: Asset.native(),
   amount: "1"
-}).toXdr("base64")
+}))
 
 const signer = StellarSigner.fromHashSigner({
   address: ADDRESS,
@@ -202,9 +203,12 @@ const authOf = (signed: string) => {
   return operation.type === "invokeHostFunction" ? (operation.auth ?? []).map((entry) => entry.toXdr("base64")) : []
 }
 
+// the stubbed `StellarRpc` does not read the envelope
+const ENVELOPE = "AAAA" as StellarXdr.StellarTransactionEnvelopeXdr
+
 const broadcast = (node: Node) => {
   const { calls, run } = setup(node)
-  return Effect.map(Effect.result(run((relayer) => relayer.broadcast({ signed: "AAAA" }))), (result) => ({
+  return Effect.map(Effect.result(run((relayer) => relayer.broadcast({ signed: ENVELOPE }))), (result) => ({
     calls,
     result
   }))
@@ -280,7 +284,9 @@ describe("StellarRelayer sign", () => {
       const missing = yield* Effect.flip(setup({}).run((relayer) => relayer.sign({ signer, operations: [PAYMENT] })))
       expect(String(missing.cause)).toContain("does not exist")
       const broken = yield* Effect.flip(
-        setup({ sequence: 41 }).run((relayer) => relayer.sign({ signer, operations: ["not XDR"] }))
+        setup({ sequence: 41 }).run((relayer) =>
+          relayer.sign({ signer, operations: ["not XDR" as StellarXdr.StellarOperationXdr] })
+        )
       )
       expect(broken._tag).toBe("StellarSignerError")
       const garbage = { address: ADDRESS, signTransaction: () => Effect.succeed("not XDR") }
@@ -369,7 +375,7 @@ describe("StellarRelayer broadcast", () => {
 })
 
 describe("StellarRelayer sign of a Soroban invocation", () => {
-  const operations = [INVOCATION.toXdr("base64")] as const
+  const operations = [StellarXdr.fromOperation(INVOCATION)] as const
 
   it.effect("takes the footprint, the resource fee and the authorization entries of the simulation", () =>
     Effect.gen(function*() {
@@ -424,7 +430,7 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
     Effect.gen(function*() {
       const authorized = withAuth([ADDRESS_AUTH])
       const signed = yield* setup({ sequence: 41, simulation: simulation(SOURCE_AUTH) }).run((relayer) =>
-        relayer.sign({ signer, operations: [authorized.toXdr("base64")] })
+        relayer.sign({ signer, operations: [StellarXdr.fromOperation(authorized)] })
       )
       expect(authOf(signed.signed)).toStrictEqual([ADDRESS_AUTH.toXdr("base64")])
     }))
@@ -541,7 +547,10 @@ describe("StellarRelayer feeBump", () => {
   })
   const bump = (
     node: Node,
-    inner: { readonly operations: readonly [string, ...Array<string>]; readonly fee: number }
+    inner: {
+      readonly operations: readonly [StellarXdr.StellarOperationXdr, ...Array<StellarXdr.StellarOperationXdr>]
+      readonly fee: number
+    }
   ) =>
     Effect.gen(function*() {
       const { calls, run } = setup({ sequence: 41, ...node })
@@ -590,7 +599,10 @@ describe("StellarRelayer feeBump", () => {
       }).addOperation(xdr.Operation.fromXdr(PAYMENT, "base64")).setTimeout(0).build()
       unbounded.sign(keypair)
       const bumped = yield* setup({}).run((relayer) =>
-        relayer.feeBump({ signer: sponsor, signed: unbounded.toEnvelope().toXdr("base64") })
+        relayer.feeBump({
+          signer: sponsor,
+          signed: StellarXdr.StellarTransactionEnvelopeXdr.make(unbounded.toEnvelope().toXdr("base64"))
+        })
       )
       expect([bumped.sequence, bumped.maxLedger]).toStrictEqual([BigInt(42), BigInt(0)])
     }))
@@ -598,7 +610,7 @@ describe("StellarRelayer feeBump", () => {
   it.effect("adds the resource fee of a Soroban invocation once", () =>
     Effect.gen(function*() {
       const { run, signed } = yield* bump({ simulation: simulation(SOURCE_AUTH) }, {
-        operations: [INVOCATION.toXdr("base64")],
+        operations: [StellarXdr.fromOperation(INVOCATION)],
         fee: 100
       })
       const bumped = yield* run((relayer) => relayer.feeBump({ signer: sponsor, signed: signed.signed }))
@@ -616,7 +628,11 @@ describe("StellarRelayer feeBump", () => {
       const bumped = yield* run((relayer) => relayer.feeBump({ signer: sponsor, signed: signed.signed }))
       const twice = yield* Effect.flip(run((relayer) => relayer.feeBump({ signer: sponsor, signed: bumped.signed })))
       expect(String(twice.cause)).toContain("already a fee bump")
-      const broken = yield* Effect.flip(run((relayer) => relayer.feeBump({ signer: sponsor, signed: "not XDR" })))
+      const broken = yield* Effect.flip(
+        run((relayer) =>
+          relayer.feeBump({ signer: sponsor, signed: "not XDR" as StellarXdr.StellarTransactionEnvelopeXdr })
+        )
+      )
       expect(broken._tag).toBe("StellarSignerError")
     }))
 })
@@ -642,12 +658,12 @@ describe("StellarRelayer sign through a channel", () => {
   it.effect("uses the channel as the source and the signer as the source of the operations", () =>
     Effect.gen(function*() {
       const { read, run } = setup({ sequence: 41 })
-      const sourced = Operation.payment({
+      const sourced = StellarXdr.fromOperation(Operation.payment({
         destination: ADDRESS,
         asset: Asset.native(),
         amount: "1",
         source: third.address
-      }).toXdr("base64")
+      }))
       const signed = yield* run((relayer) =>
         relayer.sign({ signer, channel: channel.signer, operations: [PAYMENT, sourced] })
       )

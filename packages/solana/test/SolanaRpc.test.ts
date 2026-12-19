@@ -2,6 +2,7 @@ import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
+import { SolanaWireTransaction } from "@effect-blockchain/solana/SolanaWireTransaction"
 import { describe, expect, it } from "@effect/vitest"
 import * as Arr from "effect/Array"
 import * as Config from "effect/Config"
@@ -11,6 +12,8 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
+
+const WIRE = SolanaWireTransaction.make("AQ==")
 
 type Reply = { readonly result: Schema.Json } | { readonly error: { code: number; message: string } } | Response
 type Node = Record<
@@ -276,7 +279,7 @@ describe("SolanaRpc", () => {
         })
         expect(
           yield* rpc.simulateTransaction({
-            transaction: "AQ==",
+            transaction: WIRE,
             ...confirmed,
             sigVerify: undefined,
             replaceRecentBlockhash: true
@@ -290,11 +293,11 @@ describe("SolanaRpc", () => {
         expect(yield* rpc.getRecentPrioritizationFees({ addresses: [ADDRESS] })).toStrictEqual([
           { slot: BigInt(5), prioritizationFee: BigInt(1000) }
         ])
-        expect(yield* rpc.sendTransaction({ transaction: "AQ==", skipPreflight: undefined, maxRetries: 0 })).toBe(
+        expect(yield* rpc.sendTransaction({ transaction: WIRE, skipPreflight: undefined, maxRetries: 0 })).toBe(
           SIGNATURE
         )
         expect(
-          yield* rpc.sendTransaction({ transaction: "AQ==", skipPreflight: true, preflightCommitment: "confirmed" })
+          yield* rpc.sendTransaction({ transaction: WIRE, skipPreflight: true, preflightCommitment: "confirmed" })
         )
           .toBe(SIGNATURE)
         expect(Object.fromEntries(seen)).toStrictEqual({
@@ -520,7 +523,7 @@ describe("SolanaRpc", () => {
         })
       }
     })
-    return run((rpc) => Effect.flip(rpc.sendTransaction({ transaction: "AQ==" }))).pipe(
+    return run((rpc) => Effect.flip(rpc.sendTransaction({ transaction: WIRE }))).pipe(
       Effect.map((error) =>
         expect(error).toMatchObject({
           reason: { _tag: "Rejected" },
@@ -529,6 +532,17 @@ describe("SolanaRpc", () => {
           cause: { message: expect.stringContaining("Blockhash not found") }
         })
       )
+    )
+  })
+
+  it.effect("fails sendTransaction Rejected without a request when the transaction is not base64", () => {
+    const { calls, run } = setup({ a: {} })
+    const transaction = "not base64" as SolanaWireTransaction
+    return run((rpc) => Effect.flip(rpc.sendTransaction({ transaction }))).pipe(
+      Effect.map((error) => {
+        expect(error).toMatchObject({ reason: { _tag: "Rejected" }, method: "sendTransaction" })
+        expect(calls.filter((call) => call.endsWith(":sendTransaction"))).toStrictEqual([])
+      })
     )
   })
 
