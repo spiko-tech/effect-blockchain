@@ -1,0 +1,20 @@
+{
+  "provider": "drpc",
+  "network": "Ethereum",
+  "recordedAt": "2026-12-19",
+  "request": {
+    "method": "eth_estimateGas",
+    "params": [
+      {
+        "from": "0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae",
+        "to": "0x000000000000000000000000000000000000dead",
+        "value": "0x1"
+      },
+      {
+        "blockHash": "0xebffcdc425e4c9fad20245382350bcf847f91c1f2aff1f47342586fa20e2df6e"
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"0x5208\"}"
+}

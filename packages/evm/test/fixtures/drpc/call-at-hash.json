@@ -1,0 +1,19 @@
+{
+  "provider": "drpc",
+  "network": "Ethereum",
+  "recordedAt": "2026-12-19",
+  "request": {
+    "method": "eth_call",
+    "params": [
+      {
+        "to": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "data": "0x313ce567"
+      },
+      {
+        "blockHash": "0xebffcdc425e4c9fad20245382350bcf847f91c1f2aff1f47342586fa20e2df6e"
+      }
+    ]
+  },
+  "status": 200,
+  "body": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"0x0000000000000000000000000000000000000000000000000000000000000006\"}"
+}

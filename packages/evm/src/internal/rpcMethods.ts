@@ -124,30 +124,6 @@ export const getTransactionCount = JsonRpc.method({
 })
 
 /** @internal */
-export const estimateGas = JsonRpc.method({
-  name: "eth_estimateGas",
-  params: Schema.Tuple([
-    Schema.Struct({
-      from: EvmAddress,
-      to: EvmAddress,
-      value: JsonRpc.optionalOmitted(QuantityFromHex),
-      data: JsonRpc.optionalOmitted(EvmHexData)
-    })
-  ]),
-  result: QuantityFromHex
-})
-
-/** @internal */
-export const call = JsonRpc.method({
-  name: "eth_call",
-  params: Schema.Tuple([
-    Schema.Struct({ from: JsonRpc.optionalOmitted(EvmAddress), to: EvmAddress, data: EvmHexData }),
-    BlockTag
-  ]),
-  result: EvmHexData
-})
-
-/** @internal */
 export const feeHistory = JsonRpc.method({
   name: "eth_feeHistory",
   params: Schema.Tuple([IntFromHex, BlockTag, Schema.Array(Schema.Number)]),
@@ -267,6 +243,27 @@ const CallRequest = Schema.Struct({
   nonce: JsonRpc.optionalOmitted(QuantityFromHex),
   data: JsonRpc.optionalOmitted(EvmHexData),
   accessList: JsonRpc.optionalOmitted(AccessList)
+})
+
+/** @internal */
+export const call = JsonRpc.method({
+  name: "eth_call",
+  params: Schema.Tuple([CallRequest, BlockParam]),
+  result: EvmHexData
+})
+
+/** @internal */
+export const estimateGas = JsonRpc.method({
+  name: "eth_estimateGas",
+  params: Schema.Tuple([CallRequest]),
+  result: QuantityFromHex
+})
+
+/** @internal */
+export const estimateGasAt = JsonRpc.method({
+  name: "eth_estimateGas",
+  params: Schema.Tuple([CallRequest, BlockParam]),
+  result: QuantityFromHex
 })
 
 /** @internal */

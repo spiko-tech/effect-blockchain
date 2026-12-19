@@ -718,6 +718,72 @@ describe("EvmRpc.getTransactionCount", () => {
   })
 })
 
+describe("EvmRpc call and estimateGas", () => {
+  const HASH = EvmHexData.make("0x" + "ab".repeat(32))
+  const data = EvmHexData.make("0x313ce567")
+
+  // two endpoints at heads 5 and 20, recording the params each one is sent
+  const nodes = () => {
+    const sent: Array<string> = []
+    const reply = (name: string, result: Schema.Json) => (params: ReadonlyArray<Schema.Json>) => {
+      sent.push(`${name} ${JSON.stringify(params)}`)
+      return { result }
+    }
+    const node = (name: string, block: number): Node => ({
+      eth_blockNumber: head(block),
+      eth_call: reply(name, "0x2a"),
+      eth_estimateGas: reply(name, "0x5208")
+    })
+    return { sent, ...setup({ a: node("a", 5), b: node("b", 20) }) }
+  }
+
+  it.effect("sends a block by number to an endpoint whose head has reached it, by tag or EIP-1898 hash to the first", () => {
+    const { run, sent } = nodes()
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.call({ to: OTHER, data, blockNumber: BigInt(10) })).toBe("0x2a")
+        yield* rpc.call({ to: OTHER, data, from: TOKEN, blockHash: HASH })
+        yield* rpc.call({ data, blockTag: "safe" })
+        expect(sent).toStrictEqual([
+          `b ${JSON.stringify([{ to: OTHER, data }, "0xa"])}`,
+          `a ${JSON.stringify([{ from: TOKEN, to: OTHER, data }, { blockHash: HASH }])}`,
+          `a ${JSON.stringify([{ data }, "safe"])}`
+        ])
+      })
+    )
+  })
+
+  it.effect("estimates gas without a block, or at a block by number, tag or EIP-1898 hash", () => {
+    const { run, sent } = nodes()
+    const call = { from: TOKEN, to: OTHER, value: BigInt(1), gas: BigInt(30000) }
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.estimateGas(call)).toBe(BigInt(21000))
+        yield* rpc.estimateGas({ ...call, blockNumber: BigInt(10) })
+        yield* rpc.estimateGas({ ...call, blockHash: HASH })
+        yield* rpc.estimateGas({ ...call, blockTag: "pending" })
+        const encoded = { from: TOKEN, to: OTHER, gas: "0x7530", value: "0x1" }
+        expect(sent).toStrictEqual([
+          `a ${JSON.stringify([encoded])}`,
+          `b ${JSON.stringify([encoded, "0xa"])}`,
+          `a ${JSON.stringify([encoded, { blockHash: HASH }])}`,
+          `a ${JSON.stringify([encoded, "pending"])}`
+        ])
+      })
+    )
+  })
+
+  it.effect("fails Lagging when no endpoint has reached the block", () =>
+    Effect.gen(function*() {
+      const { run, sent } = nodes()
+      const call = yield* run((rpc) => Effect.flip(rpc.call({ to: OTHER, data, blockNumber: BigInt(21) })))
+      expect(call).toMatchObject({ reason: { _tag: "Lagging", toBlock: BigInt(21) }, method: "eth_call" })
+      const gas = yield* run((rpc) => Effect.flip(rpc.estimateGas({ to: OTHER, blockNumber: BigInt(21) })))
+      expect(gas).toMatchObject({ reason: { _tag: "Lagging", toBlock: BigInt(21) }, method: "eth_estimateGas" })
+      expect(sent).toStrictEqual([])
+    }))
+})
+
 describe("EvmRpc traces", () => {
   const hash = EvmTransactionHash.make("0x" + "cd".repeat(32))
   const frame = {

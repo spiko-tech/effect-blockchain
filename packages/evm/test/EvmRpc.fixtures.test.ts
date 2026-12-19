@@ -38,6 +38,7 @@ const TRANSFER = EvmHexData.make("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4
 // the pinned inputs of `scripts/record-fixtures.ts`
 const FROM = BigInt(26083549)
 const TO = BigInt(26083558)
+const FROM_HASH = EvmHexData.make("0xebffcdc425e4c9fad20245382350bcf847f91c1f2aff1f47342586fa20e2df6e")
 const TRANSACTION = EvmTransactionHash.make("0x5b742dac0f3747de0d0196a04c4d821c8e086f06c4b98d024b08ae18ea39678e")
 const REVERTED = EvmTransactionHash.make("0x94bb947f04a680590b0c639820e7c7552521a26b2fa424824984be66e5bcc39c")
 const UNKNOWN = EvmTransactionHash.make(`0x${"0".repeat(63)}1`)
@@ -116,6 +117,42 @@ describe("EvmRpc fixtures", () => {
         expect(error).toMatchObject({ reason: { _tag: "Rejected" }, endpoint: "infura", code: -32601 })
       )
     ))
+
+  // a block number is read from the head first, an EIP-1898 hash is sent as is
+  it.effect("fixture: drpc call and estimateGas at a block by number and by hash", () => {
+    const { run, served } = setup([{
+      name: "drpc",
+      cases: [
+        "chainId",
+        "blockNumber",
+        "call-at-number",
+        "call-at-hash",
+        "estimateGas-at-number",
+        "estimateGas-at-hash"
+      ]
+    }])
+    const decimals = { to: USDC, data: EvmHexData.make("0x313ce567") }
+    const transfer = { from: FOUNDATION, to: BURN, value: one }
+    return run((rpc) =>
+      Effect.all([
+        rpc.call({ ...decimals, blockNumber: FROM }),
+        rpc.call({ ...decimals, blockHash: FROM_HASH }),
+        rpc.estimateGas({ ...transfer, blockNumber: FROM }),
+        rpc.estimateGas({ ...transfer, blockHash: FROM_HASH })
+      ])
+    ).pipe(Effect.map((results) => {
+      const six = `0x${"6".padStart(64, "0")}`
+      expect(results).toStrictEqual([six, six, BigInt(21000), BigInt(21000)])
+      expect(served).toStrictEqual([
+        "drpc chainId",
+        "drpc blockNumber",
+        "drpc call-at-number",
+        "drpc call-at-hash",
+        "drpc estimateGas-at-number",
+        "drpc estimateGas-at-hash"
+      ])
+    }))
+  })
 
   for (const provider of ["alchemy", "infura"]) {
     // the sender's balance moved by exactly the fee: its transaction is to itself and its only one in the block

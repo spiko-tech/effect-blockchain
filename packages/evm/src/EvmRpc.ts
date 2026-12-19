@@ -357,29 +357,40 @@ export class EvmRpc extends Context.Service<EvmRpc, {
     options: { readonly address: EvmAddress } & EvmBlockPosition
   ) => Effect.Effect<bigint, EvmRpcError>
   /**
-   * `eth_estimateGas`: the gas a call from `from` to `to` needs at the head. A call that reverts is `Rejected`, with
+   * `eth_estimateGas`: the gas a call needs at a block. A `blockNumber` is only sent to an endpoint whose head has
+   * reached it. Without a block, the request leaves it out and the answering node chooses it: the execution-apis spec
+   * sets no default, and geth 1.17 uses `latest` (`internal/ethapi/api.go`). A call that reverts is `Rejected`, with
    * the node's message in `cause`.
    *
    * @since 0.3.0
    */
-  readonly estimateGas: (options: {
-    readonly from: EvmAddress
-    readonly to: EvmAddress
-    readonly value?: bigint | undefined
-    readonly data?: EvmHexData | undefined
-  }) => Effect.Effect<bigint, EvmRpcError>
+  readonly estimateGas: (options: EvmCallRequest & Partial<EvmBlockId>) => Effect.Effect<bigint, EvmRpcError>
   /**
-   * `eth_call`: the data returned by a call from `from` to `to` with `data` at `blockTag`, without a transaction. A
-   * call that reverts is `Rejected` (code 3 on geth and its forks), with the node's message in `cause`.
+   * `eth_call`: the data a call returns at a block, without a transaction. A `blockNumber` is only sent to an endpoint
+   * whose head has reached it. A call that reverts is `Rejected` (code 3 on geth and its forks), with the node's
+   * message in `cause`.
+   *
+   * @example
+   * ```ts
+   * import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+   * import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
+   * import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+   * import * as Effect from "effect/Effect"
+   *
+   * // USDC `decimals()` at the end of block 26083549
+   * const decimals = Effect.gen(function*() {
+   *   const rpc = yield* EvmRpc.EvmRpc
+   *   return yield* rpc.call({
+   *     to: EvmAddress.make("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+   *     data: EvmHexData.make("0x313ce567"),
+   *     blockNumber: BigInt(26083549)
+   *   })
+   * })
+   * ```
    *
    * @since 0.5.0
    */
-  readonly call: (options: {
-    readonly to: EvmAddress
-    readonly data: EvmHexData
-    readonly from?: EvmAddress | undefined
-    readonly blockTag: EvmBlockTag
-  }) => Effect.Effect<EvmHexData, EvmRpcError>
+  readonly call: (options: EvmCallRequest & EvmBlockId) => Effect.Effect<EvmHexData, EvmRpcError>
   /**
    * `eth_feeHistory`: the fees of the `blockCount` blocks ending at `newestBlock`, with the priority fees at
    * `rewardPercentiles` (each between 0 and 100, in ascending order). A node may return fewer blocks.
@@ -622,6 +633,26 @@ const rawBlockOf = (id: EvmBlockId) =>
 const numberOrTagOf = (position: EvmBlockPosition) =>
   "blockNumber" in position ? position.blockNumber : position.blockTag
 
+type BlockFields = {
+  readonly blockTag?: EvmBlockTag | undefined
+  readonly blockNumber?: bigint | undefined
+  readonly blockHash?: EvmHexData | undefined
+}
+
+// `eth_call` and `eth_estimateGas` take the call fields and the block in one object
+const callOf = (
+  { blockTag: _blockTag, blockNumber: _blockNumber, blockHash: _blockHash, ...call }: EvmCallRequest & BlockFields
+): EvmCallRequest => call
+
+const blockIdOf = ({ blockHash, blockNumber, blockTag }: BlockFields): EvmBlockId | undefined =>
+  blockNumber !== undefined
+    ? { blockNumber }
+    : blockHash !== undefined
+    ? { blockHash }
+    : blockTag !== undefined
+    ? { blockTag }
+    : undefined
+
 /**
  * Builds an {@link EvmRpc} over `endpoints`, tried in order, sending requests with the provided `HttpClient`
  * (e.g. `FetchHttpClient.layer`). `timeout` (default 30 seconds) bounds each attempt, `retries` (default 3) and
@@ -835,8 +866,13 @@ export const layer = (options: {
               options.blockNumber
             )
             : rpc.request(RpcMethods.getTransactionCount, [options.address, options.blockTag]),
-        estimateGas: (call) => rpc.request(RpcMethods.estimateGas, [call]),
-        call: ({ blockTag, ...call }) => rpc.request(RpcMethods.call, [call, blockTag]),
+        estimateGas: (options) => {
+          const id = blockIdOf(options)
+          return id === undefined
+            ? rpc.request(RpcMethods.estimateGas, [callOf(options)])
+            : atBlock(RpcMethods.estimateGasAt, [callOf(options), blockParamOf(id)], id)
+        },
+        call: (options) => atBlock(RpcMethods.call, [callOf(options), blockParamOf(options)], options),
         feeHistory: ({ blockCount, newestBlock, rewardPercentiles }) =>
           rpc.request(RpcMethods.feeHistory, [blockCount, newestBlock, rewardPercentiles]),
         traceTransaction: ({ hash }) => rpc.request(RpcMethods.traceTransaction, [hash, callTracer]),
