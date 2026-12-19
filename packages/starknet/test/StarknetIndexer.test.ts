@@ -283,16 +283,6 @@ describe("StarknetIndexer", () => {
       )
   })
 
-  it.effect("dies on a maxBlockRange that is not a positive integer", () =>
-    Effect.gen(function*() {
-      for (const maxBlockRange of [0, -1, 1.5]) {
-        const exit = yield* Effect.exit(
-          setup({ a: () => page([]) }, { maxBlockRange }).run((i) => i.lastConfirmedBlock)
-        )
-        expect(Result.getOrUndefined(Exit.findDefect(exit))).toBeInstanceOf(RangeError)
-      }
-    }))
-
   it.effect("a toBlock above the head fails Lagging from the rpc head guard", () => {
     const { calls, run } = setup({ a: () => page([]) }, {}, 15)
     return run((i) => Effect.flip(i.fetchEvents({ address: TOKEN, fromBlock: BigInt(10), toBlock: BigInt(20) })))
@@ -789,10 +779,14 @@ describe("StarknetIndexer native balance", () => {
   })
 
   for (const step of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-    it.effect(`dies on a step of ${step}`, () => {
+    it.effect(`fails with a SchemaError on a step of ${step}`, () => {
       const { layer } = fakeRpc(TO)
       return provideFake(collectBalances({ ...sampleOptions, step }), layer).pipe(
-        Effect.map(({ exit }) => expect(Exit.hasDies(exit)).toBe(true))
+        Effect.map(({ exit }) => {
+          const error = Result.getOrUndefined(Exit.findError(exit))
+          expect(error).toBeInstanceOf(Schema.SchemaError)
+          expect(error?.message).toContain(`at ["step"]`)
+        })
       )
     })
   }

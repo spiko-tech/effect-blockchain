@@ -89,7 +89,9 @@ interface Node {
 const setup = <E = never>(
   node: Node,
   options?: Parameters<typeof StellarRelayer.layer>[0],
-  relayer: Layer.Layer<StellarRelayer.StellarRelayer, E, StellarRpc.StellarRpc> = StellarRelayer.layer(options)
+  relayer: Layer.Layer<StellarRelayer.StellarRelayer, E, StellarRpc.StellarRpc> = StellarRelayer.layer(options).pipe(
+    Layer.orDie
+  )
 ) => {
   const calls: Array<string> = []
   const read: Array<string> = []
@@ -415,10 +417,8 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
 
   it.effect("fails with a StellarSignerError on a resourceFeeMultiplier below 1", () =>
     Effect.gen(function*() {
-      const { calls, run } = setup({ sequence: 41, simulation: simulation(SOURCE_AUTH) }, {
-        resourceFeeMultiplier: 0.9
-      })
-      for (const resourceFeeMultiplier of [undefined, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const { calls, run } = setup({ sequence: 41, simulation: simulation(SOURCE_AUTH) })
+      for (const resourceFeeMultiplier of [0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
         const error = yield* Effect.flip(run((relayer) => relayer.sign({ signer, operations, resourceFeeMultiplier })))
         expect(error._tag).toBe("StellarSignerError")
         expect(String(error.cause)).toContain("resourceFeeMultiplier")

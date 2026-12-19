@@ -49,6 +49,7 @@
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Options from "@effect-blockchain/core/Options"
 import { Asset, Keypair, StrKey, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
@@ -173,7 +174,8 @@ export interface StellarNativeBalance {
 
 /**
  * The {@link StellarIndexer.Service.streamNativeBalance} options: a sample at `fromBlock`, `fromBlock + step`,
- * `fromBlock + 2 * step`... up to `toBlock`. `poll` and `retry` work as in {@link StellarIndexerStreamOptions}.
+ * `fromBlock + 2 * step`... up to `toBlock`. `step` is a positive safe integer, else the stream fails with a
+ * `Schema.SchemaError` naming it. `poll` and `retry` work as in {@link StellarIndexerStreamOptions}.
  *
  * @since 0.2.0
  * @category models
@@ -361,7 +363,7 @@ export class StellarIndexer extends Context.Service<StellarIndexer, {
    */
   readonly streamNativeBalance: (
     options: StellarIndexerNativeBalanceOptions
-  ) => Stream.Stream<StellarNativeBalance, StellarRpcError>
+  ) => Stream.Stream<StellarNativeBalance, StellarRpcError | Schema.SchemaError>
 }>()("@effect-blockchain/stellar/StellarIndexer") {}
 
 /**
@@ -405,13 +407,23 @@ interface StreamPosition {
   readonly head: bigint
 }
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  maxBlockRange: Schema.optional(Options.PositiveInt),
+  limit: Schema.optional(Options.PositiveInt.check(Schema.isLessThanOrEqualTo(10000)))
+})
+
+const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
+
 /**
  * Builds a {@link StellarIndexer} over the provided {@link StellarRpc}.
  *
  * - `confirmations`: ledgers kept behind the latest one, default `StellarNetwork.defaultConfirmations` of the
  *   RPC's network.
  * - `maxBlockRange`: ledgers per range, a positive integer, default {@link DEFAULT_MAX_BLOCK_RANGE}.
- * - `limit`: `getEvents` page size, default 1000, at most 10000.
+ * - `limit`: `getEvents` page size, a positive integer, default 1000, at most 10000.
+ *
+ * Fails with a `Config.ConfigError` naming the option when an option is out of its range.
  *
  * @since 0.1.0
  * @category layers
@@ -420,15 +432,13 @@ export const layer = (options: {
   readonly confirmations?: number | undefined
   readonly maxBlockRange?: number | undefined
   readonly limit?: number | undefined
-} = {}): Layer.Layer<StellarIndexer, never, StellarRpc> =>
+} = {}): Layer.Layer<StellarIndexer, Config.ConfigError, StellarRpc> =>
   Layer.effect(
     StellarIndexer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* StellarRpc
       const maxBlockRange = options.maxBlockRange ?? DEFAULT_MAX_BLOCK_RANGE
-      if (!Number.isSafeInteger(maxBlockRange) || maxBlockRange < 1) {
-        return yield* Effect.die(new RangeError(`maxBlockRange must be a positive integer, got ${maxBlockRange}`))
-      }
       const range = BigInt(maxBlockRange)
       const pageSize = BigInt(LEDGERS_PAGE_SIZE)
       const { limit } = options
@@ -775,41 +785,39 @@ export const layer = (options: {
         ) => Effect.map(balancesAt(address, [block], retry, archive), ({ balances }) => balances[0])),
         fetchNativeBalances,
         fetchNativeMovements,
-        streamNativeBalance: (
-          { address, archive = false, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
-        ) => {
-          if (!Number.isSafeInteger(step) || step < 1) {
-            return Stream.die(new RangeError(`step must be a positive integer, got ${step}`))
-          }
-          if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
-          const stride = BigInt(step)
-          const sample = (
-            { block, head, known }: BalancePosition
-          ): Effect.Effect<
-            readonly [ReadonlyArray<StellarNativeBalance>, Option.Option<BalancePosition>],
-            StellarRpcError
-          > =>
-            (block <= head
-              ? Effect.succeed(head)
-              : lastConfirmedBlock.pipe(Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= block })))
-              .pipe(Effect.flatMap((confirmed) =>
-                Option.match(known, {
-                  // the whole sample is retried below
-                  onNone: () => Effect.map(balancesAt(address, [block], undefined, archive), ({ known }) => known),
-                  onSome: (known) => advance(address, block, known)
-                }).pipe(Effect.map((next) => [
-                  [{ block, balance: next.balance }],
-                  toBlock !== undefined && block + stride > toBlock
-                    ? Option.none()
-                    : Option.some({ block: block + stride, head: confirmed, known: Option.some(next) })
-                ]))
-              ))
-          return Stream.paginate(
-            // a head below `fromBlock`: the first sample reads it
-            { block: fromBlock, head: fromBlock - BigInt(1), known: Option.none() },
-            (position: BalancePosition) => retrying(sample(position), retry)
-          )
-        },
+        streamNativeBalance: (options) =>
+          Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), (
+            { address, archive = false, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
+          ) => {
+            if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
+            const stride = BigInt(step)
+            const sample = (
+              { block, head, known }: BalancePosition
+            ): Effect.Effect<
+              readonly [ReadonlyArray<StellarNativeBalance>, Option.Option<BalancePosition>],
+              StellarRpcError
+            > =>
+              (block <= head
+                ? Effect.succeed(head)
+                : lastConfirmedBlock.pipe(Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= block })))
+                .pipe(Effect.flatMap((confirmed) =>
+                  Option.match(known, {
+                    // the whole sample is retried below
+                    onNone: () => Effect.map(balancesAt(address, [block], undefined, archive), ({ known }) => known),
+                    onSome: (known) => advance(address, block, known)
+                  }).pipe(Effect.map((next) => [
+                    [{ block, balance: next.balance }],
+                    toBlock !== undefined && block + stride > toBlock
+                      ? Option.none()
+                      : Option.some({ block: block + stride, head: confirmed, known: Option.some(next) })
+                  ]))
+                ))
+            return Stream.paginate(
+              // a head below `fromBlock`: the first sample reads it
+              { block: fromBlock, head: fromBlock - BigInt(1), known: Option.none() },
+              (position: BalancePosition) => retrying(sample(position), retry)
+            )
+          })),
         streamEvents: ({ filter, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, toBlock }) => {
           if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
           // the head last read is reused while it covers `next` (the confirmed head only moves forward), else polled

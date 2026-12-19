@@ -322,7 +322,7 @@ describe("SolanaRelayer sign and broadcast", () => {
           ?.data
       )
         .toStrictEqual([2, ...u32(0)])
-      // a fee strategy or a multiplier giving an invalid value fails the same way
+      // a fee strategy giving an invalid value fails the same way, and a multiplier below 1 fails the layer
       const strategy = setup({}, { fees: () => ({ computeUnitPrice: BigInt(-1) }) })
       const { fees: _, ...withoutFees } = options
       expect(yield* Effect.flip(strategy.run((relayer) => relayer.sign(withoutFees)))).toMatchObject({
@@ -331,7 +331,7 @@ describe("SolanaRelayer sign and broadcast", () => {
       const multiplier = setup({}, { computeUnitMultiplier: Number.NaN })
       const { computeUnitLimit: __, ...withoutLimit } = options
       expect(yield* Effect.flip(multiplier.run((relayer) => relayer.sign(withoutLimit)))).toMatchObject({
-        _tag: "SolanaSignerError"
+        _tag: "ConfigError"
       })
     }))
 

@@ -61,6 +61,7 @@
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Options from "@effect-blockchain/core/Options"
 import type * as Arr from "effect/Array"
 import * as Config from "effect/Config"
 import * as Context from "effect/Context"
@@ -414,11 +415,17 @@ const toSimulationError = (cause: StarknetRpc.StarknetRpcError) => {
 
 const toSignerError = (cause: unknown) => new StarknetSignerError({ cause })
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  feeMultiplier: Schema.optional(Options.Multiplier)
+})
+
 /**
  * Builds a {@link StarknetRelayer} over the provided {@link StarknetRpc.StarknetRpc}. `confirmations` overrides the
  * network's default, as in `StarknetIndexer.layer`: both agree on the last confirmed block. `fees` prices the
- * transactions signed without explicit fees: it defaults to {@link defaultFees} with `feeMultiplier` (default 1.5) as
- * its margin over the estimate.
+ * transactions signed without explicit fees: it defaults to {@link defaultFees} with `feeMultiplier` (default 1.5, at
+ * least 1) as its margin over the estimate. Fails with a `Config.ConfigError` naming the option when an option is out
+ * of its range.
  *
  * @since 0.3.0
  * @category layers
@@ -427,10 +434,11 @@ export const layer = (options: {
   readonly confirmations?: number | undefined
   readonly fees?: ((estimate: StarknetRpc.StarknetFeeEstimate) => StarknetFees) | undefined
   readonly feeMultiplier?: number | undefined
-} = {}): Layer.Layer<StarknetRelayer, never, StarknetRpc.StarknetRpc> =>
+} = {}): Layer.Layer<StarknetRelayer, Config.ConfigError, StarknetRpc.StarknetRpc> =>
   Layer.effect(
     StarknetRelayer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* StarknetRpc.StarknetRpc
       const confirmations = options.confirmations ?? StarknetNetwork.defaultConfirmations(rpc.network)
       const chainId = StarknetNetwork.toChainId(rpc.network)

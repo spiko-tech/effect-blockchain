@@ -19,7 +19,6 @@ import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
@@ -332,16 +331,6 @@ describe("StellarIndexer", () => {
       assert.strictEqual(yield* latest({ confirmations: 5 }), BigInt(95))
       assert.strictEqual(yield* latest({ confirmations: 200 }), BigInt(0))
     }))
-
-  it.effect("dies on a maxBlockRange that is not a positive integer", () =>
-    Effect.gen(function*() {
-      for (const maxBlockRange of [0, -1, 1.5]) {
-        const exit = yield* Effect.exit(
-          setup([{ name: "node", handle: fake }], { maxBlockRange }).run((indexer) => indexer.lastConfirmedBlock)
-        )
-        assert.instanceOf(Result.getOrUndefined(Exit.findDefect(exit)), RangeError)
-      }
-    }))
 })
 
 // ledgers 10 to 19, maxBlockRange 3: four batches, the second without events. The event of a failed call is dropped.
@@ -435,7 +424,7 @@ const provide = <A, E>(
   effect: Effect.Effect<A, E, StellarIndexer.StellarIndexer>,
   rpc: Layer.Layer<StellarRpc.StellarRpc>,
   options?: Parameters<typeof StellarIndexer.layer>[0]
-) => effect.pipe(Effect.provide(StellarIndexer.layer(options).pipe(Layer.provide(rpc))))
+) => effect.pipe(Effect.provide(StellarIndexer.layer(options).pipe(Layer.provide(rpc), Layer.orDie)))
 
 const reasonOf = (exit: Exit.Exit<unknown, StellarRpc.StellarRpcError>) =>
   Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag

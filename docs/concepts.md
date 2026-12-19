@@ -81,6 +81,22 @@ A stream reads confirmed blocks from `fromBlock` on and follows the confirmed he
 
 Delivery is at-least-once: save `batch.toBlock` once the batch is handled and resume from `toBlock + 1`.
 
+## Invalid options
+
+Each layer checks its options when it is built. An option out of its range fails the layer with a `Config.ConfigError`
+whose cause is a `Schema.SchemaError` naming the option, so `layer` and `layerConfig` fail with the same error. The
+`step` of `streamNativeBalance` is checked when the stream starts, and a wrong one ends the stream with that
+`Schema.SchemaError`, matched with `Stream.catchTag("SchemaError", ...)`. An omitted option takes its default.
+
+| option                                                                             | accepted values               |
+| ---------------------------------------------------------------------------------- | ----------------------------- |
+| `confirmations`, `retries`                                                         | an integer of at least 0      |
+| `maxBlockRange`, `maxBatchSize`, `chunkSize`, `validity`, `step`                   | an integer of at least 1      |
+| `limit` of `StellarIndexer.layer`                                                  | an integer from 1 to 10000    |
+| `gasMultiplier`, `feeMultiplier`, `computeUnitMultiplier`, `resourceFeeMultiplier` | a finite number of at least 1 |
+| `timeout`                                                                          | a positive duration           |
+| `retryDelay`                                                                       | a duration of 0 or more       |
+
 ## History reads
 
 A history read costs requests in proportion to the changes of its subject or to its results, and never to the number of

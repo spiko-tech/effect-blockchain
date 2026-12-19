@@ -3,5 +3,9 @@
   "srcLink": "https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/",
   "exclude": [
     "src/internal/**/*.ts"
-  ]
+  ],
+  "examplesCompilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true
+  }
 }

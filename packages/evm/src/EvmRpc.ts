@@ -707,6 +707,9 @@ const blockIdOf = ({ blockHash, blockNumber, blockTag }: BlockFields): EvmBlockI
  * (e.g. `FetchHttpClient.layer`). `timeout` (default 30 seconds) bounds each attempt, `retries` (default 3) and
  * `retryDelay` (default 500 millis) set the backoff before falling back: see {@link JsonRpc.Unavailable}.
  *
+ * Fails with a `Config.ConfigError` naming the option when `timeout` is not positive, `retries` is not an integer of at
+ * least 0 or `retryDelay` is negative.
+ *
  * @since 0.1.0
  * @category layers
  */
@@ -716,7 +719,7 @@ export const layer = (options: {
   readonly timeout?: Duration.Input | undefined
   readonly retries?: number | undefined
   readonly retryDelay?: Duration.Input | undefined
-}): Layer.Layer<EvmRpc, never, HttpClient.HttpClient> =>
+}): Layer.Layer<EvmRpc, Config.ConfigError, HttpClient.HttpClient> =>
   Layer.effect(
     EvmRpc,
     Effect.gen(function*() {

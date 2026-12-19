@@ -46,6 +46,7 @@
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Options from "@effect-blockchain/core/Options"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
@@ -168,7 +169,8 @@ export interface SolanaNativeBalance {
 
 /**
  * The {@link SolanaIndexer.Service.streamNativeBalance} options: a sample of the balance of `address` at `fromBlock`,
- * `fromBlock + step`, `fromBlock + 2 * step`... `poll` and `retry` behave as in {@link SolanaIndexerStreamOptions}.
+ * `fromBlock + step`, `fromBlock + 2 * step`... `step` is a positive safe integer, else the stream fails with a
+ * `Schema.SchemaError` naming it. `poll` and `retry` behave as in {@link SolanaIndexerStreamOptions}.
  *
  * @since 0.2.0
  * @category models
@@ -374,7 +376,7 @@ export class SolanaIndexer extends Context.Service<SolanaIndexer, {
    */
   readonly streamNativeBalance: (
     options: SolanaIndexerNativeBalanceOptions
-  ) => Stream.Stream<SolanaNativeBalance, SolanaRpcError>
+  ) => Stream.Stream<SolanaNativeBalance, SolanaRpcError | Schema.SchemaError>
 }>()("@effect-blockchain/solana/SolanaIndexer") {}
 
 // the node's maximum `limit`
@@ -504,12 +506,21 @@ const retrying = <A>(effect: Effect.Effect<A, SolanaRpcError>, retry: Retry) =>
     ? effect
     : Effect.retry(effect, { schedule: retry, while: (error) => JsonRpc.isTransient(error.reason) })
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  maxBatchSize: Schema.optional(Options.PositiveInt)
+})
+
+const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
+
 /**
  * Builds a {@link SolanaIndexer} on the provided {@link SolanaRpc}.
  *
  * - `confirmations` defaults to `SolanaNetwork.defaultConfirmations` for the RPC's network.
  * - `maxBatchSize`, a positive integer, the signatures per `streamTransactions` batch, defaults to
  *   {@link DEFAULT_MAX_BATCH_SIZE}.
+ *
+ * Fails with a `Config.ConfigError` naming the option when an option is out of its range.
  *
  * There is no `maxBlockRange`: `getSignaturesForAddress` takes no slot range to split.
  *
@@ -519,15 +530,13 @@ const retrying = <A>(effect: Effect.Effect<A, SolanaRpcError>, retry: Retry) =>
 export const layer = (options: {
   readonly confirmations?: number | undefined
   readonly maxBatchSize?: number | undefined
-} = {}): Layer.Layer<SolanaIndexer, never, SolanaRpc> =>
+} = {}): Layer.Layer<SolanaIndexer, Config.ConfigError, SolanaRpc> =>
   Layer.effect(
     SolanaIndexer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* SolanaRpc
       const maxBatchSize = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE
-      if (!Number.isSafeInteger(maxBatchSize) || maxBatchSize < 1) {
-        return yield* Effect.die(new RangeError(`maxBatchSize must be a positive integer, got ${maxBatchSize}`))
-      }
       const confirmations = options.confirmations ?? SolanaNetwork.defaultConfirmations(rpc.network)
       const lastConfirmedBlock = rpc.getSlot({ commitment: "finalized" }).pipe(
         Effect.map((slot) => Confirmations.lastConfirmedBlock(slot, confirmations)),
@@ -868,13 +877,10 @@ export const layer = (options: {
         }
       )
 
-      const streamNativeBalance = (
+      const balanceStream = (
         { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }:
           SolanaIndexerNativeBalanceOptions
       ): Stream.Stream<SolanaNativeBalance, SolanaRpcError> => {
-        if (!Number.isSafeInteger(step) || step < 1) {
-          return Stream.die(new RangeError(`step must be a positive safe integer, got ${step}`))
-        }
         if (toBlock !== undefined && fromBlock > toBlock) {
           return Stream.empty
         }
@@ -905,6 +911,8 @@ export const layer = (options: {
         }
         return Stream.paginate(Option.none<SolanaNativeBalance>(), (position) => retrying(sample(position), retry))
       }
+      const streamNativeBalance = (options: SolanaIndexerNativeBalanceOptions) =>
+        Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), balanceStream))
 
       return SolanaIndexer.of({
         lastConfirmedBlock,
