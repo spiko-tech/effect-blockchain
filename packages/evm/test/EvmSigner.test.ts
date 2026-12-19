@@ -3,7 +3,11 @@ import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
 import { describe, expect, it } from "@effect/vitest"
+import * as Config from "effect/Config"
+import * as ConfigProvider from "effect/ConfigProvider"
+import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import { sign } from "viem/accounts"
 
@@ -91,4 +95,43 @@ describe("EvmSigner", () => {
       const overpriced = { ...transaction, maxPriorityFeePerGas: transaction.maxFeePerGas + BigInt(1) }
       expect((yield* Effect.flip(hashSigner(KEY).signTransaction(overpriced)))._tag).toBe("EvmSignerError")
     }))
+
+  describe("layerConfig", () => {
+    class Treasury extends Context.Service<Treasury, EvmSigner.EvmSigner>()("test/Treasury") {}
+    const TreasuryLive = EvmSigner.layerConfig(Treasury, { key: Config.Redacted("TREASURY_KEY") })
+    const env = (env: Record<string, string>) => ConfigProvider.layer(ConfigProvider.fromEnv({ env }))
+    const program = Effect.flatMap(Treasury, (signer) => signer.signTransaction(transaction))
+
+    it.effect("provides the signer whose key it reads from Config", () =>
+      Effect.gen(function*() {
+        const signer = yield* Treasury
+        expect(signer.address).toBe(ADDRESS)
+        expect(yield* program).toBe(SIGNED)
+      }).pipe(Effect.provide(TreasuryLive.pipe(Layer.provide(env({ TREASURY_KEY: KEY }))))))
+
+    it.effect("fails with a ConfigError on a missing key, and an EvmSignerError on an invalid one", () =>
+      Effect.gen(function*() {
+        const missing = yield* Effect.flip(Effect.provide(program, TreasuryLive.pipe(Layer.provide(env({})))))
+        expect(missing._tag).toBe("ConfigError")
+        const invalid = yield* Effect.flip(
+          Effect.provide(program, TreasuryLive.pipe(Layer.provide(env({ TREASURY_KEY: "0x1234" }))))
+        )
+        expect(invalid).toMatchObject({ _tag: "EvmSignerError", cause: new Error("invalid private key") })
+      }))
+
+    it.effect("lets a custody signer replace the in-memory key under the same service", () =>
+      Effect.gen(function*() {
+        expect(yield* Effect.provide(program, Layer.succeed(Treasury, hashSigner(KEY)))).toBe(SIGNED)
+        // two accounts are two services, provided side by side
+        class Payouts extends Context.Service<Payouts, EvmSigner.EvmSigner>()("test/Payouts") {}
+        const addresses = yield* Effect.all([Treasury, Payouts]).pipe(
+          Effect.map((signers) => signers.map((signer) => signer.address)),
+          Effect.provide(Layer.mergeAll(
+            TreasuryLive.pipe(Layer.provide(env({ TREASURY_KEY: KEY }))),
+            Layer.succeed(Payouts, hashSigner(OTHER_KEY, OTHER))
+          ))
+        )
+        expect(addresses).toStrictEqual([ADDRESS, OTHER])
+      }))
+  })
 })

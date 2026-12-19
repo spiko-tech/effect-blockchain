@@ -165,4 +165,10 @@ computes the hash from the transaction, so the caller never chooses the hash tha
 returned signature against the signer's address where the chain allows it. Solana signs the message bytes without
 hashing them, so its adapter is `fromMessageSigner`.
 
+An application declares one `Context.Service` per account, with the `<Chain>Signer` shape, and yields the signer from
+its context. `layerConfig(service, options)` provides that service with `fromPrivateKey`, reading the options from
+`Config`, such as `{ key: Config.Redacted("TREASURY_PRIVATE_KEY") }`. A custody adapter is provided under the same
+service with `Layer.succeed(service, signer)`, so moving an account from an in-memory key to a custody API, in tests or
+in production, changes only the layer that provides it.
+
 Errors never contain a private key.

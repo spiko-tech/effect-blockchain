@@ -1,8 +1,13 @@
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import * as StarknetSigner from "@effect-blockchain/starknet/StarknetSigner"
 import { describe, expect, it } from "@effect/vitest"
+import * as Config from "effect/Config"
+import * as ConfigProvider from "effect/ConfigProvider"
+import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
+import { ec, num } from "starknet"
 
 // the first predeployed account of `starknet-devnet --seed 0`: a public key, never funded on a real network
 const KEY = "0x71d7bb07b9a64f6f78ac4c816aff4da9"
@@ -105,4 +110,48 @@ describe("StarknetSigner", () => {
       const malformed = yield* Effect.flip(signer.signTransaction({ ...invoke, calldata: ["not a felt"] }))
       expect(malformed).toBeInstanceOf(StarknetSigner.StarknetSignerError)
     }))
+
+  describe("layerConfig", () => {
+    class Treasury extends Context.Service<Treasury, StarknetSigner.StarknetSigner>()("test/Treasury") {}
+    const TreasuryLive = StarknetSigner.layerConfig(Treasury, {
+      address: Config.schema(StarknetAddress, "TREASURY_ADDRESS"),
+      key: Config.Redacted("TREASURY_KEY")
+    })
+    const env = (env: Record<string, string>) => ConfigProvider.layer(ConfigProvider.fromEnv({ env }))
+    const program = Effect.flatMap(Treasury, (signer) => signer.signTransaction(invoke))
+
+    it.effect("provides the signer whose address and key it reads from Config", () =>
+      Effect.gen(function*() {
+        expect((yield* Treasury).address).toBe(ADDRESS)
+        expect(yield* program).toStrictEqual(INVOKE_SIGNATURE)
+      }).pipe(Effect.provide(TreasuryLive.pipe(Layer.provide(env({ TREASURY_ADDRESS: ADDRESS, TREASURY_KEY: KEY }))))))
+
+    it.effect("fails with a ConfigError on a missing setting, and a StarknetSignerError on an invalid key", () =>
+      Effect.gen(function*() {
+        const missing = yield* Effect.flip(
+          Effect.provide(program, TreasuryLive.pipe(Layer.provide(env({ TREASURY_KEY: KEY }))))
+        )
+        expect(missing._tag).toBe("ConfigError")
+        const invalid = yield* Effect.flip(
+          Effect.provide(
+            program,
+            TreasuryLive.pipe(Layer.provide(env({ TREASURY_ADDRESS: ADDRESS, TREASURY_KEY: "0x0" })))
+          )
+        )
+        expect(invalid).toMatchObject({ _tag: "StarknetSignerError", cause: new Error("invalid private key") })
+      }))
+
+    it.effect("lets a custody signer replace the in-memory key under the same service", () =>
+      Effect.gen(function*() {
+        const custody = StarknetSigner.fromHashSigner({
+          address: ADDRESS,
+          signHash: (hash) =>
+            Effect.sync(() => {
+              const { r, s } = ec.starkCurve.sign(hash, KEY)
+              return [num.toHex(r), num.toHex(s)]
+            })
+        })
+        expect(yield* Effect.provide(program, Layer.succeed(Treasury, custody))).toStrictEqual(INVOKE_SIGNATURE)
+      }))
+  })
 })

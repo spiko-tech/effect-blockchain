@@ -8,7 +8,10 @@
  *
  * @since 0.2.0
  */
+import * as Config from "effect/Config"
+import type * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import { ec, num } from "starknet"
@@ -111,3 +114,49 @@ export const fromPrivateKey = (options: {
         })
     })
   ))
+
+/**
+ * Provides the signer `service` from an account address and its private key read from `Config`, as
+ * {@link fromPrivateKey} builds it. `service` is a `Context.Service` of the application with a {@link StarknetSigner}
+ * shape, one per account. The layer fails with a `ConfigError` when the address or the key is missing or the address
+ * is malformed, and with a {@link StarknetSignerError} when the key is invalid.
+ *
+ * @example
+ * ```ts
+ * import * as StarknetSigner from "@effect-blockchain/starknet/StarknetSigner"
+ * import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
+ * import * as Config from "effect/Config"
+ * import * as Context from "effect/Context"
+ * import * as Effect from "effect/Effect"
+ * import * as Layer from "effect/Layer"
+ *
+ * class Treasury extends Context.Service<Treasury, StarknetSigner.StarknetSigner>()("app/Treasury") {}
+ * class Payouts extends Context.Service<Payouts, StarknetSigner.StarknetSigner>()("app/Payouts") {}
+ *
+ * declare const kmsSigner: StarknetSigner.StarknetSigner
+ *
+ * const program = Effect.gen(function*() {
+ *   const treasury = yield* Treasury
+ *   const payouts = yield* Payouts
+ *   yield* Effect.log(`treasury ${treasury.address}, payouts ${payouts.address}`)
+ * })
+ *
+ * const SignersLive = Layer.mergeAll(
+ *   StarknetSigner.layerConfig(Treasury, {
+ *     address: Config.schema(StarknetAddress, "TREASURY_ADDRESS"),
+ *     key: Config.Redacted("TREASURY_PRIVATE_KEY")
+ *   }),
+ *   Layer.succeed(Payouts, kmsSigner)
+ * )
+ *
+ * const main = program.pipe(Effect.provide(SignersLive))
+ * ```
+ *
+ * @since 0.10.0
+ * @category layers
+ */
+export const layerConfig = <I>(
+  service: Context.Key<I, StarknetSigner>,
+  options: Config.Wrap<Parameters<typeof fromPrivateKey>[0]>
+): Layer.Layer<I, StarknetSignerError | Config.ConfigError> =>
+  Layer.effect(service, Effect.flatMap(Config.unwrap(options), fromPrivateKey))
