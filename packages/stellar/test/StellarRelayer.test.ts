@@ -41,6 +41,8 @@ const setup = (initial: Node, options?: Parameters<typeof StellarRelayer.layer>[
     StellarRpc.StellarRpc.of({
       network: "Stellar",
       getNetwork: Effect.die("unused"),
+      request: () => Effect.die("unused"),
+      requestAt: () => Effect.die("unused"),
       getLatestLedger: Effect.die("unused"),
       getEvents: () => Effect.die("unused"),
       getLedgers: () => Effect.die("unused"),

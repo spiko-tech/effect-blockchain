@@ -1,6 +1,6 @@
 /**
  * The shared JSON-RPC engine of the `@effect-blockchain` chain packages. Import it for the reasons a chain error
- * carries and for the RPC metrics.
+ * carries, for the RPC metrics and to describe a {@link Method} that the chain packages do not wrap.
  *
  * Every chain error (`EvmRpcError`, `SolanaRpcError`, `StarknetRpcError`, `StellarRpcError`) has a `reason`, matched
  * with `Effect.catchReason`. The metrics are recorded with `effect/Metric`, free when nobody reads them, and their
@@ -211,27 +211,51 @@ export interface Endpoint<Info, E> extends EndpointConfig {
 }
 
 /**
- * A JSON-RPC method: its name, the codec of its params (`undefined`: no `params` member is sent) and the codec of its
- * result, read from a body parsed by `parseBody`.
+ * A JSON-RPC method: its name, the codec of its params and the codec of its result. Each `<Chain>Rpc` sends one with
+ * `request`, and with `requestAt` where the chain has a head, under the rules of
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#methods-the-library-does-not-wrap).
  *
- * @since 0.1.0
+ * `params` encodes to the JSON-RPC `params` member, which is not sent when it encodes to `undefined`. `result` decodes
+ * the `result` member of the reply as standard JSON reads it.
+ *
+ * @since 0.4.0
+ * @category models
+ */
+export interface Method<Params, A> {
+  readonly name: string
+  readonly params: Schema.Codec<Params, Schema.Json | undefined>
+  readonly result: Schema.Codec<A, Schema.Json>
+}
+
+/**
+ * Types a {@link Method} literal, inferring `Params` and `A` from its codecs. See `EvmRpc.EvmRpc` for an example.
+ *
+ * @since 0.4.0
+ * @category constructors
+ */
+export const method = <Params, A>(method: Method<Params, A>): Method<Params, A> => method
+
+/**
+ * A {@link Method} whose result is read from a body parsed by `Options.parseBody`, of type `J`.
+ *
+ * @since 0.4.0
  * @category models
  * @internal
  */
-export interface Method<Params, A, J = Schema.Json> {
+export interface BodyMethod<Params, A, J> {
   readonly name: string
   readonly params: Schema.Codec<Params, Schema.Json | undefined>
   readonly result: Schema.Codec<A, J>
 }
 
 /**
- * Types a {@link Method} literal, inferring `Params` and `A` from its codecs.
+ * Types a {@link BodyMethod} literal, inferring `Params`, `A` and `J` from its codecs.
  *
- * @since 0.2.0
+ * @since 0.4.0
  * @category constructors
  * @internal
  */
-export const method = <Params, A, J = Schema.Json>(method: Method<Params, A, J>): Method<Params, A, J> => method
+export const bodyMethod = <Params, A, J>(method: BodyMethod<Params, A, J>): BodyMethod<Params, A, J> => method
 
 /**
  * Sends one request to one endpoint, with no network check.
@@ -240,7 +264,10 @@ export const method = <Params, A, J = Schema.Json>(method: Method<Params, A, J>)
  * @category models
  * @internal
  */
-export type Send<E, J = Schema.Json> = <Params, A>(method: Method<Params, A, J>, params: Params) => Effect.Effect<A, E>
+export type Send<E, J = Schema.Json> = <Params, A>(
+  method: BodyMethod<Params, A, J>,
+  params: Params
+) => Effect.Effect<A, E>
 
 /**
  * A JSON integer (`1234`) decoded to a `bigint`, e.g. a block number. Encoding fails beyond the safe integers.
@@ -320,7 +347,7 @@ export interface JsonRpc<Info, E, J = Schema.Json> {
   /** The network check then the request, its classification, decoding and span. */
   readonly call: <Params, A>(
     endpoint: Endpoint<Info, E>,
-    method: Method<Params, A, J>,
+    method: BodyMethod<Params, A, J>,
     params: Params
   ) => Effect.Effect<A, E>
   /**
@@ -352,14 +379,18 @@ export interface JsonRpc<Info, E, J = Schema.Json> {
   /** `call`, only on an endpoint whose head reached `toBlock`. */
   readonly callAt: <Params, A>(
     endpoint: Endpoint<Info, E>,
-    method: Method<Params, A, J>,
+    method: BodyMethod<Params, A, J>,
     params: Params,
     toBlock: bigint
   ) => Effect.Effect<A, E>
   /** `call` on each endpoint with `withFallback`. */
-  readonly request: <Params, A>(method: Method<Params, A, J>, params: Params) => Effect.Effect<A, E>
+  readonly request: <Params, A>(method: BodyMethod<Params, A, J>, params: Params) => Effect.Effect<A, E>
   /** `callAt` on each endpoint with `withFallback`. */
-  readonly requestAt: <Params, A>(method: Method<Params, A, J>, params: Params, toBlock: bigint) => Effect.Effect<A, E>
+  readonly requestAt: <Params, A>(
+    method: BodyMethod<Params, A, J>,
+    params: Params,
+    toBlock: bigint
+  ) => Effect.Effect<A, E>
   /** `f` on the endpoint that issued `cursor`, or with `withFallback` when there is no cursor. */
   readonly withCursor: <A>(
     method: string,
@@ -569,7 +600,7 @@ export const make = Effect.fnUntraced(function*<Info, E extends ErrorShape, J = 
       )
     })
 
-  const send = <Params, A>(endpoint: Endpoint, method: Method<Params, A, J>, params: Params) =>
+  const send = <Params, A>(endpoint: Endpoint, method: BodyMethod<Params, A, J>, params: Params) =>
     Effect.gen(function*() {
       const encoded = yield* Schema.encodeEffect(method.params)(params).pipe(
         Effect.mapError((cause) => fail(endpoint, method.name, new Rejected(), cause))
@@ -617,7 +648,7 @@ export const make = Effect.fnUntraced(function*<Info, E extends ErrorShape, J = 
           )
         )).pipe(Effect.flatMap(Effect.fromResult))
 
-  const call = <Params, A>(endpoint: Endpoint, method: Method<Params, A, J>, params: Params) =>
+  const call = <Params, A>(endpoint: Endpoint, method: BodyMethod<Params, A, J>, params: Params) =>
     checkNetwork(endpoint).pipe(Effect.andThen(send(endpoint, method, params)))
 
   const withFallback = <A>(
@@ -684,13 +715,13 @@ export const make = Effect.fnUntraced(function*<Info, E extends ErrorShape, J = 
         Effect.tap((latest) => updateHead(endpoint, latest))
       )
 
-  const callAt = <Params, A>(endpoint: Endpoint, method: Method<Params, A, J>, params: Params, toBlock: bigint) =>
+  const callAt = <Params, A>(endpoint: Endpoint, method: BodyMethod<Params, A, J>, params: Params, toBlock: bigint) =>
     requireHead(endpoint, method.name, toBlock, head(endpoint)).pipe(Effect.andThen(call(endpoint, method, params)))
 
-  const request = <Params, A>(method: Method<Params, A, J>, params: Params) =>
+  const request = <Params, A>(method: BodyMethod<Params, A, J>, params: Params) =>
     withFallback((endpoint) => call(endpoint, method, params))
 
-  const requestAt = <Params, A>(method: Method<Params, A, J>, params: Params, toBlock: bigint) =>
+  const requestAt = <Params, A>(method: BodyMethod<Params, A, J>, params: Params, toBlock: bigint) =>
     withFallback((endpoint) => callAt(endpoint, method, params, toBlock))
 
   const withCursor = <A>(

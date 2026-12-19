@@ -808,6 +808,13 @@ export class SolanaRpc extends Context.Service<SolanaRpc, {
   readonly network: SolanaNetwork
   /** `getGenesisHash`, verified against `network` once per endpoint then served from that check. */
   readonly getGenesisHash: Effect.Effect<SolanaGenesisHash, SolanaRpcError>
+  /**
+   * Sends `method`, a JSON-RPC method this service does not wrap, with fallback, and decodes its result. See
+   * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#methods-the-library-does-not-wrap).
+   *
+   * @since 0.12.0
+   */
+  readonly request: <Params, A>(method: JsonRpc.Method<Params, A>, params: Params) => Effect.Effect<A, SolanaRpcError>
   /** `getSlot` */
   readonly getSlot: (options: {
     readonly commitment: SolanaCommitment
@@ -1306,6 +1313,15 @@ export const layer = (options: {
       return SolanaRpc.of({
         network,
         getGenesisHash: rpc.withFallback(rpc.checkNetwork),
+        request: (method, params) =>
+          rpc.request(
+            JsonRpc.bodyMethod({
+              name: method.name,
+              params: method.params,
+              result: RpcMethods.JsonFromRpcJson.pipe(Schema.decodeTo(method.result))
+            }),
+            params
+          ),
         getSlot: ({ commitment }) => rpc.request(RpcMethods.getSlot, [{ commitment }]),
         getBlockHeight: ({ commitment }) => rpc.request(RpcMethods.getBlockHeight, [{ commitment }]),
         getEpochInfo: ({ commitment }) => rpc.request(RpcMethods.getEpochInfo, [{ commitment }]),

@@ -1,3 +1,4 @@
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { StellarAccountAddress, StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
 import { StellarContractEvent } from "@effect-blockchain/stellar/StellarContractEvent"
 import { toPassphrase } from "@effect-blockchain/stellar/StellarNetwork"
@@ -847,5 +848,49 @@ describe("layerConfig", () => {
       // @ts-expect-error a plain string url is rejected
       endpoints: Config.all([Config.all({ name: Config.succeed("a"), url: Config.String("STELLAR_RPC_URL") })])
     })
+  })
+})
+
+describe("StellarRpc.request", () => {
+  const feeStats = JsonRpc.method({
+    name: "getFeeStats",
+    params: Schema.Undefined,
+    result: Schema.Struct({ latestLedger: Schema.Number })
+  })
+  const latest = (sequence: number) => () => ({
+    result: { id: "ab".repeat(32), protocolVersion: 23, sequence }
+  })
+
+  it.effect("sends the method and decodes its result", () => {
+    const { calls, run } = setup({ a: { getFeeStats: () => ({ result: { latestLedger: 100, extra: true } }) } })
+    return run((rpc) => rpc.request(feeStats, undefined)).pipe(Effect.map((result) => {
+      expect(result).toStrictEqual({ latestLedger: 100 })
+      expect(calls).toStrictEqual(["a:getNetwork", "a:getFeeStats"])
+    }))
+  })
+
+  it.effect("fails with the reason of the Stellar error code", () => {
+    const { run } = setup({ a: { getFeeStats: () => ({ error: { code: -32603, message: "internal" } }) } })
+    return run((rpc) => Effect.flip(rpc.request(feeStats, undefined))).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "Unavailable" }, method: "getFeeStats", code: -32603 })
+    }))
+  })
+
+  it.effect("requestAt skips an endpoint whose latest ledger is below the ledger", () => {
+    const reply = () => ({ result: { latestLedger: 20 } })
+    const { calls, run } = setup({
+      a: { getLatestLedger: latest(5), getFeeStats: reply },
+      b: { getLatestLedger: latest(20), getFeeStats: reply }
+    })
+    return run((rpc) => rpc.requestAt(feeStats, undefined, BigInt(10))).pipe(Effect.map((result) => {
+      expect(result).toStrictEqual({ latestLedger: 20 })
+      expect(calls).toStrictEqual([
+        "a:getNetwork",
+        "a:getLatestLedger",
+        "b:getNetwork",
+        "b:getLatestLedger",
+        "b:getFeeStats"
+      ])
+    }))
   })
 })

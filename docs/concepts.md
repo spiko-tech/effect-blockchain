@@ -39,6 +39,24 @@ A paging cursor (`getEvents` on Starknet and Stellar, `getLedgers` and `getTrans
 of the endpoint that issued it, and the next page is only sent to that endpoint, with no fallback. The first endpoint
 with that name receives it, so give each endpoint its own name.
 
+## Methods the library does not wrap
+
+A JSON-RPC method that a `<Chain>Rpc` does not wrap, such as a provider method (`alchemy_getAssetTransfers`, the
+Helius DAS methods) or a client namespace (`trace_filter`), is described with
+[`JsonRpc.method`](https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/JsonRpc.ts): its
+`name`, a `params` codec to the JSON-RPC `params` (none is sent when it encodes to `undefined`) and a `result` codec
+from the JSON of the reply's `result`.
+
+`<Chain>Rpc.request(method, params)` sends it like a wrapped method: endpoint fallback, retries, the network check,
+spans, metrics, and a `<Chain>RpcError` whose `reason` follows the error codes of the chain. Params that do not encode
+fail with `Rejected` before any request, and a result that does not decode fails with `InvalidResponse`.
+
+`<Chain>Rpc.requestAt(method, params, toBlock)` is only answered by an endpoint whose head has reached `toBlock`: the
+block number on EVM and Starknet, the ledger sequence on Stellar. An endpoint below it fails with `Lagging` and the
+call moves to the next one. Solana has no `requestAt`, as its head depends on the commitment: pass `minContextSlot` in
+the params of a method that takes it. On Solana, an integer of the reply is a `number`, or its decimal string beyond
+`Number.MAX_SAFE_INTEGER`, so that it is never rounded.
+
 ## Archive endpoints on Stellar
 
 A Stellar RPC node retains about 7 days of ledgers by default, and less on some providers. An endpoint configured with

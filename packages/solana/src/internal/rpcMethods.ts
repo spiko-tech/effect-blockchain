@@ -43,6 +43,26 @@ const JsonFromRpc = RpcJson.pipe(
   )
 )
 
+const toStandardJson = (value: RpcJson): Schema.Json => {
+  if (typeof value === "bigint") return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString()
+  if (value === null || typeof value !== "object") return value
+  if (Array.isArray(value)) return value.map(toStandardJson)
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, toStandardJson(item)]))
+}
+
+/**
+ * A body read back as standard JSON for a `JsonRpc.Method`: a safe integer is a `number`, a larger one its decimal
+ * string, never rounded.
+ *
+ * @internal
+ */
+export const JsonFromRpcJson: Schema.Codec<Schema.Json, RpcJson> = RpcJson.pipe(
+  Schema.decodeTo(
+    Schema.Json,
+    SchemaTransformation.transform<Schema.Json, RpcJson>({ decode: toStandardJson, encode: (json) => json })
+  )
+)
+
 // a small JSON integer read as a `number`, e.g. an account index
 const NumberFromBigInt = Schema.BigInt.pipe(
   Schema.decodeTo(Schema.Int, SchemaTransformation.transform({ decode: Number, encode: BigInt }))
@@ -164,24 +184,24 @@ const withContext = <S extends Schema.Top>(value: S) =>
   Schema.Struct({ context: Schema.Struct({ slot: Schema.BigInt }), value })
 
 /** @internal */
-export const getGenesisHash = JsonRpc.method({ name: "getGenesisHash", params: NoParams, result: Schema.String })
+export const getGenesisHash = JsonRpc.bodyMethod({ name: "getGenesisHash", params: NoParams, result: Schema.String })
 
 /** @internal */
-export const getSlot = JsonRpc.method({
+export const getSlot = JsonRpc.bodyMethod({
   name: "getSlot",
   params: withCommitment,
   result: Schema.BigInt
 })
 
 /** @internal */
-export const getBlockHeight = JsonRpc.method({
+export const getBlockHeight = JsonRpc.bodyMethod({
   name: "getBlockHeight",
   params: withCommitment,
   result: Schema.BigInt
 })
 
 /** @internal */
-export const getEpochInfo = JsonRpc.method({
+export const getEpochInfo = JsonRpc.bodyMethod({
   name: "getEpochInfo",
   params: withCommitment,
   result: Schema.Struct({
@@ -194,7 +214,7 @@ export const getEpochInfo = JsonRpc.method({
 })
 
 /** @internal */
-export const getSignatureStatuses = JsonRpc.method({
+export const getSignatureStatuses = JsonRpc.bodyMethod({
   name: "getSignatureStatuses",
   params: Schema.Tuple([
     Schema.Array(SolanaTransactionHash),
@@ -213,14 +233,14 @@ export const getSignatureStatuses = JsonRpc.method({
 })
 
 /** @internal */
-export const getBalance = JsonRpc.method({
+export const getBalance = JsonRpc.bodyMethod({
   name: "getBalance",
   params: Schema.Tuple([SolanaAddress, Schema.Struct({ commitment: Commitment })]),
   result: Schema.Struct({ context: Schema.Struct({ slot: Schema.BigInt }), value: Schema.BigInt })
 })
 
 /** @internal */
-export const getBlockTime = JsonRpc.method({
+export const getBlockTime = JsonRpc.bodyMethod({
   name: "getBlockTime",
   params: Schema.Tuple([JsonRpc.BigIntFromInt]),
   // `null` when the node has no time for the block
@@ -237,14 +257,14 @@ export const getBlockTime = JsonRpc.method({
 export const maxBlocksLimit = 500_000
 
 /** @internal */
-export const getBlocksWithLimit = JsonRpc.method({
+export const getBlocksWithLimit = JsonRpc.bodyMethod({
   name: "getBlocksWithLimit",
   params: Schema.Tuple([JsonRpc.BigIntFromInt, Schema.Int, Schema.Struct({ commitment: Commitment })]),
   result: Schema.Array(Schema.BigInt)
 })
 
 const tokenAccountsBy = <Name extends string>(name: Name) =>
-  JsonRpc.method({
+  JsonRpc.bodyMethod({
     name,
     params: Schema.Tuple([
       SolanaAddress,
@@ -301,7 +321,7 @@ const accountConfig = (encoding: keyof typeof accountData) =>
 
 /** @internal */
 export const getAccountInfo = (encoding: keyof typeof accountData) =>
-  JsonRpc.method({
+  JsonRpc.bodyMethod({
     name: "getAccountInfo",
     params: Schema.Tuple([SolanaAddress, accountConfig(encoding)]),
     // `null` for an address that holds no account
@@ -309,7 +329,7 @@ export const getAccountInfo = (encoding: keyof typeof accountData) =>
   })
 
 /** @internal */
-export const getSignaturesForAddress = JsonRpc.method({
+export const getSignaturesForAddress = JsonRpc.bodyMethod({
   name: "getSignaturesForAddress",
   params: Schema.Tuple([
     SolanaAddress,
@@ -340,7 +360,7 @@ export const maxSupportedTransactionVersion = 1
 
 /** @internal */
 export const getTransaction = (encoding: keyof typeof transactions) =>
-  JsonRpc.method({
+  JsonRpc.bodyMethod({
     name: "getTransaction",
     params: Schema.Tuple([
       SolanaTransactionHash,
@@ -360,7 +380,7 @@ export const getTransaction = (encoding: keyof typeof transactions) =>
   })
 
 /** @internal */
-export const getLatestBlockhash = JsonRpc.method({
+export const getLatestBlockhash = JsonRpc.bodyMethod({
   name: "getLatestBlockhash",
   params: withCommitment,
   result: Schema.Struct({
@@ -370,7 +390,7 @@ export const getLatestBlockhash = JsonRpc.method({
 })
 
 /** @internal */
-export const simulateTransaction = JsonRpc.method({
+export const simulateTransaction = JsonRpc.bodyMethod({
   name: "simulateTransaction",
   params: Schema.Tuple([
     Schema.String,
@@ -392,14 +412,14 @@ export const simulateTransaction = JsonRpc.method({
 })
 
 /** @internal */
-export const getRecentPrioritizationFees = JsonRpc.method({
+export const getRecentPrioritizationFees = JsonRpc.bodyMethod({
   name: "getRecentPrioritizationFees",
   params: Schema.Tuple([Schema.Array(SolanaAddress)]),
   result: Schema.Array(Schema.Struct({ slot: Schema.BigInt, prioritizationFee: Schema.BigInt }))
 })
 
 /** @internal */
-export const sendTransaction = JsonRpc.method({
+export const sendTransaction = JsonRpc.bodyMethod({
   name: "sendTransaction",
   params: Schema.Tuple([
     Schema.String,
@@ -430,7 +450,7 @@ const Reward = Schema.Struct({
 })
 
 /** @internal */
-export const getBlock = JsonRpc.method({
+export const getBlock = JsonRpc.bodyMethod({
   name: "getBlock",
   params: Schema.Tuple([
     JsonRpc.BigIntFromInt,
@@ -462,14 +482,14 @@ export const getBlock = JsonRpc.method({
 })
 
 /** @internal */
-export const getBlockCommitment = JsonRpc.method({
+export const getBlockCommitment = JsonRpc.bodyMethod({
   name: "getBlockCommitment",
   params: Schema.Tuple([JsonRpc.BigIntFromInt]),
   result: Schema.Struct({ commitment: Schema.NullOr(Slots), totalStake: Schema.BigInt })
 })
 
 /** @internal */
-export const getBlockProduction = JsonRpc.method({
+export const getBlockProduction = JsonRpc.bodyMethod({
   name: "getBlockProduction",
   params: Schema.Tuple([Schema.Struct({
     commitment: Commitment,
@@ -486,7 +506,7 @@ export const getBlockProduction = JsonRpc.method({
 })
 
 /** @internal */
-export const getBlocks = JsonRpc.method({
+export const getBlocks = JsonRpc.bodyMethod({
   name: "getBlocks",
   // the node reads a second parameter as the end slot or as the config
   params: Schema.Union([
@@ -497,38 +517,42 @@ export const getBlocks = JsonRpc.method({
 })
 
 /** @internal */
-export const getFirstAvailableBlock = JsonRpc.method({
+export const getFirstAvailableBlock = JsonRpc.bodyMethod({
   name: "getFirstAvailableBlock",
   params: NoParams,
   result: Schema.BigInt
 })
 
 /** @internal */
-export const minimumLedgerSlot = JsonRpc.method({ name: "minimumLedgerSlot", params: NoParams, result: Schema.BigInt })
+export const minimumLedgerSlot = JsonRpc.bodyMethod({
+  name: "minimumLedgerSlot",
+  params: NoParams,
+  result: Schema.BigInt
+})
 
 /** @internal */
-export const getHighestSnapshotSlot = JsonRpc.method({
+export const getHighestSnapshotSlot = JsonRpc.bodyMethod({
   name: "getHighestSnapshotSlot",
   params: NoParams,
   result: Schema.Struct({ full: Schema.BigInt, incremental: optionalNullable(Schema.BigInt) })
 })
 
 /** @internal */
-export const getMaxRetransmitSlot = JsonRpc.method({
+export const getMaxRetransmitSlot = JsonRpc.bodyMethod({
   name: "getMaxRetransmitSlot",
   params: NoParams,
   result: Schema.BigInt
 })
 
 /** @internal */
-export const getMaxShredInsertSlot = JsonRpc.method({
+export const getMaxShredInsertSlot = JsonRpc.bodyMethod({
   name: "getMaxShredInsertSlot",
   params: NoParams,
   result: Schema.BigInt
 })
 
 /** @internal */
-export const getSlotLeader = JsonRpc.method({
+export const getSlotLeader = JsonRpc.bodyMethod({
   name: "getSlotLeader",
   params: Schema.Tuple([Schema.Struct({
     commitment: Commitment,
@@ -546,14 +570,14 @@ export const getSlotLeader = JsonRpc.method({
 export const maxSlotLeadersLimit = 5000
 
 /** @internal */
-export const getSlotLeaders = JsonRpc.method({
+export const getSlotLeaders = JsonRpc.bodyMethod({
   name: "getSlotLeaders",
   params: Schema.Tuple([JsonRpc.BigIntFromInt, Schema.Int]),
   result: Schema.Array(SolanaAddress)
 })
 
 /** @internal */
-export const getLeaderSchedule = JsonRpc.method({
+export const getLeaderSchedule = JsonRpc.bodyMethod({
   name: "getLeaderSchedule",
   params: Schema.Tuple([
     // `null` for the current epoch
@@ -565,7 +589,7 @@ export const getLeaderSchedule = JsonRpc.method({
 })
 
 /** @internal */
-export const getRecentPerformanceSamples = JsonRpc.method({
+export const getRecentPerformanceSamples = JsonRpc.bodyMethod({
   name: "getRecentPerformanceSamples",
   params: Schema.Union([NoParams, Schema.Tuple([Schema.Int])]),
   result: Schema.Array(Schema.Struct({
@@ -579,7 +603,7 @@ export const getRecentPerformanceSamples = JsonRpc.method({
 
 /** @internal */
 export const getMultipleAccounts = (encoding: keyof typeof accountData) =>
-  JsonRpc.method({
+  JsonRpc.bodyMethod({
     name: "getMultipleAccounts",
     params: Schema.Tuple([Schema.Array(SolanaAddress), accountConfig(encoding)]),
     result: withContext(Schema.Array(Schema.NullOr(account(encoding))))
@@ -599,7 +623,7 @@ const AccountFilter = Schema.Union([
 
 /** @internal */
 export const getProgramAccounts = (encoding: keyof typeof accountData) =>
-  JsonRpc.method({
+  JsonRpc.bodyMethod({
     name: "getProgramAccounts",
     params: Schema.Tuple([
       SolanaAddress,
@@ -616,7 +640,7 @@ export const getProgramAccounts = (encoding: keyof typeof accountData) =>
   })
 
 /** @internal */
-export const getLargestAccounts = JsonRpc.method({
+export const getLargestAccounts = JsonRpc.bodyMethod({
   name: "getLargestAccounts",
   params: Schema.Tuple([Schema.Struct({
     commitment: Commitment,
@@ -626,21 +650,21 @@ export const getLargestAccounts = JsonRpc.method({
 })
 
 /** @internal */
-export const getMinimumBalanceForRentExemption = JsonRpc.method({
+export const getMinimumBalanceForRentExemption = JsonRpc.bodyMethod({
   name: "getMinimumBalanceForRentExemption",
   params: Schema.Tuple([Schema.Int, Schema.Struct({ commitment: Commitment })]),
   result: Schema.BigInt
 })
 
 /** @internal */
-export const getTokenAccountBalance = JsonRpc.method({
+export const getTokenAccountBalance = JsonRpc.bodyMethod({
   name: "getTokenAccountBalance",
   params: Schema.Tuple([SolanaAddress, Schema.Struct({ commitment: Commitment })]),
   result: withContext(TokenAmount)
 })
 
 /** @internal */
-export const getTokenLargestAccounts = JsonRpc.method({
+export const getTokenLargestAccounts = JsonRpc.bodyMethod({
   name: "getTokenLargestAccounts",
   params: Schema.Tuple([SolanaAddress, Schema.Struct({ commitment: Commitment })]),
   result: withContext(Schema.Array(Schema.StructWithRest(
@@ -650,7 +674,7 @@ export const getTokenLargestAccounts = JsonRpc.method({
 })
 
 /** @internal */
-export const getTokenSupply = JsonRpc.method({
+export const getTokenSupply = JsonRpc.bodyMethod({
   name: "getTokenSupply",
   params: Schema.Tuple([SolanaAddress, Schema.Struct({ commitment: Commitment })]),
   result: withContext(TokenAmount)
@@ -662,7 +686,7 @@ const contextConfig = Schema.Struct({
 })
 
 /** @internal */
-export const getFeeForMessage = JsonRpc.method({
+export const getFeeForMessage = JsonRpc.bodyMethod({
   name: "getFeeForMessage",
   params: Schema.Tuple([Schema.String, contextConfig]),
   // `null` when the message's blockhash has expired
@@ -670,45 +694,45 @@ export const getFeeForMessage = JsonRpc.method({
 })
 
 /** @internal */
-export const getTransactionCount = JsonRpc.method({
+export const getTransactionCount = JsonRpc.bodyMethod({
   name: "getTransactionCount",
   params: Schema.Tuple([contextConfig]),
   result: Schema.BigInt
 })
 
 /** @internal */
-export const isBlockhashValid = JsonRpc.method({
+export const isBlockhashValid = JsonRpc.bodyMethod({
   name: "isBlockhashValid",
   params: Schema.Tuple([Schema.String, contextConfig]),
   result: withContext(Schema.Boolean)
 })
 
 /** @internal */
-export const requestAirdrop = JsonRpc.method({
+export const requestAirdrop = JsonRpc.bodyMethod({
   name: "requestAirdrop",
   params: Schema.Tuple([SolanaAddress, JsonRpc.BigIntFromInt, Schema.Struct({ commitment: Commitment })]),
   result: SolanaTransactionHash
 })
 
 /** @internal */
-export const getHealth = JsonRpc.method({ name: "getHealth", params: NoParams, result: Schema.Literal("ok") })
+export const getHealth = JsonRpc.bodyMethod({ name: "getHealth", params: NoParams, result: Schema.Literal("ok") })
 
 /** @internal */
-export const getVersion = JsonRpc.method({
+export const getVersion = JsonRpc.bodyMethod({
   name: "getVersion",
   params: NoParams,
   result: Schema.Struct({ "solana-core": Schema.String, "feature-set": optionalNullable(NumberFromBigInt) })
 })
 
 /** @internal */
-export const getIdentity = JsonRpc.method({
+export const getIdentity = JsonRpc.bodyMethod({
   name: "getIdentity",
   params: NoParams,
   result: Schema.Struct({ identity: SolanaAddress })
 })
 
 /** @internal */
-export const getClusterNodes = JsonRpc.method({
+export const getClusterNodes = JsonRpc.bodyMethod({
   name: "getClusterNodes",
   params: NoParams,
   // the socket addresses, `version`, `featureSet` and `shredVersion` kept raw
@@ -716,7 +740,7 @@ export const getClusterNodes = JsonRpc.method({
 })
 
 /** @internal */
-export const getEpochSchedule = JsonRpc.method({
+export const getEpochSchedule = JsonRpc.bodyMethod({
   name: "getEpochSchedule",
   params: NoParams,
   result: Schema.Struct({
@@ -729,7 +753,7 @@ export const getEpochSchedule = JsonRpc.method({
 })
 
 /** @internal */
-export const getSupply = JsonRpc.method({
+export const getSupply = JsonRpc.bodyMethod({
   name: "getSupply",
   params: Schema.Tuple([Schema.Struct({
     commitment: Commitment,
@@ -756,7 +780,7 @@ const VoteAccount = Schema.Struct({
 })
 
 /** @internal */
-export const getVoteAccounts = JsonRpc.method({
+export const getVoteAccounts = JsonRpc.bodyMethod({
   name: "getVoteAccounts",
   params: Schema.Tuple([Schema.Struct({
     commitment: Commitment,
@@ -768,28 +792,28 @@ export const getVoteAccounts = JsonRpc.method({
 })
 
 /** @internal */
-export const getStakeMinimumDelegation = JsonRpc.method({
+export const getStakeMinimumDelegation = JsonRpc.bodyMethod({
   name: "getStakeMinimumDelegation",
   params: withCommitment,
   result: withContext(Schema.BigInt)
 })
 
 /** @internal */
-export const getInflationGovernor = JsonRpc.method({
+export const getInflationGovernor = JsonRpc.bodyMethod({
   name: "getInflationGovernor",
   params: withCommitment,
   result: Schema.Struct({ initial: Float, terminal: Float, taper: Float, foundation: Float, foundationTerm: Float })
 })
 
 /** @internal */
-export const getInflationRate = JsonRpc.method({
+export const getInflationRate = JsonRpc.bodyMethod({
   name: "getInflationRate",
   params: NoParams,
   result: Schema.Struct({ total: Float, validator: Float, foundation: Float, epoch: Schema.BigInt })
 })
 
 /** @internal */
-export const getInflationReward = JsonRpc.method({
+export const getInflationReward = JsonRpc.bodyMethod({
   name: "getInflationReward",
   params: Schema.Tuple([
     Schema.Array(SolanaAddress),

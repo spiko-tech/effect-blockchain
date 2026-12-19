@@ -18,6 +18,7 @@ import * as TestClock from "effect/testing/TestClock"
 
 // the `SolanaRpc` members these tests never call
 const unused = {
+  request: () => Effect.die("unused"),
   getFirstAvailableBlock: Effect.die("unused"),
   minimumLedgerSlot: Effect.die("unused"),
   getHighestSnapshotSlot: Effect.die("unused"),

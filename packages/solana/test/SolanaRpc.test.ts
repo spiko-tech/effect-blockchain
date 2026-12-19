@@ -1,4 +1,4 @@
-import type * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
-import type * as Schema from "effect/Schema"
+import * as Schema from "effect/Schema"
 
 type Reply = { readonly result: Schema.Json } | { readonly error: { code: number; message: string } } | Response
 type Node = Record<
@@ -786,6 +786,40 @@ describe("SolanaRpc standard methods", () => {
         value: [{ address: OWNER, amount: BigInt("18446744073709551615"), decimals: 6, uiAmountString: "1" }]
       })
       expect(fee).toStrictEqual({ slot: BigInt(3), value: null })
+    }))
+  })
+})
+
+describe("SolanaRpc.request", () => {
+  const getAsset = JsonRpc.method({
+    name: "getAsset",
+    params: Schema.Struct({ id: Schema.String }),
+    result: Schema.Struct({ decimals: Schema.Number, supply: Schema.String })
+  })
+
+  it.effect("reads a safe integer as a number and a larger one as its decimal string", () => {
+    let params: Schema.Json | undefined
+    const { calls, run } = setup({
+      a: {
+        getAsset: (p) => {
+          params = p
+          return raw(`"result":{"decimals":6,"supply":18446744073709551615}`)()
+        }
+      }
+    })
+    return run((rpc) => rpc.request(getAsset, { id: ADDRESS })).pipe(Effect.map((result) => {
+      expect(result).toStrictEqual({ decimals: 6, supply: "18446744073709551615" })
+      expect(params).toStrictEqual({ id: ADDRESS })
+      expect(calls).toStrictEqual(["a:getGenesisHash", "a:getAsset"])
+    }))
+  })
+
+  it.effect("fails with the reason of the Solana error code, after the fallback", () => {
+    const lagging = () => ({ error: { code: -32016, message: "Minimum context slot has not been reached" } })
+    const { calls, run } = setup({ a: { getAsset: lagging }, b: { getAsset: lagging } })
+    return run((rpc) => Effect.flip(rpc.request(getAsset, { id: ADDRESS }))).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "Lagging" }, method: "getAsset", endpoint: "b", code: -32016 })
+      expect(calls).toStrictEqual(["a:getGenesisHash", "a:getAsset", "b:getGenesisHash", "b:getAsset"])
     }))
   })
 })

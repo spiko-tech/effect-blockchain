@@ -52,6 +52,8 @@ type FetchOptions = { readonly retry?: Schedule.Schedule<unknown, StarknetRpc.St
 
 // the members of StarknetRpc these tests never call
 const unused = {
+  request: () => Effect.die("unused"),
+  requestAt: () => Effect.die("unused"),
   addDeclareTransaction: () => Effect.die("unused"),
   specVersion: Effect.die("unused"),
   blockHashAndNumber: Effect.die("unused"),

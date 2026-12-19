@@ -351,6 +351,23 @@ export class StarknetRpc extends Context.Service<StarknetRpc, {
   /** `starknet_blockNumber` */
   readonly blockNumber: Effect.Effect<bigint, StarknetRpcError>
   /**
+   * Sends `method`, a JSON-RPC method this service does not wrap, with fallback, and decodes its result. See
+   * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#methods-the-library-does-not-wrap).
+   *
+   * @since 0.10.0
+   */
+  readonly request: <Params, A>(method: JsonRpc.Method<Params, A>, params: Params) => Effect.Effect<A, StarknetRpcError>
+  /**
+   * `request`, only answered by an endpoint whose head has reached `toBlock`.
+   *
+   * @since 0.10.0
+   */
+  readonly requestAt: <Params, A>(
+    method: JsonRpc.Method<Params, A>,
+    params: Params,
+    toBlock: bigint
+  ) => Effect.Effect<A, StarknetRpcError>
+  /**
    * `starknet_getBlockWithTxHashes`, only answered by an endpoint whose head has reached `blockNumber`. A pre-confirmed
    * block fails with `InvalidResponse`.
    */
@@ -793,6 +810,8 @@ export const layer = (options: {
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
         blockNumber: rpc.withFallback(rpc.head),
+        request: rpc.request,
+        requestAt: rpc.requestAt,
         getBlockWithTxHashes: ({ blockNumber }) =>
           rpc.requestAt(RpcMethods.getBlockWithTxHashes, { block_id: { block_number: blockNumber } }, blockNumber),
         getEvents,

@@ -1,4 +1,4 @@
-import type * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import { EvmLog } from "@effect-blockchain/evm/EvmLog"
@@ -1141,5 +1141,63 @@ describe("layerConfig", () => {
       // @ts-expect-error a plain string url is rejected
       endpoints: Config.all([Config.all({ name: Config.succeed("a"), url: Config.String("ETHEREUM_RPC_URL") })])
     })
+  })
+})
+
+describe("EvmRpc.request", () => {
+  const traceFilter = JsonRpc.method({
+    name: "trace_filter",
+    params: Schema.Tuple([Schema.Struct({ fromBlock: Schema.String, toBlock: Schema.String })]),
+    result: Schema.Array(Schema.Struct({ blockNumber: Schema.Number }))
+  })
+  const traces = () => ({ result: [{ blockNumber: 150, subtraces: 0 }] })
+
+  it.effect("sends the encoded params, decodes the result and falls back on a JSON-RPC error", () => {
+    let params: ReadonlyArray<Schema.Json> = []
+    const { calls, run } = setup({
+      a: {},
+      b: {
+        trace_filter: (p) => {
+          params = p
+          return traces()
+        }
+      }
+    })
+    return run((rpc) => rpc.request(traceFilter, [{ fromBlock: "0x64", toBlock: "0xc8" }])).pipe(
+      Effect.map((result) => {
+        expect(result).toStrictEqual([{ blockNumber: 150 }])
+        expect(params).toStrictEqual([{ fromBlock: "0x64", toBlock: "0xc8" }])
+        expect(calls).toStrictEqual(["a:eth_chainId", "a:trace_filter", "b:eth_chainId", "b:trace_filter"])
+      })
+    )
+  })
+
+  it.effect("fails with the reason of the EVM error code, and InvalidResponse on a result that does not decode", () =>
+    Effect.gen(function*() {
+      const limited = setup({ a: { trace_filter: () => ({ error: { code: -32005, message: "limit exceeded" } }) } })
+      expect(yield* limited.run((rpc) => Effect.flip(rpc.request(traceFilter, [{ fromBlock: "0x1", toBlock: "0x2" }]))))
+        .toMatchObject({ reason: { _tag: "Unavailable" }, method: "trace_filter", endpoint: "a", code: -32005 })
+      const invalid = setup({ a: { trace_filter: () => ({ result: [{ blockNumber: "0x96" }] }) } })
+      expect(yield* invalid.run((rpc) => Effect.flip(rpc.request(traceFilter, [{ fromBlock: "0x1", toBlock: "0x2" }]))))
+        .toMatchObject({ reason: { _tag: "InvalidResponse" }, method: "trace_filter" })
+    }))
+
+  it.effect("requestAt skips an endpoint whose head is below the block", () => {
+    const { calls, run } = setup({
+      a: { eth_blockNumber: head(150), trace_filter: traces },
+      b: { eth_blockNumber: head(250), trace_filter: traces }
+    })
+    return run((rpc) => rpc.requestAt(traceFilter, [{ fromBlock: "0x64", toBlock: "0xc8" }], BigInt(200))).pipe(
+      Effect.map((result) => {
+        expect(result).toStrictEqual([{ blockNumber: 150 }])
+        expect(calls).toStrictEqual([
+          "a:eth_chainId",
+          "a:eth_blockNumber",
+          "b:eth_chainId",
+          "b:eth_blockNumber",
+          "b:trace_filter"
+        ])
+      })
+    )
   })
 })

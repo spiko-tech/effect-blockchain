@@ -185,6 +185,8 @@ const ENDS = (before: number, after: number) =>
 
 // the members of EvmRpc these tests never call
 const unused = {
+  request: () => Effect.die("unused"),
+  requestAt: () => Effect.die("unused"),
   getBlockByHash: () => Effect.die("unused"),
   getBlockTransactionCountByHash: () => Effect.die("unused"),
   getBlockTransactionCountByNumber: () => Effect.die("unused"),
