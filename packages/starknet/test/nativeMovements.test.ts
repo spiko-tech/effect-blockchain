@@ -5,7 +5,6 @@ import { describe, expect, it } from "@effect/vitest"
 import * as Option from "effect/Option"
 import {
   type AddressTransaction,
-  blocksToRead,
   decodeTransfer,
   inChainOrder,
   movementOf,
@@ -95,30 +94,6 @@ const transaction = (value: number, block: number, transactionIndex?: number): A
   transactionIndex
 })
 
-describe("blocksToRead", () => {
-  it.each([
-    { name: "no transaction", transactions: [], expected: [] },
-    { name: "one transaction per block", transactions: [transaction(1, 10), transaction(2, 11)], expected: [] },
-    {
-      name: "several transactions with their index",
-      transactions: [transaction(1, 10, 0), transaction(2, 10, 3)],
-      expected: []
-    },
-    {
-      name: "several transactions without index",
-      transactions: [transaction(1, 10), transaction(2, 10), transaction(3, 12), transaction(4, 12)],
-      expected: [BigInt(10), BigInt(12)]
-    },
-    {
-      name: "several transactions, one without index",
-      transactions: [transaction(1, 10, 2), transaction(2, 10)],
-      expected: [BigInt(10)]
-    }
-  ])("$name", ({ expected, transactions }) => {
-    expect(blocksToRead(transactions)).toStrictEqual(expected)
-  })
-})
-
 describe("inChainOrder", () => {
   const order = (...args: Parameters<typeof inChainOrder>) => inChainOrder(...args).map((each) => each.transactionHash)
 
@@ -154,6 +129,7 @@ describe("movementOf", () => {
   const movement = (fields: Partial<ReturnType<typeof movementOf>>) => ({
     transactionHash: hash(1),
     block: BigInt(10),
+    blockTimestamp: BigInt(1700000000),
     valueIn: BigInt(0),
     valueOut: BigInt(0),
     fee: BigInt(0),
@@ -232,6 +208,6 @@ describe("movementOf", () => {
     },
     { name: "no event", receipt: receipt([], BigInt(2)), expected: movement({}) }
   ])("$name", ({ expected, receipt }) => {
-    expect(movementOf(STRK_TOKEN_ADDRESS, A, receipt)).toStrictEqual(expected)
+    expect(movementOf(STRK_TOKEN_ADDRESS, A, receipt, BigInt(1700000000))).toStrictEqual(expected)
   })
 })

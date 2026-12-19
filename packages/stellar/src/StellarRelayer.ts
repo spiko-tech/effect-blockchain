@@ -471,11 +471,19 @@ export const layer = (options: {
           const simulate = Effect.fnUntraced(function*(operations: ReadonlyArray<xdr.Operation>) {
             const simulation = yield* rpc.simulateTransaction({ transaction: yield* build(operations, fee) })
             if ("error" in simulation) {
-              return yield* new StellarSimulationError({ reason: new SimulationFailed({ error: simulation.error }) })
+              return yield* new StellarSimulationError({
+                reason: new SimulationFailed({ error: simulation.error }),
+                cause: new Error(`simulateTransaction answered ${simulation.error}`)
+              })
             }
             // signed as is, the invocation would fail in a ledger on its archived entries and still pay its fee
             if (simulation.restorePreamble !== undefined) {
-              return yield* new StellarSimulationError({ reason: new RestoreRequired(simulation.restorePreamble) })
+              return yield* new StellarSimulationError({
+                reason: new RestoreRequired(simulation.restorePreamble),
+                cause: new Error(
+                  `simulateTransaction answered a restorePreamble of ${simulation.restorePreamble.minResourceFee} stroops`
+                )
+              })
             }
             return simulation
           })
@@ -490,7 +498,10 @@ export const layer = (options: {
               : undefined
             const authorizer = [signer, ...cosigners].find((each) => each.address === address)
             if (authorizer?.signAuthEntry === undefined) {
-              return yield* new StellarSimulationError({ reason: new UnsupportedAuth() })
+              return yield* new StellarSimulationError({
+                reason: new UnsupportedAuth(),
+                cause: new Error(`no signer covers the authorization entry of ${address ?? entry.credentials.type}`)
+              })
             }
             const validity = Number(maxLedger)
             const preimage = buildAuthorizationEntryPreimage(entry, validity, networkPassphrase)
@@ -860,11 +871,13 @@ export class RestoreRequired extends Schema.TaggedError<RestoreRequired>()("Rest
 }) {}
 
 /**
- * A Soroban invocation could not be prepared for signing, for a `reason` matched with `Effect.catchReason`.
+ * A Soroban invocation could not be prepared for signing, for a `reason` matched with `Effect.catchReason`: `cause`
+ * holds the `simulateTransaction` reply, or names the authorization entry no signer covers.
  *
  * @since 0.2.0
  * @category errors
  */
 export class StellarSimulationError extends Schema.TaggedError<StellarSimulationError>()("StellarSimulationError", {
-  reason: Schema.Union([SimulationFailed, UnsupportedAuth, RestoreRequired])
+  reason: Schema.Union([SimulationFailed, UnsupportedAuth, RestoreRequired]),
+  cause: Schema.Defect()
 }) {}

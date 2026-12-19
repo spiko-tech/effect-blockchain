@@ -35,6 +35,7 @@ const MOVER_TXS = [
   "0x068b96ad9daeea02cd117f2af6e1e293ec4f446523a3d8017a12f774aaf1bb3b"
 ]
 const MOVER_RANGES = [[17000000, 17000039], [17000040, 17000060]] as const
+const MOVER_BLOCKS = [17000015, 17000034, 17000047]
 
 const nativeMovements: ReadonlyArray<Case> = [
   ...MOVER_RANGES.flatMap(([from, to], range) =>
@@ -52,6 +53,11 @@ const nativeMovements: ReadonlyArray<Case> = [
       }
     }))
   ),
+  ...MOVER_BLOCKS.map((block) => ({
+    name: `nativeMovements-block-${block}`,
+    method: "starknet_getBlockWithTxHashes",
+    params: { block_id: { block_number: block } }
+  })),
   ...MOVER_TXS.map((hash, index) => ({
     name: `nativeMovements-receipt-${index + 1}`,
     method: "starknet_getTransactionReceipt",

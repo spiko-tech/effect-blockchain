@@ -284,6 +284,9 @@ describe("SolanaRelayer sign and broadcast", () => {
         _tag: "SolanaSimulationError",
         reason: { _tag: "SimulationFailed", error, logs: ["log"] }
       })
+      expect(failed.cause).toStrictEqual(
+        new Error(`simulateTransaction answered {"InstructionError":[2,{"Custom":1}]}`)
+      )
       const silent = setup({ simulation: { err: "AccountNotFound" } })
       expect(yield* Effect.flip(silent.run((relayer) => relayer.sign(options)))).toMatchObject({
         _tag: "SolanaSimulationError",

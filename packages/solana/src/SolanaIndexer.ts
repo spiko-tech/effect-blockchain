@@ -227,9 +227,9 @@ export interface SolanaNativeMovement {
 }
 
 /**
- * The records of {@link SolanaIndexer.Service.fetchNativeMovements} do not add up to the balance change of `address`.
- * `expected` is its balance at the end of `toBlock` minus its balance at the end of `fromBlock - 1`, and `actual` the
- * sum of `change - fee` over the records.
+ * The movements read for `address` over `[fromBlock, toBlock]` do not add up to the change of its SOL balance:
+ * `expected` is the balance at the end of `toBlock` minus the balance at the end of `fromBlock - 1`, `actual` the sum of
+ * `change - fee` over the movements. Nothing read for this range can be trusted.
  *
  * @since 0.8.0
  * @category errors
@@ -247,7 +247,7 @@ export class SolanaNativeMovementsMismatch
    * @since 0.8.0
    */
   override get message(): string {
-    return `the native movements of ${this.address} over [${this.fromBlock}, ${this.toBlock}] sum to ${this.actual}` +
+    return `the native movements of ${this.address} over [${this.fromBlock}, ${this.toBlock}] add up to ${this.actual}` +
       `, its balance changed by ${this.expected}`
   }
 }

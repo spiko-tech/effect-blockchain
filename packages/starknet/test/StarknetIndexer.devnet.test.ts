@@ -99,6 +99,10 @@ describe.skipIf(url === "")("StarknetIndexer on starknet-devnet", () => {
           transfers: []
         }
       ])
+      for (const movement of movements) {
+        const block = yield* rpc.getBlockWithTxHashes({ blockNumber: movement.block })
+        expect(movement.blockTimestamp).toBe(block.timestamp)
+      }
       const [before, after] = yield* indexer.fetchNativeBalances({
         address: ADDRESS,
         blocks: [fromBlock - BigInt(1), toBlock]

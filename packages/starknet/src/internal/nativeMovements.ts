@@ -29,6 +29,7 @@ export interface Transfer {
 export interface Movement {
   readonly transactionHash: StarknetTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly valueIn: bigint
   readonly valueOut: bigint
   readonly fee: bigint
@@ -97,17 +98,6 @@ export const transactionsOf = (
 }
 
 /**
- * The blocks whose transactions cannot be ordered without reading the block: it holds several of them, and one comes
- * without its index.
- *
- * @internal
- */
-export const blocksToRead = (transactions: ReadonlyArray<AddressTransaction>): Array<bigint> =>
-  Arr.dedupe(
-    transactions.filter(({ transactionIndex }) => transactionIndex === undefined).map(({ block }) => block)
-  ).filter((block) => transactions.filter((transaction) => transaction.block === block).length > 1)
-
-/**
  * `transactions` by block, then by position in the block: their index, else their position in the hashes of `blocks`.
  *
  * @internal
@@ -125,7 +115,8 @@ export const inChainOrder = (
 const sum = (transfers: ReadonlyArray<Transfer>) => transfers.reduce((total, { value }) => total + value, BigInt(0))
 
 /**
- * What a transaction moved of `token` from and to `address`, and the fee `address` paid for it, from its receipt.
+ * What a transaction moved of `token` from and to `address`, and the fee `address` paid for it, from its receipt and
+ * the `timestamp` of its block.
  *
  * @internal
  */
@@ -135,7 +126,8 @@ export const movementOf = (
   receipt: Pick<
     StarknetTransactionReceipt,
     "transactionHash" | "blockNumber" | "actualFee" | "executionStatus" | "events"
-  >
+  >,
+  blockTimestamp: bigint
 ): Movement => {
   const { amount, unit } = receipt.actualFee
   // the sequencer runs the fee transfer after the calls of the transaction, reverted or not, so its event is the last
@@ -151,6 +143,7 @@ export const movementOf = (
   return {
     transactionHash: receipt.transactionHash,
     block: receipt.blockNumber,
+    blockTimestamp,
     valueIn: sum(transfers.filter((transfer) => transfer.to === address)),
     valueOut: sum(transfers.filter((transfer) => transfer.from === address)),
     fee: paid ? amount : BigInt(0),

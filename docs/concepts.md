@@ -113,9 +113,10 @@ blocks, and `fetchNativeBalance` reads one block through it.
 Every indexer returns one record per transaction that moved the native coin of an address over `[fromBlock, toBlock]`
 with `fetchNativeMovements`, ordered by block, then by position in the block. A record holds `valueIn`, `valueOut`,
 the `fee` the address paid, `failed`, and the `transfers` from or to the address in execution order: `valueIn` and
-`valueOut` are the sums of `transfers`, the fee is never one of them, and a failed transaction only has its fee. On
-EVM, Solana and Stellar a record also holds `blockTimestamp`, the time of its block in seconds since the Unix epoch,
-read from a response the call already fetches. On Solana a record also holds `change`, equal to `valueIn - valueOut`, and lamports moved by a program the library does
+`valueOut` are the sums of `transfers`, the fee is never one of them, and a failed transaction only has its fee. A
+record also holds `blockTimestamp`, the time of its block in seconds since the Unix epoch, read from a response the
+call already fetches on EVM, Solana and Stellar, and from the header of each block holding a record on Starknet. On
+Solana a record also holds `change`, equal to `valueIn - valueOut`, and lamports moved by a program the library does
 not decode come last as one transfer with a `null` counterparty. The sum of the records is checked against the balance at `toBlock` minus the balance at
 `fromBlock - 1`, for each range of `maxBlockRange` blocks on EVM, Starknet and Stellar. A difference fails with
 `<Chain>NativeMovementsMismatch`, which holds `expected` and `actual`: save no record of that range. On EVM,
