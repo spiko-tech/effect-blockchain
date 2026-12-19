@@ -69,7 +69,6 @@ import * as NativeMovements from "./internal/nativeMovements.ts"
 import { MAX_FILTERS, MAX_TOPICS } from "./internal/rpcMethods.ts"
 import { StellarAccountAddress, StellarContractAddress } from "./StellarAddress.ts"
 import type { StellarContractEvent } from "./StellarContractEvent.ts"
-import * as StellarNetwork from "./StellarNetwork.ts"
 import type { StellarEventsCursor, StellarEventsFilter, StellarLedger } from "./StellarRpc.ts"
 import { StellarRpc, StellarRpcError } from "./StellarRpc.ts"
 import type { StellarTransactionHash } from "./StellarTransactionHash.ts"
@@ -405,8 +404,7 @@ const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
 /**
  * Builds a {@link StellarIndexer} over the provided {@link StellarRpc}.
  *
- * - `confirmations`: ledgers kept behind the latest one, default `StellarNetwork.defaultConfirmations` of the
- *   RPC's network.
+ * - `confirmations`: ledgers kept behind the latest one, default the `confirmations` of the RPC's network.
  * - `maxBlockRange`: ledgers per range, a positive integer, default {@link DEFAULT_MAX_BLOCK_RANGE}.
  * - `limit`: `getEvents` page size, a positive integer, default 1000, at most 10000.
  *
@@ -430,7 +428,7 @@ export const layer = (options: {
       const pageSize = BigInt(LEDGERS_PAGE_SIZE)
       const { limit } = options
 
-      const confirmations = options.confirmations ?? StellarNetwork.defaultConfirmations(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.getLatestLedger.pipe(
         Effect.map((ledger) => Confirmations.lastConfirmedBlock(ledger.sequence, confirmations)),
         Effect.withSpan("StellarIndexer.lastConfirmedBlock")
@@ -642,7 +640,7 @@ export const layer = (options: {
       )
 
       const nativeContract = StellarContractAddress.make(
-        Asset.native().contractId(StellarNetwork.toPassphrase(rpc.network))
+        Asset.native().contractId(rpc.network.passphrase)
       )
 
       // the movement of the transaction of `events`, with the status and the position `getTransaction` gives it

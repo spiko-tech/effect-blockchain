@@ -90,7 +90,6 @@ import type * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as RpcMethods from "./internal/rpcMethods.ts"
 import { SolanaAddress } from "./SolanaAddress.ts"
-import * as SolanaNetwork from "./SolanaNetwork.ts"
 import * as SolanaRpc from "./SolanaRpc.ts"
 import { type SolanaSigner, SolanaSignerError } from "./SolanaSigner.ts"
 import { SolanaTransactionHash } from "./SolanaTransactionHash.ts"
@@ -432,7 +431,7 @@ export const layer = (options: {
     Effect.gen(function*() {
       yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* SolanaRpc.SolanaRpc
-      const confirmations = options.confirmations ?? SolanaNetwork.defaultConfirmations(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
       const sign = Effect.fn("SolanaRelayer.sign")(
         function*(
           { cosigners = [], instructions, signer, ...given }: Parameters<SolanaRelayer["Service"]["sign"]>[0]

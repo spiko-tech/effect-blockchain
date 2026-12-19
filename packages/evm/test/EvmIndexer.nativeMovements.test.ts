@@ -4,6 +4,7 @@ import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmIndexer from "@effect-blockchain/evm/EvmIndexer"
+import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import type { EvmCallFrame } from "@effect-blockchain/evm/EvmTrace"
 import type { EvmTransaction, EvmTransactionReceipt } from "@effect-blockchain/evm/EvmTransaction"
@@ -122,7 +123,7 @@ const chain = (
   const layer = Layer.succeed(
     EvmRpc.EvmRpc,
     EvmRpc.EvmRpc.of({
-      network: "Ethereum",
+      network: EvmNetwork.make("Ethereum"),
       ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.die("unused"),

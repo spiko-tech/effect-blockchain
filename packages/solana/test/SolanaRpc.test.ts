@@ -1,5 +1,6 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
+import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
 import { SolanaWireTransaction } from "@effect-blockchain/solana/SolanaWireTransaction"
@@ -34,7 +35,7 @@ const OLDER = SolanaTransactionHash.make(
 const defaults: Node = { getGenesisHash: () => ({ result: MAINNET_GENESIS }) }
 
 // one fake fetch serving every endpoint, routed by host: `https://<name>.rpc.test/secret-key`
-const setup = (nodes: Record<string, Node>) => {
+const setup = (nodes: Record<string, Node>, network: SolanaNetwork.SolanaNetworkInput = "Solana") => {
   const calls: Array<string> = []
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const name = new URL(String(input)).hostname.split(".")[0]
@@ -51,7 +52,7 @@ const setup = (nodes: Record<string, Node>) => {
   const names = Object.keys(nodes)
   if (!Arr.isReadonlyArrayNonEmpty(names)) throw new Error("setup needs at least one endpoint")
   const endpoints = Arr.map(names, (name) => ({ name, url: Redacted.make(`https://${name}.rpc.test/secret-key`) }))
-  const layer = SolanaRpc.layer({ network: "Solana", endpoints, retries: 0 }).pipe(
+  const layer = SolanaRpc.layer({ network, endpoints, retries: 0 }).pipe(
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch))
   )
@@ -834,6 +835,38 @@ describe("SolanaRpc.request", () => {
     return run((rpc) => Effect.flip(rpc.request(getAsset, { id: ADDRESS }))).pipe(Effect.map((error) => {
       expect(error).toMatchObject({ reason: { _tag: "Lagging" }, method: "getAsset", endpoint: "b", code: -32016 })
       expect(calls).toStrictEqual(["a:getGenesisHash", "a:getAsset", "b:getGenesisHash", "b:getAsset"])
+    }))
+  })
+})
+
+describe("custom network", () => {
+  // the genesis hash of a local `solana-test-validator`, which no preset has
+  const LOCAL = {
+    name: "LocalValidator",
+    genesisHash: SolanaNetwork.SolanaGenesisHash.make("4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"),
+    confirmations: 0
+  }
+  const local = () => ({ result: LOCAL.genesisHash })
+
+  it.effect("checks endpoints against the genesis hash of a custom network", () => {
+    const { run } = setup({ a: { getGenesisHash: local } }, LOCAL)
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(rpc.network).toStrictEqual(LOCAL)
+        expect(yield* rpc.getGenesisHash).toBe(LOCAL.genesisHash)
+      })
+    )
+  })
+
+  it.effect("fails WrongNetwork with the custom genesis hash and name", () => {
+    const { run } = setup({ a: {} }, LOCAL)
+    return run((rpc) => Effect.flip(rpc.getGenesisHash)).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "WrongNetwork", expected: LOCAL.genesisHash } })
+      expect(error.cause).toMatchObject({
+        message: `expected genesis hash ${LOCAL.genesisHash} for LocalValidator, got ${
+          SolanaNetwork.make("Solana").genesisHash
+        }`
+      })
     }))
   })
 })

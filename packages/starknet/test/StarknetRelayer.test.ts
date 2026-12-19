@@ -1,5 +1,6 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
+import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import { STRK_TOKEN_ADDRESS } from "@effect-blockchain/starknet/StarknetNetwork"
 import * as StarknetRelayer from "@effect-blockchain/starknet/StarknetRelayer"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
@@ -46,7 +47,7 @@ const setup = (initial: Node, options?: Parameters<typeof StarknetRelayer.layer>
   const rpc = Layer.succeed(
     StarknetRpc.StarknetRpc,
     StarknetRpc.StarknetRpc.of({
-      network: "Starknet",
+      network: StarknetNetwork.make("Starknet"),
       ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.sync(() => BigInt(node.current.head)),
@@ -246,7 +247,7 @@ const sender = (
   const rpc = Layer.succeed(
     StarknetRpc.StarknetRpc,
     StarknetRpc.StarknetRpc.of({
-      network: "StarknetSepolia",
+      network: StarknetNetwork.make("StarknetSepolia"),
       ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.die("unused"),
@@ -310,7 +311,7 @@ describe("StarknetRelayer sending", () => {
         StarknetRelayer.layerConfig({ confirmations: Config.Int("STARKNET_CONFIRMATIONS") }).pipe(
           Layer.provide(
             Layer.mock(StarknetRpc.StarknetRpc)({
-              network: "Starknet",
+              network: StarknetNetwork.make("Starknet"),
               blockNumber: Effect.succeed(BigInt(101)),
               getTransactionStatus: () => Effect.succeed({ finalityStatus: "ACCEPTED_ON_L2" }),
               getTransactionReceipt: ({ transactionHash }) =>

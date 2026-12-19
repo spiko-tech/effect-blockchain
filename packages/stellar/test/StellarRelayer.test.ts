@@ -1,4 +1,5 @@
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
@@ -39,7 +40,7 @@ const setup = (initial: Node, options?: Parameters<typeof StellarRelayer.layer>[
   const rpc = Layer.succeed(
     StellarRpc.StellarRpc,
     StellarRpc.StellarRpc.of({
-      network: "Stellar",
+      network: StellarNetwork.make("Stellar"),
       getNetwork: Effect.die("unused"),
       request: () => Effect.die("unused"),
       requestAt: () => Effect.die("unused"),

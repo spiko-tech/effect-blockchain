@@ -85,7 +85,6 @@ import type * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import { accountEntry } from "./internal/accountChange.ts"
 import type { StellarAccountAddress } from "./StellarAddress.ts"
-import * as StellarNetwork from "./StellarNetwork.ts"
 import * as StellarRpc from "./StellarRpc.ts"
 import { type StellarSigner, StellarSignerError, type StellarUnsignedTransaction } from "./StellarSigner.ts"
 import { StellarTransactionHash } from "./StellarTransactionHash.ts"
@@ -386,8 +385,8 @@ export const layer = (options: {
     Effect.gen(function*() {
       yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* StellarRpc.StellarRpc
-      const confirmations = options.confirmations ?? StellarNetwork.defaultConfirmations(rpc.network)
-      const networkPassphrase = StellarNetwork.toPassphrase(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
+      const networkPassphrase = rpc.network.passphrase
       // Soroban and classic transactions compete for separate ledger space, each with its own fees
       const estimateFee = (soroban: boolean) =>
         Effect.map(

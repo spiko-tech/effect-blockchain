@@ -1,3 +1,4 @@
+import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
@@ -86,7 +87,7 @@ const setup = (initial: Node, options?: Parameters<typeof SolanaRelayer.layer>[0
   const rpc = Layer.succeed(
     SolanaRpc.SolanaRpc,
     SolanaRpc.SolanaRpc.of({
-      network: "Solana",
+      network: SolanaNetwork.make("Solana"),
       ...unused,
       getGenesisHash: Effect.die("unused"),
       getSlot: () => call("getSlot", () => BigInt(node.current.head)),

@@ -13,6 +13,7 @@ import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
+import * as Metric from "effect/Metric"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 
@@ -43,7 +44,7 @@ const defaults: Node = { eth_chainId: () => ({ result: "0x1" }) }
 
 // one fake fetch serving every endpoint, routed by host: `https://<name>.rpc.test/secret-key`
 // no retries by default: a 503 falls back at once
-const setup = (nodes: Record<string, Node>, retries = 0) => {
+const setup = (nodes: Record<string, Node>, retries = 0, network: EvmNetwork.EvmNetworkInput = "Ethereum") => {
   const calls: Array<string> = []
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const name = new URL(String(input)).hostname.split(".")[0]
@@ -60,7 +61,7 @@ const setup = (nodes: Record<string, Node>, retries = 0) => {
   const names = Object.keys(nodes)
   if (!Arr.isReadonlyArrayNonEmpty(names)) throw new Error("setup needs at least one endpoint")
   const layer = EvmRpc.layer({
-    network: "Ethereum",
+    network,
     endpoints: Arr.map(names, (name) => ({ name, url: Redacted.make(`https://${name}.rpc.test/secret-key`) })),
     retries,
     retryDelay: "1 millis"
@@ -95,7 +96,7 @@ describe("EvmRpc", () => {
     const { run } = setup({ a: { eth_blockNumber: head(20), eth_getLogs: () => ({ result: [rawLog()] }) } })
     return run((rpc) =>
       Effect.gen(function*() {
-        expect(yield* rpc.chainId).toBe(EvmNetwork.toChainId("Ethereum"))
+        expect(yield* rpc.chainId).toBe(EvmNetwork.make("Ethereum").chainId)
         expect(yield* rpc.blockNumber).toBe(BigInt(20))
         const logs = yield* rpc.getLogs(filter)
         expect(logs).toStrictEqual([Schema.decodeUnknownSync(EvmLog)(rawLog())])
@@ -1199,5 +1200,59 @@ describe("EvmRpc.request", () => {
         ])
       })
     )
+  })
+})
+
+describe("custom network", () => {
+  // Scroll is not a preset: chain ID 534352 is 0x82750
+  const SCROLL = { name: "Scroll", chainId: EvmNetwork.EvmChainId.make(534352), confirmations: 30 }
+
+  it.effect("checks endpoints against the chain ID of a custom network", () => {
+    const { run } = setup({ a: { eth_chainId: () => ({ result: "0x82750" }), eth_blockNumber: head(7) } }, 0, SCROLL)
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(rpc.network).toStrictEqual(SCROLL)
+        expect(yield* rpc.chainId).toBe(534352)
+        expect(yield* rpc.blockNumber).toBe(BigInt(7))
+      })
+    )
+  })
+
+  it.effect("fails WrongNetwork with the custom chain ID and name", () => {
+    const { run } = setup({ a: {} }, 0, SCROLL)
+    return run((rpc) => Effect.flip(rpc.chainId)).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "WrongNetwork", expected: "534352", actual: "1" } })
+      expect(error.cause).toMatchObject({ message: "expected chain ID 534352 for Scroll, got 1" })
+    }))
+  })
+
+  it.effect("labels metrics with the name of the custom network", () =>
+    Effect.gen(function*() {
+      const { run } = setup({ a: { eth_chainId: () => ({ result: "0x82750" }), eth_blockNumber: head(7) } }, 0, SCROLL)
+      yield* run((rpc) => rpc.blockNumber)
+      const requests = (yield* Metric.snapshot).filter((snapshot) =>
+        snapshot.id === "effect_blockchain_rpc_requests_total"
+      )
+      expect(requests.length).toBeGreaterThan(0)
+      expect(requests.map((snapshot) => snapshot.attributes?.network)).toStrictEqual(requests.map(() => "Scroll"))
+    }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())))
+
+  it.effect("reads a custom network from Config", () => {
+    const { fetch } = setup({ a: { eth_chainId: () => ({ result: "0x82750" }) } })
+    const layer = EvmRpc.layerConfig({
+      network: Config.schema(EvmNetwork.EvmNetworkInput, ["EVM", "NETWORK"]),
+      endpoints: Config.succeed([{ name: "a", url: Redacted.make("https://a.rpc.test/secret-key") }])
+    }).pipe(
+      Layer.provide(FetchHttpClient.layer),
+      Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch)),
+      Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({
+        env: { EVM_NETWORK_name: "Scroll", EVM_NETWORK_chainId: "534352", EVM_NETWORK_confirmations: "30" }
+      })))
+    )
+    return Effect.gen(function*() {
+      const rpc = yield* EvmRpc.EvmRpc
+      expect(rpc.network).toStrictEqual(SCROLL)
+      expect(yield* rpc.chainId).toBe(534352)
+    }).pipe(Effect.provide(layer))
   })
 })

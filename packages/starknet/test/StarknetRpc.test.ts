@@ -1,6 +1,7 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import { StarknetEvent } from "@effect-blockchain/starknet/StarknetEvent"
+import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
 import type {
   StarknetDeployAccountTransaction,
@@ -46,7 +47,7 @@ const rawEvent = (overrides: { readonly [K in keyof typeof baseEvent]?: Schema.J
 const defaults: Node = { starknet_chainId: () => ({ result: SN_MAIN }) }
 
 // one fake fetch serving every endpoint, routed by host: `https://<name>.rpc.test/secret-key`, without retries
-const setup = (nodes: Record<string, Node>) => {
+const setup = (nodes: Record<string, Node>, network: StarknetNetwork.StarknetNetworkInput = "Starknet") => {
   const calls: Array<string> = []
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const name = new URL(String(input)).hostname.split(".")[0]
@@ -63,7 +64,7 @@ const setup = (nodes: Record<string, Node>) => {
   const names = Object.keys(nodes)
   if (!Arr.isReadonlyArrayNonEmpty(names)) throw new Error("setup needs at least one endpoint")
   const layer = StarknetRpc.layer({
-    network: "Starknet",
+    network,
     endpoints: Arr.map(names, (name) => ({ name, url: Redacted.make(`https://${name}.rpc.test/secret-key`) })),
     retries: 0
   }).pipe(Layer.provide(FetchHttpClient.layer), Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch)))
@@ -1076,6 +1077,30 @@ describe("StarknetRpc.request", () => {
     ).pipe(Effect.map((error) => {
       expect(error).toMatchObject({ reason: { _tag: "Lagging", head: BigInt(5), toBlock: BigInt(10) } })
       expect(calls).toStrictEqual(["a:starknet_chainId", "a:starknet_blockNumber"])
+    }))
+  })
+})
+
+describe("custom network", () => {
+  // a devnet started with `--chain-id SN_DEVNET`: "SN_DEVNET" as a felt
+  const DEVNET = { ...StarknetNetwork.make("StarknetSepolia"), name: "Devnet", chainId: "SN_DEVNET" }
+  const devnet = () => ({ result: "0x534e5f4445564e4554" })
+
+  it.effect("checks endpoints against the chain ID of a custom network", () => {
+    const { run } = setup({ a: { starknet_chainId: devnet } }, DEVNET)
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(rpc.network).toStrictEqual(DEVNET)
+        expect(yield* rpc.chainId).toBe("SN_DEVNET")
+      })
+    )
+  })
+
+  it.effect("fails WrongNetwork with the custom chain ID and name", () => {
+    const { run } = setup({ a: {} }, DEVNET)
+    return run((rpc) => Effect.flip(rpc.chainId)).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "WrongNetwork", expected: "SN_DEVNET", actual: "SN_MAIN" } })
+      expect(error.cause).toMatchObject({ message: "expected chain ID SN_DEVNET for Devnet, got SN_MAIN" })
     }))
   })
 })

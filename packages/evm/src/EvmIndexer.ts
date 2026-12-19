@@ -55,7 +55,6 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { EvmAddress } from "./EvmAddress.ts"
 import type { EvmLog } from "./EvmLog.ts"
-import * as EvmNetwork from "./EvmNetwork.ts"
 import * as EvmRpc from "./EvmRpc.ts"
 import type { EvmCallFrame } from "./EvmTrace.ts"
 import type { EvmTransactionHash } from "./EvmTransactionHash.ts"
@@ -339,7 +338,7 @@ const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
 /**
  * Builds an {@link EvmIndexer} reading through the provided {@link EvmRpc.EvmRpc}.
  *
- * - `confirmations` overrides `EvmNetwork.defaultConfirmations` for the RPC's network.
+ * - `confirmations` overrides the `confirmations` of the RPC's network.
  * - `maxBlockRange`, a positive integer, defaults to {@link DEFAULT_MAX_BLOCK_RANGE}.
  *
  * Fails with a `Config.ConfigError` naming the option when an option is out of its range.
@@ -358,7 +357,7 @@ export const layer = (options: {
       const rpc = yield* EvmRpc.EvmRpc
       const maxBlockRange = options.maxBlockRange ?? DEFAULT_MAX_BLOCK_RANGE
       const size = BigInt(maxBlockRange)
-      const confirmations = options.confirmations ?? EvmNetwork.defaultConfirmations(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.blockNumber.pipe(
         Effect.map((head) => Confirmations.lastConfirmedBlock(head, confirmations)),
         Effect.withSpan("EvmIndexer.lastConfirmedBlock")

@@ -38,8 +38,11 @@ const call = (method: string, params: ReadonlyArray<Schema.Json>) =>
 const layer = Layer.unwrap(Effect.map(call("getGenesisHash", []), (genesisHash) =>
   SolanaRelayer.layer().pipe(
     Layer.provideMerge(SolanaRpc.layer({
-      network: "SolanaDevnet",
-      genesisHash: Schema.decodeSync(SolanaGenesisHash)(genesisHash),
+      network: {
+        name: "SolanaTestValidator",
+        genesisHash: Schema.decodeSync(SolanaGenesisHash)(genesisHash),
+        confirmations: 0
+      },
       endpoints: [{ name: "validator", url: Redacted.make(url) }]
     })),
     Layer.provide(FetchHttpClient.layer)

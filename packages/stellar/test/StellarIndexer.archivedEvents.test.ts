@@ -2,6 +2,7 @@ import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
 import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { assert, describe, it } from "@effect/vitest"
 import { StrKey, xdr } from "@stellar/stellar-sdk"
@@ -120,7 +121,7 @@ const meta = ledgerMeta([
 const fakeRpc = (head: bigint, max: number, failAt: ReadonlyMap<number, JsonRpc.Reason> = new Map()) => {
   const calls = new Array<readonly [bigint, number | undefined, boolean | undefined]>()
   const layer = Layer.mock(StellarRpc.StellarRpc)({
-    network: "Stellar",
+    network: StellarNetwork.make("Stellar"),
     getLedgers: (page) =>
       Effect.suspend(() => {
         if ("cursor" in page) return Effect.die("unused")

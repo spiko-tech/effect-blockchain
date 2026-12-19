@@ -3,6 +3,7 @@ import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StellarAccountAddress, StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
 import type { StellarContractEvent } from "@effect-blockchain/stellar/StellarContractEvent"
 import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
 import { assert, describe, it } from "@effect/vitest"
@@ -70,7 +71,7 @@ const fakeRpc = (
   }
   const range = { endpoint: "fake", latestLedger: b(options.head ?? 1000), oldestLedger: b(options.oldest ?? 1) }
   const layer = Layer.mock(StellarRpc.StellarRpc)({
-    network: "Stellar",
+    network: StellarNetwork.make("Stellar"),
     getLedgerEntries: ({ keys }) =>
       Effect.sync(() => {
         state.accounts++

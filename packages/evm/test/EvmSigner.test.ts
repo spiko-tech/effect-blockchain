@@ -18,7 +18,7 @@ const OTHER_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b7
 const OTHER = EvmAddress.make("0x70997970c51812dc3a010c7d01b50e0d17dc79c8")
 
 const transaction: EvmSigner.EvmUnsignedTransaction = {
-  chainId: EvmNetwork.toChainId("Anvil"),
+  chainId: EvmNetwork.make("Anvil").chainId,
   nonce: BigInt(0),
   to: OTHER,
   value: BigInt("1000000000000000000"),

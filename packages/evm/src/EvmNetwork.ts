@@ -1,5 +1,6 @@
 /**
- * Named EVM networks and their chain IDs.
+ * EVM networks: the presets the library lists, and custom networks for any other chain. See
+ * [Networks](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#networks).
  *
  * @since 0.1.0
  */
@@ -24,8 +25,8 @@ export const mainnets = [
 ] as const
 
 /**
- * `Anvil` is the local Foundry node with its default chain ID 31337: a node started with another `--chain-id` must use
- * the network matching that ID, since the network check compares chain IDs.
+ * `Anvil` is the local Foundry node with its default chain ID 31337: a node started with another `--chain-id` needs a
+ * custom network with that chain ID, since the network check compares chain IDs.
  *
  * @since 0.1.0
  * @category constants
@@ -44,7 +45,7 @@ export const testnets = [
 ] as const
 
 /**
- * Every supported network, mainnets first.
+ * Every preset name, mainnets first.
  *
  * @since 0.1.0
  * @category constants
@@ -52,20 +53,22 @@ export const testnets = [
 export const networks = [...mainnets, ...testnets] as const
 
 /**
- * @since 0.1.0
+ * The name of a preset network.
+ *
+ * @since 0.12.0
  * @category schemas
  */
-export const EvmNetwork = Schema.Literals(networks).annotate({
-  identifier: "EvmNetwork",
-  title: "EVM network",
-  description: "a named EVM network e.g. \"Ethereum\", \"Polygon\", \"Arbitrum\""
+export const EvmNetworkName = Schema.Literals(networks).annotate({
+  identifier: "EvmNetworkName",
+  title: "EVM network name",
+  description: "the name of a preset EVM network e.g. \"Ethereum\", \"Polygon\", \"Arbitrum\""
 })
 
 /**
- * @since 0.1.0
+ * @since 0.12.0
  * @category models
  */
-export type EvmNetwork = typeof EvmNetwork.Type
+export type EvmNetworkName = typeof EvmNetworkName.Type
 
 /**
  * An EIP-155 chain ID: a positive integer.
@@ -88,7 +91,48 @@ export const EvmChainId = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
  */
 export type EvmChainId = typeof EvmChainId.Type
 
-const chainIds: Record<EvmNetwork, number> = {
+/**
+ * A resolved network: `name` labels metrics, spans and errors, `chainId` is what the network check compares with
+ * `eth_chainId`, and `confirmations` is the default of the Relayer and the Indexer.
+ *
+ * @since 0.1.0
+ * @category schemas
+ */
+export const EvmNetwork = Schema.Struct({
+  name: Schema.NonEmptyString,
+  chainId: EvmChainId,
+  confirmations: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+}).annotate({
+  identifier: "EvmNetwork",
+  title: "EVM network",
+  description: "an EVM network: its name, chain ID and default confirmations"
+})
+
+/**
+ * @since 0.1.0
+ * @category models
+ */
+export type EvmNetwork = typeof EvmNetwork.Type
+
+/**
+ * A preset name or a custom network, as the `network` option of `EvmRpc.layer` takes it.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const EvmNetworkInput = Schema.Union([EvmNetworkName, EvmNetwork]).annotate({
+  identifier: "EvmNetworkInput",
+  title: "EVM network input",
+  description: "the name of a preset EVM network, or a custom network"
+})
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type EvmNetworkInput = typeof EvmNetworkInput.Type
+
+const chainIds: Record<EvmNetworkName, number> = {
   Ethereum: 1,
   Sepolia: 11155111,
   Polygon: 137,
@@ -111,29 +155,8 @@ const chainIds: Record<EvmNetwork, number> = {
   Anvil: 31337
 }
 
-/**
- * @since 0.1.0
- * @category conversions
- */
-export const toChainId = (network: EvmNetwork): EvmChainId => EvmChainId.make(chainIds[network])
-
-/**
- * Returns the named network for a chain ID, or `None` when the chain is not in {@link networks}.
- *
- * @since 0.1.0
- * @category conversions
- */
-export const fromChainId = (chainId: number): Option.Option<EvmNetwork> =>
-  Option.fromNullishOr(networks.find((network) => chainIds[network] === chainId))
-
-/**
- * @since 0.1.0
- * @category predicates
- */
-export const isTestnet = (network: EvmNetwork): boolean => (testnets as ReadonlyArray<EvmNetwork>).includes(network)
-
 // testnets reuse their mainnet value: same consensus and block time
-const confirmations: Record<EvmNetwork, number> = {
+const confirmations: Record<EvmNetworkName, number> = {
   // finalized after 2 epochs of 32 slots: https://ethereum.org/en/developers/docs/consensus-mechanisms/pos/#finality
   Ethereum: 64,
   Sepolia: 64,
@@ -169,10 +192,37 @@ const confirmations: Record<EvmNetwork, number> = {
   Anvil: 0
 }
 
+const presets = Object.fromEntries(
+  networks.map((name) => [name, { name, chainId: EvmChainId.make(chainIds[name]), confirmations: confirmations[name] }])
+) as Record<EvmNetworkName, EvmNetwork>
+
 /**
- * The number of blocks behind the head after which a block is treated as final by default.
+ * Resolves a preset name to its network, and returns a custom network as given.
+ *
+ * @example
+ * ```ts
+ * import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
+ *
+ * EvmNetwork.make("Ethereum") // { name: "Ethereum", chainId: 1, confirmations: 64 }
+ * EvmNetwork.make({ name: "Scroll", chainId: EvmNetwork.EvmChainId.make(534352), confirmations: 30 })
+ * ```
+ *
+ * @since 0.12.0
+ * @category constructors
+ */
+export const make = (network: EvmNetworkInput): EvmNetwork => typeof network === "string" ? presets[network] : network
+
+/**
+ * Returns the preset network with a chain ID, or `None` when no preset has it.
  *
  * @since 0.1.0
- * @category getters
+ * @category conversions
  */
-export const defaultConfirmations = (network: EvmNetwork): number => confirmations[network]
+export const fromChainId = (chainId: number): Option.Option<EvmNetwork> =>
+  Option.fromNullishOr(networks.map(make).find((network) => network.chainId === chainId))
+
+/**
+ * @since 0.1.0
+ * @category predicates
+ */
+export const isTestnet = (name: EvmNetworkName): boolean => (testnets as ReadonlyArray<EvmNetworkName>).includes(name)

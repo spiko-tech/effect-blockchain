@@ -1,5 +1,6 @@
 /**
- * Named Stellar networks and their passphrases.
+ * Stellar networks: the presets the library lists, and custom networks for any other passphrase. See
+ * [Networks](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#networks).
  *
  * @since 0.1.0
  */
@@ -20,7 +21,7 @@ export const mainnets = ["Stellar"] as const
 export const testnets = ["StellarTestnet", "StellarStandalone"] as const
 
 /**
- * Every supported network, mainnets first.
+ * Every preset name, mainnets first.
  *
  * @since 0.1.0
  * @category constants
@@ -28,15 +29,39 @@ export const testnets = ["StellarTestnet", "StellarStandalone"] as const
 export const networks = [...mainnets, ...testnets] as const
 
 /**
- * A named Stellar network: `Stellar` (public mainnet), `StellarTestnet` or `StellarStandalone` (a local network).
+ * The name of a preset network: `Stellar` (public mainnet), `StellarTestnet` or `StellarStandalone` (a local network).
+ *
+ * @since 0.13.0
+ * @category schemas
+ */
+export const StellarNetworkName = Schema.Literals(networks).annotate({
+  identifier: "StellarNetworkName",
+  title: "Stellar network name",
+  description: "the name of a preset Stellar network"
+})
+
+/**
+ * @since 0.13.0
+ * @category models
+ */
+export type StellarNetworkName = typeof StellarNetworkName.Type
+
+/**
+ * A resolved network: `name` labels metrics, spans and errors, `passphrase` is what the network check compares with
+ * `getNetwork` and what transactions are signed for, and `confirmations` is the default of the Relayer and the
+ * Indexer.
  *
  * @since 0.1.0
  * @category schemas
  */
-export const StellarNetwork = Schema.Literals(networks).annotate({
+export const StellarNetwork = Schema.Struct({
+  name: Schema.NonEmptyString,
+  passphrase: Schema.NonEmptyString,
+  confirmations: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+}).annotate({
   identifier: "StellarNetwork",
   title: "Stellar network",
-  description: "a Stellar network name"
+  description: "a Stellar network: its name, passphrase and default confirmations"
 })
 
 /**
@@ -45,42 +70,61 @@ export const StellarNetwork = Schema.Literals(networks).annotate({
  */
 export type StellarNetwork = typeof StellarNetwork.Type
 
-// same values as `Networks.PUBLIC` / `Networks.TESTNET` / `Networks.STANDALONE` in `@stellar/stellar-sdk`
-const passphrases: Record<StellarNetwork, string> = {
-  Stellar: "Public Global Stellar Network ; September 2015",
-  StellarTestnet: "Test SDF Network ; September 2015",
-  StellarStandalone: "Standalone Network ; February 2017"
+/**
+ * A preset name or a custom network, as the `network` option of `StellarRpc.layer` takes it.
+ *
+ * @since 0.13.0
+ * @category schemas
+ */
+export const StellarNetworkInput = Schema.Union([StellarNetworkName, StellarNetwork]).annotate({
+  identifier: "StellarNetworkInput",
+  title: "Stellar network input",
+  description: "the name of a preset Stellar network, or a custom network"
+})
+
+/**
+ * @since 0.13.0
+ * @category models
+ */
+export type StellarNetworkInput = typeof StellarNetworkInput.Type
+
+// passphrases are `Networks.PUBLIC` / `Networks.TESTNET` / `Networks.STANDALONE` in `@stellar/stellar-sdk`. SCP gives
+// deterministic finality, a closed ledger is never reverted, and testnet resets wipe all history without reorganising
+// closed ledgers: https://developers.stellar.org/docs/learn/fundamentals/stellar-consensus-protocol
+const presets: Record<StellarNetworkName, StellarNetwork> = {
+  Stellar: { name: "Stellar", passphrase: "Public Global Stellar Network ; September 2015", confirmations: 0 },
+  StellarTestnet: { name: "StellarTestnet", passphrase: "Test SDF Network ; September 2015", confirmations: 0 },
+  StellarStandalone: {
+    name: "StellarStandalone",
+    passphrase: "Standalone Network ; February 2017",
+    confirmations: 0
+  }
 }
 
 /**
- * The network passphrase, used to sign transactions and reported by `getNetwork`.
+ * Resolves a preset name to its network, and returns a custom network as given.
  *
- * @since 0.1.0
- * @category conversions
- */
-export const toPassphrase = (network: StellarNetwork): string => passphrases[network]
-
-const confirmations: Record<StellarNetwork, number> = {
-  // SCP gives deterministic finality, a closed ledger is never reverted:
-  // https://developers.stellar.org/docs/learn/fundamentals/stellar-consensus-protocol
-  Stellar: 0,
-  // same consensus as mainnet (testnet resets wipe all history, they do not reorganise closed ledgers)
-  StellarTestnet: 0,
-  StellarStandalone: 0
-}
-
-/**
- * Ledgers to wait behind the latest closed ledger before treating it as confirmed: `0`, Stellar has no forks and a
- * ledger is final once closed.
+ * @example
+ * ```ts
+ * import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
  *
- * @since 0.1.0
- * @category getters
+ * StellarNetwork.make("Stellar") // { name: "Stellar", passphrase: "Public Global Stellar Network ; September 2015", ... }
+ * StellarNetwork.make({
+ *   name: "StellarFuturenet",
+ *   passphrase: "Test SDF Future Network ; October 2022",
+ *   confirmations: 0
+ * })
+ * ```
+ *
+ * @since 0.13.0
+ * @category constructors
  */
-export const defaultConfirmations = (network: StellarNetwork): number => confirmations[network]
+export const make = (network: StellarNetworkInput): StellarNetwork =>
+  typeof network === "string" ? presets[network] : network
 
 /**
  * @since 0.1.0
  * @category predicates
  */
-export const isTestnet = (network: StellarNetwork): boolean =>
-  (testnets as ReadonlyArray<StellarNetwork>).includes(network)
+export const isTestnet = (name: StellarNetworkName): boolean =>
+  (testnets as ReadonlyArray<StellarNetworkName>).includes(name)

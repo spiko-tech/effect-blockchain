@@ -427,6 +427,7 @@ export interface StellarSentTransaction {
  * @category services
  */
 export class StellarRpc extends Context.Service<StellarRpc, {
+  /** The network resolved from the `network` option of {@link layer}. */
   readonly network: StellarNetwork.StellarNetwork
   /**
    * `getNetwork`, verified against `network` once per endpoint then served from that check: `protocolVersion` is the
@@ -543,6 +544,8 @@ type Endpoint = JsonRpc.Endpoint<StellarNetworkInfo, StellarRpcError>
  * Builds a {@link StellarRpc} over `endpoints`, tried in order, sending requests with the provided `HttpClient`
  * (e.g. `FetchHttpClient.layer`). `timeout` (default 30 seconds) bounds each attempt, `retries` (default 3) and
  * `retryDelay` (default 500 millis) set the backoff before falling back: see {@link JsonRpc.Unavailable}.
+ * `network` is a preset name or a custom network: see
+ * [Networks](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#networks).
  *
  * Fails with a `Config.ConfigError` naming the option when `timeout` is not positive, `retries` is not an integer of at
  * least 0 or `retryDelay` is negative.
@@ -551,7 +554,7 @@ type Endpoint = JsonRpc.Endpoint<StellarNetworkInfo, StellarRpcError>
  * @category layers
  */
 export const layer = (options: {
-  readonly network: StellarNetwork.StellarNetwork
+  readonly network: StellarNetwork.StellarNetworkInput
   readonly endpoints: Arr.NonEmptyReadonlyArray<StellarRpcEndpoint>
   readonly timeout?: Duration.Input | undefined
   readonly retries?: number | undefined
@@ -560,11 +563,11 @@ export const layer = (options: {
   Layer.effect(
     StellarRpc,
     Effect.gen(function*() {
-      const { network } = options
-      const passphrase = StellarNetwork.toPassphrase(network)
+      const network = StellarNetwork.make(options.network)
+      const { passphrase } = network
       const rpc = yield* JsonRpc.make({
         spanPrefix: "StellarRpc",
-        network,
+        network: network.name,
         endpoints: options.endpoints,
         timeout: options.timeout,
         retries: options.retries,
@@ -578,7 +581,7 @@ export const layer = (options: {
                   reason: new JsonRpc.WrongNetwork({ expected: passphrase, actual: info.passphrase }),
                   method: RpcMethods.getNetwork.name,
                   endpoint,
-                  cause: new Error(`expected passphrase "${passphrase}" for ${network}, got "${info.passphrase}"`)
+                  cause: new Error(`expected passphrase "${passphrase}" for ${network.name}, got "${info.passphrase}"`)
                 })
               )
             )

@@ -9,6 +9,28 @@ nav_order: 7
 The four chain packages (`evm`, `starknet`, `solana`, `stellar`) share the rules on this page. Each module documents
 what is specific to its chain.
 
+## Networks
+
+A `<Chain>Rpc` layer takes a `network`: the name of a preset the library lists, or a custom network for any other
+chain, such as a new L2, a local node started with its own chain ID, or a private cluster. The layer resolves it with
+`<Chain>Network.make`, and every service built over the RPC reads the resolved network from `rpc.network`.
+
+| chain    | identity the network check compares  | presets                                          |
+| -------- | ------------------------------------ | ------------------------------------------------ |
+| EVM      | `chainId`, from `eth_chainId`        | `EvmNetwork.networks`                            |
+| Starknet | `chainId`, from `starknet_chainId`   | `Starknet`, `StarknetSepolia`                    |
+| Solana   | `genesisHash`, from `getGenesisHash` | `Solana`, `SolanaDevnet`, `SolanaTestnet`        |
+| Stellar  | `passphrase`, from `getNetwork`      | `Stellar`, `StellarTestnet`, `StellarStandalone` |
+
+A network holds its identity, a `name` and its default `confirmations`. The `name` is the `network` attribute of the
+metrics and spans, and appears in the errors. A Starknet network also holds `feeTokenAddress`, the token the Indexer
+reads as the native coin. A custom network gives every field, as in the example of `EvmNetwork.make`.
+
+`layerConfig` reads a preset name or a custom network with the `<Chain>NetworkInput` schema, e.g.
+`Config.schema(EvmNetwork.EvmNetworkInput, ["EVM", "NETWORK"])` reads `EVM_NETWORK=Base`, or `EVM_NETWORK_name`,
+`EVM_NETWORK_chainId` and `EVM_NETWORK_confirmations` from the environment. The path is an array because the
+environment provider of Effect splits variable names on `_`, so the single key `"EVM_NETWORK"` finds no nested field.
+
 ## Endpoint fallback
 
 A `<Chain>Rpc` layer takes an ordered list of endpoints. A call starts at the first endpoint and moves to the next one
@@ -175,10 +197,12 @@ The last confirmed block is the head minus `confirmations`. The Relayer and the 
 
 | chain    | head                         | default `confirmations`                                        |
 | -------- | ---------------------------- | -------------------------------------------------------------- |
-| EVM      | latest block                 | per network, see `EvmNetwork.defaultConfirmations`             |
+| EVM      | latest block                 | per network, see `EvmNetwork.make`                             |
 | Starknet | latest block accepted on L2  | 0                                                              |
 | Solana   | latest `finalized` slot      | 0                                                              |
 | Stellar  | latest closed ledger         | 0, a closed ledger is never reverted                           |
+
+These are the defaults of the presets: a custom network sets its own `confirmations`.
 
 On Solana, the `Confirmed` status means finalized. A block at the `confirmed` commitment is `Included`.
 

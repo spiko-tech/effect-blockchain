@@ -213,7 +213,7 @@ describe("EvmIndexer", () => {
 
   it.effect("lastConfirmedBlock subtracts the network's default confirmations", () =>
     provide(lastConfirmedBlock, chunked("alchemy", { head: "0x64" }).layer).pipe(
-      Effect.map((block) => expect(block).toBe(BigInt(100 - EvmNetwork.defaultConfirmations("Ethereum"))))
+      Effect.map((block) => expect(block).toBe(BigInt(100 - EvmNetwork.make("Ethereum").confirmations)))
     ))
 
   it.effect("lastConfirmedBlock subtracts the configured confirmations", () =>
@@ -259,7 +259,7 @@ const fakeRpc = (
   const layer = Layer.succeed(
     EvmRpc.EvmRpc,
     EvmRpc.EvmRpc.of({
-      network: "Ethereum",
+      network: EvmNetwork.make("Ethereum"),
       ...unused,
       chainId: Effect.die("unused"),
       getBlockByNumber: () => Effect.die("unused"),
@@ -800,16 +800,31 @@ describe("EvmIndexer fetch retry", () => {
   })
 })
 
-describe("EvmNetwork.defaultConfirmations", () => {
+describe("EvmNetwork confirmations", () => {
   it("is a non-negative integer for every network, testnets as their mainnet", () => {
     for (const network of EvmNetwork.networks) {
-      expect(Number.isSafeInteger(EvmNetwork.defaultConfirmations(network)), network).toBe(true)
-      expect(EvmNetwork.defaultConfirmations(network), network).toBeGreaterThanOrEqual(0)
+      expect(Number.isSafeInteger(EvmNetwork.make(network).confirmations), network).toBe(true)
+      expect(EvmNetwork.make(network).confirmations, network).toBeGreaterThanOrEqual(0)
     }
-    expect(EvmNetwork.defaultConfirmations("Ethereum")).toBe(64)
-    expect(EvmNetwork.defaultConfirmations("Sepolia")).toBe(64)
-    expect(EvmNetwork.defaultConfirmations("Arbitrum")).toBe(240)
+    expect(EvmNetwork.make("Ethereum").confirmations).toBe(64)
+    expect(EvmNetwork.make("Sepolia").confirmations).toBe(64)
+    expect(EvmNetwork.make("Arbitrum").confirmations).toBe(240)
   })
+
+  it.effect("defaults to the confirmations of a custom network", () =>
+    Effect.gen(function*() {
+      return yield* (yield* EvmIndexer.EvmIndexer).lastConfirmedBlock
+    }).pipe(
+      Effect.provide(
+        EvmIndexer.layer().pipe(Layer.provide(
+          Layer.mock(EvmRpc.EvmRpc)({
+            network: { name: "Scroll", chainId: EvmNetwork.EvmChainId.make(534352), confirmations: 7 },
+            blockNumber: Effect.succeed(BigInt(100))
+          })
+        ))
+      ),
+      Effect.map((block) => expect(block).toBe(BigInt(93)))
+    ))
 })
 
 describe("layerConfig", () => {
@@ -819,7 +834,12 @@ describe("layerConfig", () => {
     }).pipe(
       Effect.provide(
         EvmIndexer.layerConfig({ confirmations: Config.Int("ETHEREUM_CONFIRMATIONS") }).pipe(
-          Layer.provide(Layer.mock(EvmRpc.EvmRpc)({ network: "Ethereum", blockNumber: Effect.succeed(BigInt(100)) })),
+          Layer.provide(
+            Layer.mock(EvmRpc.EvmRpc)({
+              network: EvmNetwork.make("Ethereum"),
+              blockNumber: Effect.succeed(BigInt(100))
+            })
+          ),
           Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
         )
       )

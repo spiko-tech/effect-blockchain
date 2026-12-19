@@ -49,7 +49,8 @@ import * as Schema from "effect/Schema"
 import * as BigIntJson from "./internal/bigIntJson.ts"
 import * as RpcMethods from "./internal/rpcMethods.ts"
 import type { SolanaAddress } from "./SolanaAddress.ts"
-import { type SolanaGenesisHash, type SolanaNetwork, toGenesisHash } from "./SolanaNetwork.ts"
+import * as SolanaNetwork from "./SolanaNetwork.ts"
+import type { SolanaGenesisHash } from "./SolanaNetwork.ts"
 import type { SolanaTransactionHash } from "./SolanaTransactionHash.ts"
 import type { SolanaWireTransaction } from "./SolanaWireTransaction.ts"
 
@@ -806,7 +807,8 @@ export interface SolanaTransactionQuery {
  * @category services
  */
 export class SolanaRpc extends Context.Service<SolanaRpc, {
-  readonly network: SolanaNetwork
+  /** The network resolved from the `network` option of {@link layer}. */
+  readonly network: SolanaNetwork.SolanaNetwork
   /** `getGenesisHash`, verified against `network` once per endpoint then served from that check. */
   readonly getGenesisHash: Effect.Effect<SolanaGenesisHash, SolanaRpcError>
   /**
@@ -1155,8 +1157,8 @@ const codes: ReadonlyMap<number, JsonRpc.CodeReason> = new Map([
  * Builds a {@link SolanaRpc} over `endpoints`, tried in order, sending requests with the provided `HttpClient`
  * (e.g. `FetchHttpClient.layer`). `timeout` (default 30 seconds) bounds each attempt, `retries` (default 3) and
  * `retryDelay` (default 500 millis) set the backoff before falling back: see {@link JsonRpc.Unavailable}.
- * `genesisHash` replaces the genesis hash of `network`, for a local validator or a private cluster, which have their
- * own.
+ * `network` is a preset name or a custom network: see
+ * [Networks](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#networks).
  *
  * Fails with a `Config.ConfigError` naming the option when `timeout` is not positive, `retries` is not an integer of at
  * least 0 or `retryDelay` is negative.
@@ -1165,8 +1167,7 @@ const codes: ReadonlyMap<number, JsonRpc.CodeReason> = new Map([
  * @category layers
  */
 export const layer = (options: {
-  readonly network: SolanaNetwork
-  readonly genesisHash?: SolanaGenesisHash | undefined
+  readonly network: SolanaNetwork.SolanaNetworkInput
   readonly endpoints: Arr.NonEmptyReadonlyArray<SolanaRpcEndpoint>
   readonly timeout?: Duration.Input | undefined
   readonly retries?: number | undefined
@@ -1175,11 +1176,11 @@ export const layer = (options: {
   Layer.effect(
     SolanaRpc,
     Effect.gen(function*() {
-      const { network } = options
-      const expectedGenesisHash = options.genesisHash ?? toGenesisHash(network)
+      const network = SolanaNetwork.make(options.network)
+      const expectedGenesisHash = network.genesisHash
       const rpc = yield* JsonRpc.make({
         spanPrefix: "SolanaRpc",
-        network,
+        network: network.name,
         endpoints: options.endpoints,
         timeout: options.timeout,
         retries: options.retries,
@@ -1196,7 +1197,9 @@ export const layer = (options: {
                     reason: new JsonRpc.WrongNetwork({ expected: expectedGenesisHash, actual: genesisHash }),
                     method: RpcMethods.getGenesisHash.name,
                     endpoint,
-                    cause: new Error(`expected genesis hash ${expectedGenesisHash} for ${network}, got ${genesisHash}`)
+                    cause: new Error(
+                      `expected genesis hash ${expectedGenesisHash} for ${network.name}, got ${genesisHash}`
+                    )
                   })
                 )
             )

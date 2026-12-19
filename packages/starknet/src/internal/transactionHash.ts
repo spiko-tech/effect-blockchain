@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema"
-import { constants, EDAMode, hash } from "starknet"
+import { type constants, EDAMode, hash, shortString } from "starknet"
 import { StarknetAddress } from "../StarknetAddress.ts"
 import type { StarknetDeployAccountTransaction, StarknetInvokeTransaction } from "../StarknetTransaction.ts"
 import { StarknetTransactionHash } from "../StarknetTransactionHash.ts"
@@ -33,7 +33,8 @@ export const transactionHash = (
   const { l1DataGas, l1Gas, l2Gas } = transaction.resourceBounds
   const common = {
     version: "0x3" as const,
-    chainId: constants.StarknetChainId[transaction.chainId],
+    // starknet.js 10.8 types the chain ID as its two public ones, and hashes any felt
+    chainId: shortString.encodeShortString(transaction.chainId) as constants.StarknetChainId,
     nonce: transaction.nonce,
     nonceDataAvailabilityMode: EDAMode.L1,
     feeDataAvailabilityMode: EDAMode.L1,

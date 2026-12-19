@@ -1,5 +1,6 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { SolanaAddress, SYSTEM_PROGRAM_ADDRESS } from "@effect-blockchain/solana/SolanaAddress"
+import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import * as SolanaSigner from "@effect-blockchain/solana/SolanaSigner"
@@ -132,7 +133,7 @@ const setup = (node: Node = {}, options?: Parameters<typeof SolanaRelayer.layer>
   const rpc = Layer.succeed(
     SolanaRpc.SolanaRpc,
     SolanaRpc.SolanaRpc.of({
-      network: "Solana",
+      network: SolanaNetwork.make("Solana"),
       ...unused,
       getGenesisHash: Effect.die("unused"),
       getSlot: () => Effect.die("unused"),
