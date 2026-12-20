@@ -58,6 +58,7 @@
  * @since 0.2.0
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
+import * as Options from "@effect-blockchain/core/Options"
 import {
   Account,
   Address,
@@ -355,14 +356,21 @@ const accountKey = (address: string) =>
   xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrAccountId() }))
     .toXdr("base64")
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  validity: Schema.optional(Options.PositiveInt),
+  resourceFeeMultiplier: Schema.optional(Options.Multiplier)
+})
+
 /**
  * Builds a {@link StellarRelayer} over the provided {@link StellarRpc.StellarRpc}. `confirmations` overrides the
  * network's default (0), as in `StellarIndexer.layer`: both agree on the last confirmed ledger. `fees` (default
  * {@link defaultFees}) prices the transactions signed without `fees` from the inclusion fees of `getFeeStats`,
- * classic or Soroban, and `validity` (default 60, about 5 minutes) is the number of ledgers after the latest one
- * that a transaction signed without `maxLedger` can enter. `resourceFeeMultiplier` (default 1, at least 1, to the
- * hundredth) scales the simulated resource fee of a Soroban invocation, as a margin against
- * `invokeHostFunctionInsufficientRefundableFee`.
+ * classic or Soroban, and `validity` (default 60, about 5 minutes, at least 1) is the number of ledgers after the
+ * latest one that a transaction signed without `maxLedger` can enter. `resourceFeeMultiplier` (default 1, at least 1,
+ * to the hundredth) scales the simulated resource fee of a Soroban invocation, as a margin against
+ * `invokeHostFunctionInsufficientRefundableFee`. Fails with a `Config.ConfigError` naming the option when an option
+ * is out of its range.
  *
  * @since 0.2.0
  * @category layers
@@ -372,10 +380,11 @@ export const layer = (options: {
   readonly fees?: ((estimate: StellarFeeEstimate) => StellarFees) | undefined
   readonly validity?: number | undefined
   readonly resourceFeeMultiplier?: number | undefined
-} = {}): Layer.Layer<StellarRelayer, never, StellarRpc.StellarRpc> =>
+} = {}): Layer.Layer<StellarRelayer, Config.ConfigError, StellarRpc.StellarRpc> =>
   Layer.effect(
     StellarRelayer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* StellarRpc.StellarRpc
       const confirmations = options.confirmations ?? StellarNetwork.defaultConfirmations(rpc.network)
       const networkPassphrase = StellarNetwork.toPassphrase(rpc.network)

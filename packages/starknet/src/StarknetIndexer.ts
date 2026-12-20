@@ -44,6 +44,7 @@
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Options from "@effect-blockchain/core/Options"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
@@ -126,7 +127,8 @@ export interface StarknetNativeBalance {
 
 /**
  * The {@link StarknetIndexer.Service.streamNativeBalance} options: one sample every `step` blocks from `fromBlock`.
- * `step` is a positive integer, `poll` and `retry` behave as in {@link StarknetIndexerStreamOptions}.
+ * `step` is a positive safe integer, else the stream fails with a `Schema.SchemaError` naming it. `poll` and `retry`
+ * behave as in {@link StarknetIndexerStreamOptions}.
  *
  * @since 0.2.0
  * @category models
@@ -280,7 +282,7 @@ export class StarknetIndexer extends Context.Service<StarknetIndexer, {
    */
   readonly streamNativeBalance: (
     options: StarknetIndexerNativeBalanceOptions
-  ) => Stream.Stream<StarknetNativeBalance, StarknetRpcError>
+  ) => Stream.Stream<StarknetNativeBalance, StarknetRpcError | Schema.SchemaError>
 }>()("@effect-blockchain/starknet/StarknetIndexer") {}
 
 /**
@@ -308,12 +310,23 @@ interface StreamPosition {
   readonly head: bigint
 }
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  maxBlockRange: Schema.optional(Options.PositiveInt),
+  chunkSize: Schema.optional(Options.PositiveInt)
+})
+
+const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
+
 /**
  * Builds a {@link StarknetIndexer} over the provided {@link StarknetRpc}.
  *
  * - `confirmations` defaults to {@link StarknetNetwork.defaultConfirmations} for the RPC's network.
  * - `maxBlockRange` is the largest range in blocks, a positive integer, default {@link DEFAULT_MAX_BLOCK_RANGE}.
- * - `chunkSize` is the `starknet_getEvents` page size, default 1000: lower it for a provider with a smaller cap.
+ * - `chunkSize` is the `starknet_getEvents` page size, a positive integer, default 1000: lower it for a provider with a
+ *   smaller cap.
+ *
+ * Fails with a `Config.ConfigError` naming the option when an option is out of its range.
  *
  * @since 0.1.0
  * @category layers
@@ -322,15 +335,13 @@ export const layer = (options: {
   readonly confirmations?: number | undefined
   readonly maxBlockRange?: number | undefined
   readonly chunkSize?: number | undefined
-} = {}): Layer.Layer<StarknetIndexer, never, StarknetRpc> =>
+} = {}): Layer.Layer<StarknetIndexer, Config.ConfigError, StarknetRpc> =>
   Layer.effect(
     StarknetIndexer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* StarknetRpc
       const maxBlockRange = options.maxBlockRange ?? DEFAULT_MAX_BLOCK_RANGE
-      if (!Number.isSafeInteger(maxBlockRange) || maxBlockRange < 1) {
-        return yield* Effect.die(new RangeError(`maxBlockRange must be a positive integer, got ${maxBlockRange}`))
-      }
       const size = BigInt(maxBlockRange)
       const confirmations = options.confirmations ?? StarknetNetwork.defaultConfirmations(rpc.network)
       const lastConfirmedBlock = rpc.blockNumber.pipe(
@@ -475,32 +486,32 @@ export const layer = (options: {
         fetchNativeBalance,
         fetchNativeBalances,
         fetchNativeMovements,
-        streamNativeBalance: (
-          { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
-        ) => {
-          if (!Number.isSafeInteger(step) || step < 1) {
-            return Stream.die(new RangeError(`step must be a positive integer, got ${step}`))
-          }
-          if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
-          const size = BigInt(step)
-          const sample = (
-            { head, next }: StreamPosition
-          ): Effect.Effect<
-            readonly [ReadonlyArray<StarknetNativeBalance>, Option.Option<StreamPosition>],
-            StarknetRpcError
-          > =>
-            confirmedFor(next, head, poll).pipe(Effect.flatMap((confirmed) => {
-              if (next > confirmed) return Effect.succeed([[], Option.none()])
-              return fetchNativeBalance({ address, block: next }).pipe(Effect.map((balance) => [
-                [{ block: next, balance }],
-                toBlock !== undefined && next + size > toBlock
-                  ? Option.none()
-                  : Option.some({ next: next + size, head: confirmed })
-              ]))
-            }))
-          return Stream.paginate({ next: fromBlock, head: fromBlock - BigInt(1) }, (position) =>
-            retrying(sample(position), retry))
-        },
+        streamNativeBalance: (options) =>
+          Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), (
+            { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
+          ) => {
+            if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
+            const size = BigInt(step)
+            const sample = (
+              { head, next }: StreamPosition
+            ): Effect.Effect<
+              readonly [ReadonlyArray<StarknetNativeBalance>, Option.Option<StreamPosition>],
+              StarknetRpcError
+            > =>
+              confirmedFor(next, head, poll).pipe(Effect.flatMap((confirmed) => {
+                if (next > confirmed) return Effect.succeed([[], Option.none()])
+                return fetchNativeBalance({ address, block: next }).pipe(Effect.map((balance) => [
+                  [{ block: next, balance }],
+                  toBlock !== undefined && next + size > toBlock
+                    ? Option.none()
+                    : Option.some({ next: next + size, head: confirmed })
+                ]))
+              }))
+            return Stream.paginate(
+              { next: fromBlock, head: fromBlock - BigInt(1) },
+              (position) => retrying(sample(position), retry)
+            )
+          })),
         streamEvents: ({ filter, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, toBlock }) => {
           if (toBlock !== undefined && fromBlock > toBlock) {
             return Stream.empty

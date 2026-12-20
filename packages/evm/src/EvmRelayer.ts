@@ -54,6 +54,7 @@
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Options from "@effect-blockchain/core/Options"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
@@ -307,11 +308,17 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
 
 const messagesOf = (error: unknown) => JsonRpc.errorsOf(error).map(({ message }) => message).join("\n")
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  gasMultiplier: Schema.optional(Options.Multiplier)
+})
+
 /**
  * Builds an {@link EvmRelayer} over the provided {@link EvmRpc.EvmRpc}. `confirmations` overrides the network's
  * default, as in `EvmIndexer.layer`: both agree on the last confirmed block. `fees` (default {@link defaultFees})
- * prices the transactions signed without explicit fees, and `gasMultiplier` (default 1.2) is the margin applied to
- * an estimated gas limit.
+ * prices the transactions signed without explicit fees, and `gasMultiplier` (default 1.2, at least 1) is the margin
+ * applied to an estimated gas limit. Fails with a `Config.ConfigError` naming the option when an option is out of its
+ * range.
  *
  * @since 0.3.0
  * @category layers
@@ -320,10 +327,11 @@ export const layer = (options: {
   readonly confirmations?: number | undefined
   readonly fees?: ((estimate: EvmFeeEstimate) => EvmFees) | undefined
   readonly gasMultiplier?: number | undefined
-} = {}): Layer.Layer<EvmRelayer, never, EvmRpc.EvmRpc> =>
+} = {}): Layer.Layer<EvmRelayer, Config.ConfigError, EvmRpc.EvmRpc> =>
   Layer.effect(
     EvmRelayer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* EvmRpc.EvmRpc
       const chainId = EvmNetwork.toChainId(rpc.network)
       const confirmations = options.confirmations ?? EvmNetwork.defaultConfirmations(rpc.network)

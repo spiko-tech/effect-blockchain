@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import { account, accountKey, dataEntry, ledgerMeta, operation, update } from "./utils/ledgerMeta.ts"
@@ -135,7 +136,7 @@ const fakeRpc = (
 const provide = <A, E>(
   effect: Effect.Effect<A, E, StellarIndexer.StellarIndexer>,
   rpc: Layer.Layer<StellarRpc.StellarRpc>
-) => effect.pipe(Effect.provide(StellarIndexer.layer({ confirmations: 0 }).pipe(Layer.provide(rpc))))
+) => effect.pipe(Effect.provide(StellarIndexer.layer({ confirmations: 0 }).pipe(Layer.provide(rpc), Layer.orDie)))
 
 const collect = (options: StellarIndexer.StellarIndexerNativeBalanceOptions) =>
   Effect.gen(function*() {
@@ -506,16 +507,16 @@ describe("StellarIndexer.streamNativeBalance", () => {
     )
   })
 
-  it.effect("dies on a step that is not a positive safe integer", () =>
+  it.effect("fails with a SchemaError on a step that is not a positive safe integer", () =>
     Effect.gen(function*() {
       for (const step of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
         const { exit } = yield* provide(
           collect({ address: A, fromBlock: b(100), step }),
           fakeRpc(b(200), history).layer
         )
-        assert.isTrue(Exit.hasDies(exit), String(step))
-        const defect = Result.getOrUndefined(Exit.findDefect(exit))
-        assert.instanceOf(defect, RangeError)
+        const error = Result.getOrUndefined(Exit.findError(exit))
+        assert.instanceOf(error, Schema.SchemaError, String(step))
+        assert.include(error?.message, `at ["step"]`)
       }
     }))
 
@@ -555,7 +556,7 @@ describe("StellarIndexer.streamNativeBalance", () => {
       assert.deepStrictEqual(samples, [])
       // only `Pruned` sends a page to the archive endpoints
       assert.deepStrictEqual(state.archivePages, [])
-      assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Unavailable")
+      expect(Option.getOrUndefined(Exit.findErrorOption(exit))).toMatchObject({ reason: { _tag: "Unavailable" } })
     }))
   })
 })

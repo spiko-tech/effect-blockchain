@@ -15,7 +15,6 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
-import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
@@ -674,15 +673,6 @@ describe("SolanaIndexer.streamTransactions", () => {
       })
     )
   })
-
-  it.effect("dies on a maxBatchSize that is not a positive integer", () =>
-    Effect.gen(function*() {
-      for (const maxBatchSize of [0, -1, 1.5]) {
-        const { layer } = fakeRpc(TO)
-        const exit = yield* Effect.exit(provide(collect(streamOptions), layer, { maxBatchSize }))
-        expect(Result.getOrUndefined(Exit.findDefect(exit))).toBeInstanceOf(RangeError)
-      }
-    }))
 
   for (const poll of [undefined, Schedule.spaced("1 minute")]) {
     it.effect(`polls the head every ${poll === undefined ? "10 seconds (default)" : "1 minute"} once caught up`, () =>

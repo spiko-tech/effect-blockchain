@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 
@@ -501,12 +502,15 @@ describe("SolanaIndexer.streamNativeBalance", () => {
     )
   })
 
-  it.effect("dies on a step that is not a positive safe integer", () =>
+  it.effect("fails with a SchemaError on a step that is not a positive safe integer", () =>
     Effect.gen(function*() {
       for (const step of [0, -1, 1.5, 2 ** 53]) {
-        const { layer } = fakeRpc({ head: 100, txs })
+        const { layer, state } = fakeRpc({ head: 100, txs })
         const { exit } = yield* provide(stream({ fromBlock: BigInt(0), step }), layer)
-        expect(Result.getOrUndefined(Exit.findDefect(exit))).toBeInstanceOf(RangeError)
+        const error = Result.getOrUndefined(Exit.findError(exit))
+        expect(error).toBeInstanceOf(Schema.SchemaError)
+        expect(error?.message).toContain(`at ["step"]`)
+        expect(state.calls).toStrictEqual([])
       }
     }))
 })

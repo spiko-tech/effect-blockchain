@@ -13,3 +13,8 @@ export * as Confirmations from "./Confirmations.ts"
  * @since 0.1.0
  */
 export * as JsonRpc from "./JsonRpc.ts"
+
+/**
+ * @since 0.4.0
+ */
+export * as Options from "./Options.ts"

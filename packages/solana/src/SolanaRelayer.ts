@@ -60,6 +60,7 @@
  * @since 0.2.0
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
+import * as Options from "@effect-blockchain/core/Options"
 import {
   AccountRole,
   address,
@@ -405,11 +406,17 @@ const compile = (
     catch: (cause) => new SolanaSignerError({ cause })
   })
 
+const LayerOptions = Schema.Struct({
+  confirmations: Schema.optional(Options.NonNegativeInt),
+  computeUnitMultiplier: Schema.optional(Options.Multiplier)
+})
+
 /**
  * Builds a {@link SolanaRelayer} over the provided {@link SolanaRpc.SolanaRpc}. `confirmations` overrides the
  * network's default, as in `SolanaIndexer.layer`: both agree on the last confirmed slot. `fees` (default
- * {@link defaultFees}) prices the transactions signed without `fees`, and `computeUnitMultiplier` (default 1.2) is
- * the margin applied to a simulated compute unit limit.
+ * {@link defaultFees}) prices the transactions signed without `fees`, and `computeUnitMultiplier` (default 1.2, at
+ * least 1) is the margin applied to a simulated compute unit limit. Fails with a `Config.ConfigError` naming the
+ * option when an option is out of its range.
  *
  * @since 0.2.0
  * @category layers
@@ -418,10 +425,11 @@ export const layer = (options: {
   readonly confirmations?: number | undefined
   readonly fees?: ((estimate: SolanaFeeEstimate) => SolanaFees) | undefined
   readonly computeUnitMultiplier?: number | undefined
-} = {}): Layer.Layer<SolanaRelayer, never, SolanaRpc.SolanaRpc> =>
+} = {}): Layer.Layer<SolanaRelayer, Config.ConfigError, SolanaRpc.SolanaRpc> =>
   Layer.effect(
     SolanaRelayer,
     Effect.gen(function*() {
+      yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* SolanaRpc.SolanaRpc
       const confirmations = options.confirmations ?? SolanaNetwork.defaultConfirmations(rpc.network)
       const sign = Effect.fn("SolanaRelayer.sign")(

@@ -26,6 +26,7 @@
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Clock from "effect/Clock"
+import type * as Config from "effect/Config"
 import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -44,6 +45,7 @@ import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as SchemaTransformation from "effect/SchemaTransformation"
 import * as SynchronizedRef from "effect/SynchronizedRef"
+import * as Options_ from "./Options.ts"
 
 /**
  * The endpoint could not answer: transport error, attempt timeout, HTTP error status without a JSON-RPC error, or a
@@ -462,9 +464,16 @@ const withoutUrl = (error: SendError): Error =>
     )
     : error
 
+const LayerOptions = Schema.Struct({
+  timeout: Schema.optional(Options_.PositiveDuration),
+  retries: Schema.optional(Options_.NonNegativeInt),
+  retryDelay: Schema.optional(Options_.NonNegativeDuration)
+})
+
 /**
  * Builds the engine over `options.endpoints`, tried in order. Each endpoint's network is checked once before its first
- * call: a mismatch is kept, a failed check is retried on the next call.
+ * call: a mismatch is kept, a failed check is retried on the next call. Fails with a `Config.ConfigError` when
+ * `timeout` is not positive, `retries` is not an integer of at least 0 or `retryDelay` is negative.
  *
  * @since 0.1.0
  * @category constructors
@@ -472,7 +481,8 @@ const withoutUrl = (error: SendError): Error =>
  */
 export const make = Effect.fnUntraced(function*<Info, E extends ErrorShape, J = Schema.Json>(
   options: Options<Info, E, J>
-): Effect.fn.Return<JsonRpc<Info, E, J>, never, HttpClient.HttpClient> {
+): Effect.fn.Return<JsonRpc<Info, E, J>, Config.ConfigError, HttpClient.HttpClient> {
+  yield* Options_.validateLayer(LayerOptions, options)
   const { codes, makeError, network } = options
   const timeout = Duration.fromInputUnsafe(options.timeout ?? Duration.seconds(30))
   // `response.json` reads an empty body as `null`

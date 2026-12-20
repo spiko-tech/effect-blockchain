@@ -160,7 +160,7 @@ const run = (
   Effect.gen(function*() {
     const indexer = yield* StellarIndexer.StellarIndexer
     return yield* indexer.fetchArchivedEvents({ filter: { contractIds: [C] }, ...options })
-  }).pipe(Effect.provide(StellarIndexer.layer({ confirmations: 0 }).pipe(Layer.provide(rpc))))
+  }).pipe(Effect.provide(StellarIndexer.layer({ confirmations: 0 }).pipe(Layer.provide(rpc), Layer.orDie)))
 
 describe("StellarIndexer.fetchArchivedEvents paging", () => {
   it.effect("reads the range in pages of 10 ledgers from the archive endpoints, continuing a short page", () =>

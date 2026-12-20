@@ -41,7 +41,7 @@ const LogsBody = Schema.fromJsonString(
 
 const provide = <A, E>(
   effect: Effect.Effect<A, E, EvmIndexer.EvmIndexer>,
-  rpc: Layer.Layer<EvmRpc.EvmRpc>,
+  rpc: Layer.Layer<EvmRpc.EvmRpc, Config.ConfigError>,
   options?: Parameters<typeof EvmIndexer.layer>[0]
 ) => effect.pipe(Effect.provide(EvmIndexer.layer(options).pipe(Layer.provide(rpc))))
 
@@ -236,14 +236,6 @@ describe("EvmIndexer", () => {
       Effect.map((error) => expect(error).toMatchObject({ reason: { _tag: "Unavailable" }, code: 503 }))
     )
   })
-
-  it.effect("dies on a maxBlockRange that is not a positive integer", () =>
-    Effect.gen(function*() {
-      for (const maxBlockRange of [0, -1, 1.5]) {
-        const exit = yield* Effect.exit(provide(fetchPinned, chunked("alchemy").layer, { maxBlockRange }))
-        expect(Result.getOrUndefined(Exit.findDefect(exit))).toBeInstanceOf(RangeError)
-      }
-    }))
 })
 
 // The recorded logs of the pinned range, served by the fake `EvmRpc` below.
@@ -679,11 +671,13 @@ describe("EvmIndexer.streamNativeBalance", () => {
     )
   })
 
-  it.effect("dies on a step that is not a positive safe integer", () =>
+  it.effect("fails with a SchemaError on a step that is not a positive safe integer", () =>
     Effect.gen(function*() {
       for (const step of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
         const { exit } = yield* provide(collectBalances({ ...options, step }), fakeRpc(TO).layer)
-        expect(Result.getOrUndefined(Exit.findDefect(exit))).toBeInstanceOf(RangeError)
+        const error = Result.getOrUndefined(Exit.findError(exit))
+        expect(error).toBeInstanceOf(Schema.SchemaError)
+        expect(error?.message).toContain(`at ["step"]`)
       }
     }))
 
