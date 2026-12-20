@@ -292,7 +292,10 @@ describe("StellarRelayer sign", () => {
         )
       )
       expect(broken._tag).toBe("StellarSignerError")
-      const garbage = { address: ADDRESS, signTransaction: () => Effect.succeed("not XDR") }
+      const garbage = {
+        address: ADDRESS,
+        signTransaction: () => Effect.succeed("not XDR" as StellarXdr.StellarTransactionEnvelopeXdr)
+      }
       const unsigned = yield* Effect.flip(
         setup({ sequence: 41 }).run((relayer) => relayer.sign({ signer: garbage, operations: [PAYMENT] }))
       )
