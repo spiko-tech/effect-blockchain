@@ -49,6 +49,7 @@ const main = program.pipe(
 ## Sending a transaction
 
 `StellarRelayer` signs a transaction, broadcasts it and follows it until it is final. `StellarSigner.fromPrivateKey({ key })` builds a signer from a `Redacted` secret seed, and `StellarSigner.fromHashSigner` adapts a custody API that signs a hash.
+`StellarSigner.layerConfig(service, options)` provides a signer to the application, under a `Context.Service` it declares per account, with its key read from `Config`.
 
 ```ts
 import type { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"

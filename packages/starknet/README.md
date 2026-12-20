@@ -49,6 +49,7 @@ const main = program.pipe(
 ## Sending a transaction
 
 `StarknetRelayer` signs a transaction, broadcasts it and follows it until it is final. `StarknetSigner.fromPrivateKey({ key, address })` builds a signer from a `Redacted` private key and the address of its account contract, and `StarknetSigner.fromHashSigner` adapts a custody API that signs a hash.
+`StarknetSigner.layerConfig(service, options)` provides a signer to the application, under a `Context.Service` it declares per account, with its key read from `Config`.
 
 ```ts
 import type { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"

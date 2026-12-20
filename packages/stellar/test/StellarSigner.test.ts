@@ -2,7 +2,11 @@ import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
 import { describe, expect, it } from "@effect/vitest"
 import { Account, Asset, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk"
+import * as Config from "effect/Config"
+import * as ConfigProvider from "effect/ConfigProvider"
+import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 
 // a throwaway seed, used on no network
@@ -96,4 +100,39 @@ describe("StellarSigner", () => {
         "StellarSignerError"
       )
     }))
+
+  describe("layerConfig", () => {
+    class Treasury extends Context.Service<Treasury, StellarSigner.StellarSigner>()("test/Treasury") {}
+    const TreasuryLive = StellarSigner.layerConfig(Treasury, { key: Config.Redacted("TREASURY_SEED") })
+    const env = (env: Record<string, string>) => ConfigProvider.layer(ConfigProvider.fromEnv({ env }))
+    const program = Effect.flatMap(Treasury, (signer) => signer.signTransaction(transaction))
+
+    it.effect("provides the signer whose seed it reads from Config", () =>
+      Effect.gen(function*() {
+        const expected = unsigned()
+        expected.sign(keypair)
+        expect((yield* Treasury).address).toBe(ADDRESS)
+        expect(yield* program).toBe(expected.toEnvelope().toXdr("base64"))
+      }).pipe(Effect.provide(TreasuryLive.pipe(Layer.provide(env({ TREASURY_SEED: SEED }))))))
+
+    it.effect("fails with a ConfigError on a missing seed, and a StellarSignerError on an invalid one", () =>
+      Effect.gen(function*() {
+        const missing = yield* Effect.flip(Effect.provide(program, TreasuryLive.pipe(Layer.provide(env({})))))
+        expect(missing._tag).toBe("ConfigError")
+        const invalid = yield* Effect.flip(
+          Effect.provide(program, TreasuryLive.pipe(Layer.provide(env({ TREASURY_SEED: "SNOTASEED" }))))
+        )
+        expect(invalid).toMatchObject({ _tag: "StellarSignerError", cause: new Error("invalid secret seed") })
+      }))
+
+    it.effect("lets a custody signer replace the in-memory seed under the same service", () =>
+      Effect.gen(function*() {
+        const custody = StellarSigner.fromHashSigner({
+          address: ADDRESS,
+          signHash: (hash) => Effect.succeed(new Uint8Array(keypair.sign(Buffer.from(hash.slice(2), "hex"))))
+        })
+        const inMemory = yield* Effect.provide(program, TreasuryLive.pipe(Layer.provide(env({ TREASURY_SEED: SEED }))))
+        expect(yield* Effect.provide(program, Layer.succeed(Treasury, custody))).toBe(inMemory)
+      }))
+  })
 })

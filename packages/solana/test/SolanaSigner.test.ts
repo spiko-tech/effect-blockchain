@@ -15,9 +15,14 @@ import {
   pipe,
   setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
+  signBytes,
   signTransaction
 } from "@solana/kit"
+import * as Config from "effect/Config"
+import * as ConfigProvider from "effect/ConfigProvider"
+import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 
 const TO = address("6rS8E5CQHLHmLenNNevUdJ9APzKNairr1kfWAM3EhDX3")
@@ -107,4 +112,41 @@ describe("SolanaSigner", () => {
       const down = yield* sign(Effect.fail("custody down"))
       expect(down).toMatchObject({ _tag: "SolanaSignerError", cause: "custody down" })
     }))
+
+  describe("layerConfig", () => {
+    class Treasury extends Context.Service<Treasury, SolanaSigner.SolanaSigner>()("test/Treasury") {}
+    const TreasuryLive = SolanaSigner.layerConfig(Treasury, { key: Config.Redacted("TREASURY_KEY") })
+    const env = (env: Record<string, string>) => ConfigProvider.layer(ConfigProvider.fromEnv({ env }))
+
+    it.effect("provides the signer whose key it reads from Config", () =>
+      Effect.gen(function*() {
+        const { message, owner, secret, signature } = yield* setup
+        const signer = yield* Effect.provide(Treasury, TreasuryLive.pipe(Layer.provide(env({ TREASURY_KEY: secret }))))
+        expect(signer.address).toBe(owner)
+        expect(yield* signer.signTransactionMessage(message)).toStrictEqual(signature)
+      }))
+
+    it.effect("fails with a ConfigError on a missing key, and a SolanaSignerError on an invalid one", () =>
+      Effect.gen(function*() {
+        const missing = yield* Effect.flip(Effect.provide(Treasury, TreasuryLive.pipe(Layer.provide(env({})))))
+        expect(missing._tag).toBe("ConfigError")
+        const invalid = yield* Effect.flip(
+          Effect.provide(Treasury, TreasuryLive.pipe(Layer.provide(env({ TREASURY_KEY: "not a key" }))))
+        )
+        expect(invalid).toMatchObject({ _tag: "SolanaSignerError", cause: new Error("invalid private key") })
+      }))
+
+    it.effect("lets a custody signer replace the in-memory key under the same service", () =>
+      Effect.gen(function*() {
+        const { keyPair, message, owner, signature } = yield* setup
+        const custody = SolanaSigner.fromMessageSigner({
+          address: SolanaAddress.make(owner),
+          signMessage: (bytes) => Effect.promise(() => signBytes(keyPair.privateKey, bytes))
+        })
+        const signed = yield* Effect.flatMap(Treasury, (signer) => signer.signTransactionMessage(message)).pipe(
+          Effect.provide(Layer.succeed(Treasury, custody))
+        )
+        expect(signed).toStrictEqual(signature)
+      }))
+  })
 })

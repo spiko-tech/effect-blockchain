@@ -7,7 +7,10 @@
  * @since 0.2.0
  */
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk"
+import * as Config from "effect/Config"
+import type * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import { StellarAccountAddress } from "./StellarAddress.ts"
@@ -121,3 +124,44 @@ export const fromPrivateKey = (options: {
       signHash: (hash) => Effect.try(() => keypair.sign(Buffer.from(hash.slice(2), "hex")))
     })
   ))
+
+/**
+ * Provides the signer `service` from a secret seed read from `Config`, as {@link fromPrivateKey} builds it. `service`
+ * is a `Context.Service` of the application with a {@link StellarSigner} shape, one per account. The layer fails with a
+ * `ConfigError` when the secret seed is missing, and with a {@link StellarSignerError} when it is invalid.
+ *
+ * @example
+ * ```ts
+ * import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
+ * import * as Config from "effect/Config"
+ * import * as Context from "effect/Context"
+ * import * as Effect from "effect/Effect"
+ * import * as Layer from "effect/Layer"
+ *
+ * class Treasury extends Context.Service<Treasury, StellarSigner.StellarSigner>()("app/Treasury") {}
+ * class Payouts extends Context.Service<Payouts, StellarSigner.StellarSigner>()("app/Payouts") {}
+ *
+ * declare const kmsSigner: StellarSigner.StellarSigner
+ *
+ * const program = Effect.gen(function*() {
+ *   const treasury = yield* Treasury
+ *   const payouts = yield* Payouts
+ *   yield* Effect.log(`treasury ${treasury.address}, payouts ${payouts.address}`)
+ * })
+ *
+ * const SignersLive = Layer.mergeAll(
+ *   StellarSigner.layerConfig(Treasury, { key: Config.Redacted("TREASURY_SECRET_SEED") }),
+ *   Layer.succeed(Payouts, kmsSigner)
+ * )
+ *
+ * const main = program.pipe(Effect.provide(SignersLive))
+ * ```
+ *
+ * @since 0.13.0
+ * @category layers
+ */
+export const layerConfig = <I>(
+  service: Context.Key<I, StellarSigner>,
+  options: Config.Wrap<Parameters<typeof fromPrivateKey>[0]>
+): Layer.Layer<I, StellarSignerError | Config.ConfigError> =>
+  Layer.effect(service, Effect.flatMap(Config.unwrap(options), fromPrivateKey))
