@@ -1,6 +1,7 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaIndexer from "@effect-blockchain/solana/SolanaIndexer"
+import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
 import { describe, expect, it } from "@effect/vitest"
@@ -157,7 +158,7 @@ const fakeRpc = (options: {
   const layer = Layer.succeed(
     SolanaRpc.SolanaRpc,
     SolanaRpc.SolanaRpc.of({
-      network: "Solana",
+      network: SolanaNetwork.make("Solana"),
       ...unused,
       getGenesisHash: Effect.die("unused"),
       getSlot: () => call("getSlot", () => state.head),

@@ -1,7 +1,7 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { StellarAccountAddress, StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
 import { StellarContractEvent } from "@effect-blockchain/stellar/StellarContractEvent"
-import { toPassphrase } from "@effect-blockchain/stellar/StellarNetwork"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { StellarTransactionEnvelopeXdr } from "@effect-blockchain/stellar/StellarXdr"
 import { assert, describe, expect, it } from "@effect/vitest"
@@ -83,13 +83,17 @@ const page = (events: Array<Schema.Json>, cursor: string, latestLedger = 100) =>
 })
 
 const defaults: Node = {
-  getNetwork: () => ({ result: { passphrase: toPassphrase("Stellar"), protocolVersion: 23 } }),
+  getNetwork: () => ({ result: { passphrase: StellarNetwork.make("Stellar").passphrase, protocolVersion: 23 } }),
   getHealth: health(100),
   getEvents: page([], windowEnd(20))
 }
 
 // one fake fetch serving every endpoint, routed by host: `https://<name>.rpc.test/secret-key`
-const setup = (nodes: Record<string, Node>, archive: ReadonlyArray<string> = []) => {
+const setup = (
+  nodes: Record<string, Node>,
+  archive: ReadonlyArray<string> = [],
+  network: StellarNetwork.StellarNetworkInput = "Stellar"
+) => {
   const calls: Array<string> = []
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const name = new URL(String(input)).hostname.split(".")[0]
@@ -104,7 +108,7 @@ const setup = (nodes: Record<string, Node>, archive: ReadonlyArray<string> = [])
   const names = Object.keys(nodes)
   if (!Arr.isReadonlyArrayNonEmpty(names)) throw new Error("setup needs at least one endpoint")
   const layer = StellarRpc.layer({
-    network: "Stellar",
+    network,
     endpoints: Arr.map(names, (name) => ({
       name,
       url: Redacted.make(`https://${name}.rpc.test/secret-key`),
@@ -168,7 +172,7 @@ describe("StellarRpc", () => {
     return run((rpc) =>
       Effect.gen(function*() {
         expect(yield* rpc.getNetwork).toStrictEqual({
-          passphrase: toPassphrase("Stellar"),
+          passphrase: StellarNetwork.make("Stellar").passphrase,
           protocolVersion: 23
         })
         expect(yield* rpc.getLatestLedger).toStrictEqual({
@@ -254,20 +258,22 @@ describe("StellarRpc", () => {
     }))
 
   it.effect("fails WrongNetwork on a network mismatch", () => {
-    const testnet = toPassphrase("StellarTestnet")
+    const testnet = StellarNetwork.make("StellarTestnet").passphrase
     const { calls, run } = setup({
       a: { getNetwork: () => ({ result: { passphrase: testnet, protocolVersion: 23 } }) },
       b: {}
     })
     return run((rpc) => Effect.flip(rpc.getLatestLedger)).pipe(Effect.map((error) => {
       expect(error).toMatchObject({
-        reason: { _tag: "WrongNetwork", expected: toPassphrase("Stellar"), actual: testnet },
+        reason: { _tag: "WrongNetwork", expected: StellarNetwork.make("Stellar").passphrase, actual: testnet },
         method: "getNetwork",
         endpoint: "a"
       })
       expect(error.message).toBe("getNetwork failed on a: WrongNetwork")
       assert.instanceOf(error.cause, Error)
-      expect(error.cause.message).toBe(`expected passphrase "${toPassphrase("Stellar")}" for Stellar, got "${testnet}"`)
+      expect(error.cause.message).toBe(
+        `expected passphrase "${StellarNetwork.make("Stellar").passphrase}" for Stellar, got "${testnet}"`
+      )
       expect(calls).toStrictEqual(["a:getNetwork"])
     }))
   })
@@ -898,6 +904,31 @@ describe("StellarRpc.request", () => {
         "b:getLatestLedger",
         "b:getFeeStats"
       ])
+    }))
+  })
+})
+
+describe("custom network", () => {
+  const FUTURENET = { name: "StellarFuturenet", passphrase: "Test SDF Future Network ; October 2022", confirmations: 0 }
+  const futurenet = () => ({ result: { passphrase: FUTURENET.passphrase, protocolVersion: 23 } })
+
+  it.effect("checks endpoints against the passphrase of a custom network", () => {
+    const { run } = setup({ a: { getNetwork: futurenet } }, [], FUTURENET)
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(rpc.network).toStrictEqual(FUTURENET)
+        expect((yield* rpc.getNetwork).passphrase).toBe(FUTURENET.passphrase)
+      })
+    )
+  })
+
+  it.effect("fails WrongNetwork with the custom passphrase and name", () => {
+    const { run } = setup({ a: {} }, [], FUTURENET)
+    return run((rpc) => Effect.flip(rpc.getNetwork)).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "WrongNetwork", expected: FUTURENET.passphrase } })
+      expect(error.cause).toMatchObject({
+        message: `expected passphrase "${FUTURENET.passphrase}" for StellarFuturenet, got "${Networks.PUBLIC}"`
+      })
     }))
   })
 })

@@ -345,6 +345,7 @@ export interface StarknetFeeEstimate {
  * @category services
  */
 export class StarknetRpc extends Context.Service<StarknetRpc, {
+  /** The network resolved from the `network` option of {@link layer}. */
   readonly network: StarknetNetwork.StarknetNetwork
   /** `starknet_chainId`, verified against `network` once per endpoint then served from that check. */
   readonly chainId: Effect.Effect<StarknetNetwork.StarknetChainId, StarknetRpcError>
@@ -717,6 +718,8 @@ const blockIdOf = (id: StarknetBlockId) =>
  * Builds a {@link StarknetRpc} over `endpoints`, tried in order, sending requests with the provided `HttpClient`
  * (e.g. `FetchHttpClient.layer`). `timeout` (default 30 seconds) bounds each attempt, `retries` (default 3) and
  * `retryDelay` (default 500 millis) set the backoff before falling back: see {@link JsonRpc.Unavailable}.
+ * `network` is a preset name or a custom network: see
+ * [Networks](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#networks).
  *
  * Fails with a `Config.ConfigError` naming the option when `timeout` is not positive, `retries` is not an integer of at
  * least 0 or `retryDelay` is negative.
@@ -725,7 +728,7 @@ const blockIdOf = (id: StarknetBlockId) =>
  * @category layers
  */
 export const layer = (options: {
-  readonly network: StarknetNetwork.StarknetNetwork
+  readonly network: StarknetNetwork.StarknetNetworkInput
   readonly endpoints: Arr.NonEmptyReadonlyArray<StarknetRpcEndpoint>
   readonly timeout?: Duration.Input | undefined
   readonly retries?: number | undefined
@@ -734,12 +737,12 @@ export const layer = (options: {
   Layer.effect(
     StarknetRpc,
     Effect.gen(function*() {
-      const { network } = options
-      const expectedChainId = StarknetNetwork.toChainId(network)
+      const network = StarknetNetwork.make(options.network)
+      const expectedChainId = network.chainId
 
       const rpc = yield* JsonRpc.make({
         spanPrefix: "StarknetRpc",
-        network,
+        network: network.name,
         endpoints: options.endpoints,
         timeout: options.timeout,
         retries: options.retries,
@@ -755,7 +758,7 @@ export const layer = (options: {
                     reason: new JsonRpc.WrongNetwork({ expected: expectedChainId, actual: chainId }),
                     method: RpcMethods.chainId.name,
                     endpoint,
-                    cause: new Error(`expected chain ID ${expectedChainId} for ${network}, got ${chainId}`)
+                    cause: new Error(`expected chain ID ${expectedChainId} for ${network.name}, got ${chainId}`)
                   })
                 )
             )

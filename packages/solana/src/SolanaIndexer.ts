@@ -61,7 +61,6 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { nativeTransfers } from "./internal/nativeTransfers.ts"
 import { SolanaAddress } from "./SolanaAddress.ts"
-import * as SolanaNetwork from "./SolanaNetwork.ts"
 import type { SolanaSignatureInfo, SolanaTransactionEncoding, SolanaTransactionInfo } from "./SolanaRpc.ts"
 import { SolanaRpc, SolanaRpcError } from "./SolanaRpc.ts"
 import type { SolanaTransactionHash } from "./SolanaTransactionHash.ts"
@@ -509,7 +508,7 @@ const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
 /**
  * Builds a {@link SolanaIndexer} on the provided {@link SolanaRpc}.
  *
- * - `confirmations` defaults to `SolanaNetwork.defaultConfirmations` for the RPC's network.
+ * - `confirmations` defaults to the `confirmations` of the RPC's network.
  * - `maxBatchSize`, a positive integer, the signatures per `streamTransactions` batch, defaults to
  *   {@link DEFAULT_MAX_BATCH_SIZE}.
  *
@@ -530,7 +529,7 @@ export const layer = (options: {
       yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* SolanaRpc
       const maxBatchSize = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE
-      const confirmations = options.confirmations ?? SolanaNetwork.defaultConfirmations(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.getSlot({ commitment: "finalized" }).pipe(
         Effect.map((slot) => Confirmations.lastConfirmedBlock(slot, confirmations)),
         Effect.withSpan("SolanaIndexer.lastConfirmedBlock")

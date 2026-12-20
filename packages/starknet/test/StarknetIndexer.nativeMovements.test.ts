@@ -3,6 +3,7 @@ import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import type { StarknetEvent } from "@effect-blockchain/starknet/StarknetEvent"
 import * as StarknetIndexer from "@effect-blockchain/starknet/StarknetIndexer"
+import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import { STRK_TOKEN_ADDRESS } from "@effect-blockchain/starknet/StarknetNetwork"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
 import { StarknetTransactionHash } from "@effect-blockchain/starknet/StarknetTransactionHash"
@@ -116,7 +117,7 @@ const fakeRpc = (
     }))
   )
   const layer = Layer.mock(StarknetRpc.StarknetRpc)({
-    network: "Starknet",
+    network: StarknetNetwork.make("Starknet"),
     getEvents: ({ fromBlock, keys = [], toBlock }) =>
       request(`getEvents ${fromBlock}-${toBlock} ${keys[1]?.length === 1 ? "sent" : "received"}`, () => ({
         events: events.filter((event) =>

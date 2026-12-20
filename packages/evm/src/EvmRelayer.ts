@@ -68,7 +68,6 @@ import * as Schema from "effect/Schema"
 import { keccak256 } from "viem"
 import type { EvmAddress } from "./EvmAddress.ts"
 import type { EvmHexData } from "./EvmHexData.ts"
-import * as EvmNetwork from "./EvmNetwork.ts"
 import * as EvmRpc from "./EvmRpc.ts"
 import type { EvmSigner, EvmSignerError } from "./EvmSigner.ts"
 import { EvmTransactionHash } from "./EvmTransactionHash.ts"
@@ -333,8 +332,8 @@ export const layer = (options: {
     Effect.gen(function*() {
       yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* EvmRpc.EvmRpc
-      const chainId = EvmNetwork.toChainId(rpc.network)
-      const confirmations = options.confirmations ?? EvmNetwork.defaultConfirmations(rpc.network)
+      const chainId = rpc.network.chainId
+      const confirmations = options.confirmations ?? rpc.network.confirmations
       const gasPercent = BigInt(Math.round((options.gasMultiplier ?? 1.2) * 100))
       const estimateFees = Effect.map(rpc.feeHistory(FEE_HISTORY), (history) =>
         (options.fees ?? defaultFees)({

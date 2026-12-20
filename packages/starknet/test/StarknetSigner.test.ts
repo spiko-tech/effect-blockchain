@@ -94,6 +94,24 @@ describe("StarknetSigner", () => {
       expect(new Set(hashes).size).toBe(4)
     }))
 
+  it.effect("signs the hash of a custom chain ID, encoded as a short string felt", () =>
+    Effect.gen(function*() {
+      // starknet 10.8 `hash.calculate*TransactionHash` with the chain ID felt 0x534e5f4445564e4554, the ASCII bytes of
+      // "SN_DEVNET" written out by hand
+      const expected = [
+        "0x12fb8b7878c97bb7e7b35f8b788effd560dcc2d0a13071353616e6c667ee5bc",
+        "0x5165382d767e9947d04fe24126ac498d846209365e6dc689bab0dedfe43ac9e"
+      ]
+      const hashes: Array<string> = []
+      const signer = StarknetSigner.fromHashSigner({
+        address: ADDRESS,
+        signHash: (hash) => Effect.sync(() => (hashes.push(hash), ["0x1"]))
+      })
+      yield* signer.signTransaction({ ...invoke, chainId: "SN_DEVNET" })
+      yield* signer.signTransaction({ ...deployAccount, chainId: "SN_DEVNET" })
+      expect(hashes.map((hash) => num.toHex(hash))).toStrictEqual(expected)
+    }))
+
   it.effect("fromHashSigner fails with a StarknetSignerError", () =>
     Effect.gen(function*() {
       const failing = StarknetSigner.fromHashSigner({ address: ADDRESS, signHash: () => Effect.fail("policy refused") })

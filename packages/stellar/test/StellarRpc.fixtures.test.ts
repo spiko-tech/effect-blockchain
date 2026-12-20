@@ -1,7 +1,7 @@
 // Replays real Quasar replies (recorded by `scripts/record-fixtures.ts`) through the real `StellarRpc` layer.
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StellarAccountAddress, StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
-import { toPassphrase } from "@effect-blockchain/stellar/StellarNetwork"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import { defaultFees } from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
@@ -83,7 +83,7 @@ describe("StellarRpc fixtures", () => {
   it.effect("fixture: quasar getNetwork", () =>
     Effect.gen(function*() {
       const info = yield* setup([{ name: "quasar", cases: network }])((rpc) => rpc.getNetwork)
-      assert.deepStrictEqual(info, { passphrase: toPassphrase("Stellar"), protocolVersion: 29 })
+      assert.deepStrictEqual(info, { passphrase: StellarNetwork.make("Stellar").passphrase, protocolVersion: 29 })
     }))
 
   it.effect("fixture: quasar getEvents EUTBL and its next page", () =>

@@ -1,5 +1,6 @@
 import * as Options from "@effect-blockchain/core/test/utils/options"
 import * as SolanaIndexer from "@effect-blockchain/solana/SolanaIndexer"
+import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { describe, it } from "@effect/vitest"
@@ -12,7 +13,7 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 
 const endpoints = [{ name: "a", url: Redacted.make("https://a.rpc.test") }] as const
-const rpc = Layer.mock(SolanaRpc.SolanaRpc)({ network: "Solana" })
+const rpc = Layer.mock(SolanaRpc.SolanaRpc)({ network: SolanaNetwork.make("Solana") })
 
 const rpcLayer = (options: { timeout?: Duration.Input; retries?: number; retryDelay?: Duration.Input }) =>
   SolanaRpc.layer({ network: "Solana", endpoints, ...options }).pipe(Layer.provide(FetchHttpClient.layer))

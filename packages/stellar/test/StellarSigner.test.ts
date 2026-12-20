@@ -1,4 +1,5 @@
 import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
 import { describe, expect, it } from "@effect/vitest"
 import { Account, Asset, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk"
@@ -21,7 +22,7 @@ const unsigned = () =>
     .setTimeout(0)
     .build()
 const envelope = unsigned().toEnvelope().toXdr("base64")
-const transaction = { network: "StellarTestnet", envelope } as const
+const transaction = { network: StellarNetwork.make("StellarTestnet"), envelope }
 
 describe("StellarSigner", () => {
   it.effect("fromPrivateKey signs like the SDK", () =>
@@ -32,7 +33,7 @@ describe("StellarSigner", () => {
       expected.sign(keypair)
       expect(yield* signer.signTransaction(transaction)).toBe(expected.toEnvelope().toXdr("base64"))
       // the passphrase is part of what is signed
-      expect(yield* signer.signTransaction({ ...transaction, network: "Stellar" })).not.toBe(
+      expect(yield* signer.signTransaction({ ...transaction, network: StellarNetwork.make("Stellar") })).not.toBe(
         expected.toEnvelope().toXdr("base64")
       )
     }))
@@ -74,7 +75,8 @@ describe("StellarSigner", () => {
     Effect.gen(function*() {
       const hash = new Uint8Array(32).fill(7)
       const signAuthEntry = (signer: StellarSigner.StellarSigner) =>
-        signer.signAuthEntry?.({ network: "StellarTestnet", hash }) ?? Effect.die("no signAuthEntry")
+        signer.signAuthEntry?.({ network: StellarNetwork.make("StellarTestnet"), hash }) ??
+          Effect.die("no signAuthEntry")
       const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(SEED) })
       expect(yield* signAuthEntry(signer)).toStrictEqual(new Uint8Array(keypair.sign(Buffer.from(hash))))
       const failing = StellarSigner.fromHashSigner({ address: ADDRESS, signHash: () => Effect.fail("policy refused") })

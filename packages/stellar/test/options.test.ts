@@ -1,5 +1,6 @@
 import * as Options from "@effect-blockchain/core/test/utils/options"
 import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { describe, it } from "@effect/vitest"
@@ -12,7 +13,7 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 
 const endpoints = [{ name: "a", url: Redacted.make("https://a.rpc.test") }] as const
-const rpc = Layer.mock(StellarRpc.StellarRpc)({ network: "Stellar" })
+const rpc = Layer.mock(StellarRpc.StellarRpc)({ network: StellarNetwork.make("Stellar") })
 
 const rpcLayer = (options: { timeout?: Duration.Input; retries?: number; retryDelay?: Duration.Input }) =>
   StellarRpc.layer({ network: "Stellar", endpoints, ...options }).pipe(Layer.provide(FetchHttpClient.layer))

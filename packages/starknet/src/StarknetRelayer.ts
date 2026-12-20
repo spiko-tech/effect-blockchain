@@ -73,7 +73,6 @@ import * as Schema from "effect/Schema"
 import { hash as starknetHash } from "starknet"
 import { deployAddress, transactionHash } from "./internal/transactionHash.ts"
 import type { StarknetAddress } from "./StarknetAddress.ts"
-import * as StarknetNetwork from "./StarknetNetwork.ts"
 import * as StarknetRpc from "./StarknetRpc.ts"
 import { type StarknetSigner, StarknetSignerError, type StarknetUnsignedTransaction } from "./StarknetSigner.ts"
 import type { StarknetResourceBounds, StarknetTransaction } from "./StarknetTransaction.ts"
@@ -440,8 +439,8 @@ export const layer = (options: {
     Effect.gen(function*() {
       yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* StarknetRpc.StarknetRpc
-      const confirmations = options.confirmations ?? StarknetNetwork.defaultConfirmations(rpc.network)
-      const chainId = StarknetNetwork.toChainId(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
+      const chainId = rpc.network.chainId
       const estimatedFees = options.fees ?? feesWith(options.feeMultiplier ?? 1.5)
       const estimate = (draft: StarknetUnsignedTransaction) =>
         rpc.estimateFee({ transactions: [{ ...draft, signature: [] }], skipValidate: true, blockTag: "pre_confirmed" })

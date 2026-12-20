@@ -1,4 +1,5 @@
 import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
@@ -99,7 +100,7 @@ const setup = <E = never>(
   const rpc = Layer.succeed(
     StellarRpc.StellarRpc,
     StellarRpc.StellarRpc.of({
-      network: "StellarTestnet",
+      network: StellarNetwork.make("StellarTestnet"),
       getNetwork: Effect.die("unused"),
       request: () => Effect.die("unused"),
       requestAt: () => Effect.die("unused"),

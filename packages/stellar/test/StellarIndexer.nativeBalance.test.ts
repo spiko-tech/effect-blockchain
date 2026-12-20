@@ -2,6 +2,7 @@ import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
 import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { assert, describe, expect, it } from "@effect/vitest"
 import { StrKey, xdr } from "@stellar/stellar-sdk"
@@ -66,7 +67,7 @@ const fakeRpc = (
     ])
   }
   const layer = Layer.mock(StellarRpc.StellarRpc)({
-    network: "Stellar",
+    network: StellarNetwork.make("Stellar"),
     getLatestLedger: Effect.suspend(() => Effect.succeed({ sequence: state.head, id: "ab", protocolVersion: 23 })),
     getLedgers: (page) =>
       Effect.suspend(() => {
@@ -402,7 +403,7 @@ describe("StellarIndexer.fetchNativeBalances", () => {
     ])
     const minLedgers = new Array<bigint | undefined>()
     const layer = Layer.mock(StellarRpc.StellarRpc)({
-      network: "Stellar",
+      network: StellarNetwork.make("Stellar"),
       getLedgers: (page) =>
         "cursor" in page ? Effect.die("unused") : Effect.succeed({
           ledgers: [{

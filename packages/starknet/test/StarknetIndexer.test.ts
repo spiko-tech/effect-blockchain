@@ -3,6 +3,7 @@ import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import { StarknetEvent } from "@effect-blockchain/starknet/StarknetEvent"
 import * as StarknetIndexer from "@effect-blockchain/starknet/StarknetIndexer"
+import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
 import { describe, expect, it } from "@effect/vitest"
 import * as Arr from "effect/Array"
@@ -328,7 +329,7 @@ const fakeRpc = (
   const layer = Layer.succeed(
     StarknetRpc.StarknetRpc,
     StarknetRpc.StarknetRpc.of({
-      network: "Starknet",
+      network: StarknetNetwork.make("Starknet"),
       ...unused,
       chainId: Effect.die("unused"),
       getBlockWithTxHashes: () => Effect.die("unused"),
@@ -932,7 +933,10 @@ describe("layerConfig", () => {
       Effect.provide(
         StarknetIndexer.layerConfig({ confirmations: Config.Int("STARKNET_CONFIRMATIONS") }).pipe(
           Layer.provide(
-            Layer.mock(StarknetRpc.StarknetRpc)({ network: "Starknet", blockNumber: Effect.succeed(BigInt(100)) })
+            Layer.mock(StarknetRpc.StarknetRpc)({
+              network: StarknetNetwork.make("Starknet"),
+              blockNumber: Effect.succeed(BigInt(100))
+            })
           ),
           Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
         )

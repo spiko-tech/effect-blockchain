@@ -14,7 +14,7 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import { StellarAccountAddress } from "./StellarAddress.ts"
-import { type StellarNetwork, toPassphrase } from "./StellarNetwork.ts"
+import type { StellarNetwork } from "./StellarNetwork.ts"
 import { StellarTransactionHash } from "./StellarTransactionHash.ts"
 
 /**
@@ -83,7 +83,7 @@ export const fromHashSigner = <E>(options: {
   address: options.address,
   signTransaction: Effect.fnUntraced(function*({ envelope, network }) {
     const transaction = yield* Effect.try({
-      try: () => TransactionBuilder.fromXdr(envelope, toPassphrase(network)),
+      try: () => TransactionBuilder.fromXdr(envelope, network.passphrase),
       catch: toError
     })
     const hash = StellarTransactionHash.make(`0x${Buffer.from(transaction.hash()).toString("hex")}`)

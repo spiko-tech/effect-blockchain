@@ -59,7 +59,6 @@ import * as Stream from "effect/Stream"
 import * as NativeMovements from "./internal/nativeMovements.ts"
 import { StarknetAddress } from "./StarknetAddress.ts"
 import type { StarknetEvent } from "./StarknetEvent.ts"
-import * as StarknetNetwork from "./StarknetNetwork.ts"
 import type { StarknetEventsCursor, StarknetEventsFilter } from "./StarknetRpc.ts"
 import { StarknetRpc, StarknetRpcError } from "./StarknetRpc.ts"
 import type { StarknetTransactionHash } from "./StarknetTransactionHash.ts"
@@ -311,7 +310,7 @@ const NativeBalanceOptions = Schema.Struct({ step: Options.PositiveInt })
 /**
  * Builds a {@link StarknetIndexer} over the provided {@link StarknetRpc}.
  *
- * - `confirmations` defaults to {@link StarknetNetwork.defaultConfirmations} for the RPC's network.
+ * - `confirmations` defaults to the `confirmations` of the RPC's network.
  * - `maxBlockRange` is the largest range in blocks, a positive integer, default {@link DEFAULT_MAX_BLOCK_RANGE}.
  * - `chunkSize` is the `starknet_getEvents` page size, a positive integer, default 1000: lower it for a provider with a
  *   smaller cap.
@@ -333,7 +332,7 @@ export const layer = (options: {
       const rpc = yield* StarknetRpc
       const maxBlockRange = options.maxBlockRange ?? DEFAULT_MAX_BLOCK_RANGE
       const size = BigInt(maxBlockRange)
-      const confirmations = options.confirmations ?? StarknetNetwork.defaultConfirmations(rpc.network)
+      const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.blockNumber.pipe(
         Effect.map((head) => Confirmations.lastConfirmedBlock(head, confirmations)),
         Effect.withSpan("StarknetIndexer.lastConfirmedBlock")
@@ -379,7 +378,7 @@ export const layer = (options: {
       ) =>
         Confirmations.retryTransient(
           rpc.call({
-            contractAddress: StarknetNetwork.STRK_TOKEN_ADDRESS,
+            contractAddress: rpc.network.feeTokenAddress,
             entryPointSelector: BALANCE_OF,
             calldata: [address],
             blockNumber: block
@@ -424,7 +423,7 @@ export const layer = (options: {
           readonly toBlock: bigint
           readonly retry?: Schedule.Schedule<unknown, StarknetRpcError> | undefined
         }) {
-          const token = StarknetNetwork.STRK_TOKEN_ADDRESS
+          const token = rpc.network.feeTokenAddress
           const ranges = rangesOf(fromBlock, toBlock)
           if (ranges.length === 0) return []
           const ends = ranges.map((range) => range.toBlock)

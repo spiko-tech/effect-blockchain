@@ -14,7 +14,7 @@ import * as Layer from "effect/Layer"
 
 const setup = (
   endpoints: Arr.NonEmptyReadonlyArray<Replay.Endpoint>,
-  network: EvmNetwork.EvmNetwork = "Ethereum",
+  network: EvmNetwork.EvmNetworkInput = "Ethereum",
   fixtures = "fixtures/"
 ) => {
   const { check, endpoints: urls, fetch, served } = Replay.replay(new URL(fixtures, import.meta.url), endpoints)
@@ -292,7 +292,7 @@ describe("EvmRpc fixtures", () => {
 
     it.effect(`fixture: ${provider} chainId`, () =>
       setup([{ name: provider, cases: ["chainId"] }]).run((rpc) => rpc.chainId).pipe(
-        Effect.map((chainId) => expect(chainId).toBe(EvmNetwork.toChainId("Ethereum")))
+        Effect.map((chainId) => expect(chainId).toBe(EvmNetwork.make("Ethereum").chainId))
       ))
 
     it.effect(`fixture: ${provider} blockNumber`, () =>

@@ -3,6 +3,7 @@ import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import type { EvmFeeHistory } from "@effect-blockchain/evm/EvmFeeHistory"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
+import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
@@ -82,7 +83,7 @@ const setup = (
   const rpc = Layer.succeed(
     EvmRpc.EvmRpc,
     EvmRpc.EvmRpc.of({
-      network: "Ethereum",
+      network: EvmNetwork.make("Ethereum"),
       ...unused,
       chainId: Effect.die("unused"),
       blockNumber: Effect.sync(() => BigInt(node.current.head)),
@@ -349,7 +350,7 @@ describe("EvmRelayer", () => {
   it.effect("layerConfig reads the confirmations from config", () =>
     Effect.gen(function*() {
       const rpc = Layer.mock(EvmRpc.EvmRpc)({
-        network: "Ethereum",
+        network: EvmNetwork.make("Ethereum"),
         blockNumber: Effect.succeed(BigInt(100)),
         getTransactionReceipt: () => Effect.succeed(receipt(95))
       })

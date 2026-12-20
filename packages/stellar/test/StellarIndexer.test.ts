@@ -1,11 +1,11 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 // Runs the real `StellarRpc` + `StellarIndexer` layers over recorded Quasar replies (see StellarRpc.fixtures.test.ts),
 // with hand-written replies for what the fixtures do not cover (the last page of a range, failures, edge cases).
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
 import { StellarContractEvent } from "@effect-blockchain/stellar/StellarContractEvent"
 import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
-import { toPassphrase } from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { assert, describe, expect, it } from "@effect/vitest"
 import { StrKey } from "@stellar/stellar-sdk"
@@ -77,7 +77,7 @@ const contractIdsOf = (params: Params | undefined) => {
 const fake: Handler = (method, params) => {
   switch (method) {
     case "getNetwork":
-      return { result: { passphrase: toPassphrase("Stellar"), protocolVersion: 23 } }
+      return { result: { passphrase: StellarNetwork.make("Stellar").passphrase, protocolVersion: 23 } }
     case "getHealth":
       return { result: { status: "healthy", latestLedger: 100, oldestLedger: 1 } }
     case "getLatestLedger":
@@ -369,7 +369,7 @@ const fakeRpc = (
   const layer = Layer.succeed(
     StellarRpc.StellarRpc,
     StellarRpc.StellarRpc.of({
-      network: "Stellar",
+      network: StellarNetwork.make("Stellar"),
       getNetwork: Effect.die("unused"),
       request: () => Effect.die("unused"),
       requestAt: () => Effect.die("unused"),
@@ -728,7 +728,7 @@ describe("layerConfig", () => {
         StellarIndexer.layerConfig({ confirmations: Config.Int("STELLAR_CONFIRMATIONS") }).pipe(
           Layer.provide(
             Layer.mock(StellarRpc.StellarRpc)({
-              network: "Stellar",
+              network: StellarNetwork.make("Stellar"),
               getLatestLedger: Effect.succeed({ sequence: BigInt(100), id: "ab", protocolVersion: 23 })
             })
           ),

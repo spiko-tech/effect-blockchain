@@ -2,6 +2,7 @@ import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaIndexer from "@effect-blockchain/solana/SolanaIndexer"
+import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
 import { describe, expect, it } from "@effect/vitest"
@@ -431,7 +432,7 @@ const fakeRpc = (head: bigint, failAt: ReadonlyMap<number, JsonRpc.Reason> = new
   const layer = Layer.succeed(
     SolanaRpc.SolanaRpc,
     SolanaRpc.SolanaRpc.of({
-      network: "Solana",
+      network: SolanaNetwork.make("Solana"),
       ...unused,
       getGenesisHash: Effect.die("unused"),
       getSlot: () => call("getSlot", () => state.head),
@@ -858,7 +859,10 @@ describe("layerConfig", () => {
       Effect.provide(
         SolanaIndexer.layerConfig({ confirmations: Config.Int("SOLANA_CONFIRMATIONS") }).pipe(
           Layer.provide(
-            Layer.mock(SolanaRpc.SolanaRpc)({ network: "Solana", getSlot: () => Effect.succeed(BigInt(100)) })
+            Layer.mock(SolanaRpc.SolanaRpc)({
+              network: SolanaNetwork.make("Solana"),
+              getSlot: () => Effect.succeed(BigInt(100))
+            })
           ),
           Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
         )
