@@ -3,6 +3,7 @@ import type * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
 import type * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import type * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import type { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
+import type * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
 import { describe, expectTypeOf, it } from "@effect/vitest"
 
 // the Stellar types satisfy the shapes of `Confirmations` without naming them: a change that breaks one fails `pnpm check`
@@ -15,7 +16,7 @@ describe("Stellar satisfies the core shapes", () => {
 
   it("SignedTransaction", () => {
     expectTypeOf<StellarRelayer.StellarSignedTransaction>().toExtend<
-      Confirmations.SignedTransaction<StellarTransactionHash, string>
+      Confirmations.SignedTransaction<StellarTransactionHash, StellarXdr.StellarTransactionEnvelopeXdr>
     >()
   })
 
@@ -23,7 +24,7 @@ describe("Stellar satisfies the core shapes", () => {
     expectTypeOf<StellarRelayer.StellarRelayer["Service"]>().toExtend<
       Confirmations.Relayer<
         StellarTransactionHash,
-        string,
+        StellarXdr.StellarTransactionEnvelopeXdr,
         StellarRelayer.StellarTransactionFailure | undefined,
         StellarRelayer.StellarBroadcastError | StellarRpc.StellarRpcError
       >
