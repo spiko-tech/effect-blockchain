@@ -85,6 +85,48 @@ const main = program.pipe(
 )
 ```
 
+## Calling a contract
+
+`EvmContract.make({ address, abi })` types the calls of a contract from an ABI declared `as const`: `read` decodes a `view` function through `eth_call`, `write` encodes a call for `EvmRelayer.sign`, and `simulate` runs a call with `eth_simulateV1` and decodes its revert.
+
+```ts
+import type { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+import * as EvmContract from "@effect-blockchain/evm/EvmContract"
+import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
+import type { EvmSigner } from "@effect-blockchain/evm/EvmSigner"
+import * as Effect from "effect/Effect"
+
+declare const address: EvmAddress
+declare const signer: EvmSigner
+declare const to: EvmAddress
+
+const erc20 = [
+  {
+    type: "function",
+    name: "balanceOf",
+    stateMutability: "view",
+    inputs: [{ name: "owner", type: "address" }],
+    outputs: [{ name: "", type: "uint256" }]
+  },
+  {
+    type: "function",
+    name: "transfer",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "to", type: "address" }, { name: "amount", type: "uint256" }],
+    outputs: [{ name: "", type: "bool" }]
+  }
+] as const
+
+const token = EvmContract.make({ address, abi: erc20 })
+
+const program = Effect.gen(function*() {
+  const relayer = yield* EvmRelayer.EvmRelayer
+  const balance = yield* token.read({ functionName: "balanceOf", args: [signer.address], blockTag: "latest" })
+  const call = yield* token.write({ functionName: "transfer", args: [to, balance] })
+  return yield* relayer.sign({ signer, ...call })
+})
+```
+
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).
 
 ## License

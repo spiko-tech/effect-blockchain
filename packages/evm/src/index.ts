@@ -15,6 +15,11 @@ export * as EvmAddress from "./EvmAddress.ts"
 export * as EvmBlock from "./EvmBlock.ts"
 
 /**
+ * @since 0.11.0
+ */
+export * as EvmContract from "./EvmContract.ts"
+
+/**
  * @since 0.3.0
  */
 export * as EvmFeeHistory from "./EvmFeeHistory.ts"
