@@ -53,7 +53,7 @@ import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import * as Schedule from "effect/Schedule"
+import type * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as NativeMovements from "./internal/nativeMovements.ts"
@@ -296,20 +296,6 @@ export const DEFAULT_POLL_INTERVAL: Duration.Duration = Confirmations.DEFAULT_PO
 // sn_keccak("balanceOf"), the ERC-20 entry point selector
 const BALANCE_OF = "0x02e4263afad30923c891518314c3c95dbe830a16874e8abc5777a9a20b54c76e"
 
-const retrying = <A>(
-  effect: Effect.Effect<A, StarknetRpcError>,
-  retry: Schedule.Schedule<unknown, StarknetRpcError> | undefined
-) =>
-  retry === undefined
-    ? effect
-    : Effect.retry(effect, { schedule: retry, while: (error) => JsonRpc.isTransient(error.reason) })
-
-// the confirmed blocks [next, head] not indexed yet, empty once the stream reaches the head it last read
-interface StreamPosition {
-  readonly next: bigint
-  readonly head: bigint
-}
-
 const LayerOptions = Schema.Struct({
   confirmations: Schema.optional(Options.NonNegativeInt),
   maxBlockRange: Schema.optional(Options.PositiveInt),
@@ -366,13 +352,14 @@ export const layer = (options: {
             return Stream.paginate(
               Option.none<StarknetEventsCursor>(),
               (cursor) =>
-                retrying(rpc.getEvents({ ...range, cursor: Option.getOrUndefined(cursor) }), retry).pipe(
-                  Effect.mapBoth({
-                    onFailure: (error) => Option.isNone(cursor) ? error : { cursorPage: error },
-                    onSuccess: (page) =>
-                      [page.events, Option.map(Option.fromUndefinedOr(page.cursor), Option.some)] as const
-                  })
-                )
+                Confirmations.retryTransient(rpc.getEvents({ ...range, cursor: Option.getOrUndefined(cursor) }), retry)
+                  .pipe(
+                    Effect.mapBoth({
+                      onFailure: (error) => Option.isNone(cursor) ? error : { cursorPage: error },
+                      onSuccess: (page) =>
+                        [page.events, Option.map(Option.fromUndefinedOr(page.cursor), Option.some)] as const
+                    })
+                  )
             ).pipe(
               Stream.runCollect,
               Effect.retry({ times: 1, while: (error) => "cursorPage" in error }),
@@ -381,17 +368,12 @@ export const layer = (options: {
           }
         ).pipe(Effect.map(Arr.flatten))
       )
-      // the head last read is reused while it covers `next` (the confirmed head only moves forward), else polled
-      const confirmedFor = (next: bigint, head: bigint, poll: Schedule.Schedule<unknown>) =>
-        next <= head
-          ? Effect.succeed(head)
-          : lastConfirmedBlock.pipe(Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= next }))
       const balanceAt = (
         address: StarknetAddress,
         block: bigint,
         retry: Schedule.Schedule<unknown, StarknetRpcError> | undefined
       ) =>
-        retrying(
+        Confirmations.retryTransient(
           rpc.call({
             contractAddress: StarknetNetwork.STRK_TOKEN_ADDRESS,
             entryPointSelector: BALANCE_OF,
@@ -459,12 +441,12 @@ export const layer = (options: {
               const transactions = NativeMovements.transactionsOf(token, address, Arr.flatten(events))
               const blocks = yield* Effect.forEach(
                 NativeMovements.blocksToRead(transactions),
-                (blockNumber) => retrying(rpc.getBlockWithTxHashes({ blockNumber }), retry)
+                (blockNumber) => Confirmations.retryTransient(rpc.getBlockWithTxHashes({ blockNumber }), retry)
               )
               const movements = yield* Effect.forEach(
                 NativeMovements.inChainOrder(transactions, blocks),
                 ({ transactionHash }) =>
-                  retrying(rpc.getTransactionReceipt({ transactionHash }), retry).pipe(
+                  Confirmations.retryTransient(rpc.getTransactionReceipt({ transactionHash }), retry).pipe(
                     Effect.map((receipt) => NativeMovements.movementOf(token, address, receipt))
                   )
               )
@@ -487,56 +469,33 @@ export const layer = (options: {
         fetchNativeBalances,
         fetchNativeMovements,
         streamNativeBalance: (options) =>
-          Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), (
-            { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
-          ) => {
-            if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
-            const size = BigInt(step)
-            const sample = (
-              { head, next }: StreamPosition
-            ): Effect.Effect<
-              readonly [ReadonlyArray<StarknetNativeBalance>, Option.Option<StreamPosition>],
-              StarknetRpcError
-            > =>
-              confirmedFor(next, head, poll).pipe(Effect.flatMap((confirmed) => {
-                if (next > confirmed) return Effect.succeed([[], Option.none()])
-                return fetchNativeBalance({ address, block: next }).pipe(Effect.map((balance) => [
-                  [{ block: next, balance }],
-                  toBlock !== undefined && next + size > toBlock
-                    ? Option.none()
-                    : Option.some({ next: next + size, head: confirmed })
-                ]))
-              }))
-            return Stream.paginate(
-              { next: fromBlock, head: fromBlock - BigInt(1) },
-              (position) => retrying(sample(position), retry)
-            )
-          })),
-        streamEvents: ({ filter, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, toBlock }) => {
-          if (toBlock !== undefined && fromBlock > toBlock) {
-            return Stream.empty
-          }
-          const step = (
-            { head, next }: StreamPosition
-          ): Effect.Effect<
-            readonly [ReadonlyArray<StarknetIndexerBatch>, Option.Option<StreamPosition>],
-            StarknetRpcError
-          > =>
-            confirmedFor(next, head, poll).pipe(Effect.flatMap((confirmed) => {
-              const cap = toBlock === undefined ? confirmed : BigInt_.min(confirmed, toBlock)
-              if (next > cap) {
-                return Effect.succeed([[], Option.none()])
-              }
-              const end = BigInt_.min(next + size - BigInt(1), cap)
-              return fetchEvents({ ...filter, fromBlock: next, toBlock: end }).pipe(Effect.map((events) => [
-                [{ fromBlock: next, toBlock: end, events }],
-                end === toBlock ? Option.none() : Option.some({ next: end + BigInt(1), head: confirmed })
-              ]))
-            }))
-          // a head below `fromBlock`: the first step reads it
-          return Stream.paginate({ next: fromBlock, head: fromBlock - BigInt(1) }, (position) =>
-            retrying(step(position), retry))
-        }
+          Stream.unwrap(Effect.map(
+            Options.validate(NativeBalanceOptions, options),
+            ({ address, fromBlock, poll, retry, step, toBlock }) =>
+              Confirmations.sampleConfirmed({
+                lastConfirmedBlock,
+                fromBlock,
+                toBlock,
+                poll,
+                retry,
+                step,
+                sample: ({ block }) =>
+                  Effect.map(fetchNativeBalance({ address, block }), (balance) => ({ block, balance }))
+              })
+          )),
+        streamEvents: ({ filter, fromBlock, poll, retry, toBlock }) =>
+          Confirmations.followConfirmed({
+            lastConfirmedBlock,
+            fromBlock,
+            toBlock,
+            poll,
+            retry,
+            size: maxBlockRange,
+            step: (range) => Effect.map(fetchEvents({ ...filter, ...range }), (events) => ({ ...range, events }))
+          }).pipe(
+            // the layer has already checked `maxBlockRange`
+            Stream.catchTag("SchemaError", Stream.die)
+          )
       })
     })
   )

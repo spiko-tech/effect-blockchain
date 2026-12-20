@@ -81,6 +81,10 @@ A stream reads confirmed blocks from `fromBlock` on and follows the confirmed he
 
 Delivery is at-least-once: save `batch.toBlock` once the batch is handled and resume from `toBlock + 1`.
 
+`Confirmations.followConfirmed` (block ranges) and `Confirmations.sampleConfirmed` (one sample every `step` blocks) in
+`@effect-blockchain/core` implement these rules for every chain, except Solana `streamTransactions`, which pages
+signatures.
+
 ## Invalid options
 
 Each layer checks its options when it is built. An option out of its range fails the layer with a `Config.ConfigError`

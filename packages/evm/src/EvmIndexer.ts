@@ -42,7 +42,6 @@
  * @since 0.1.0
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
-import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Options from "@effect-blockchain/core/Options"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
@@ -51,8 +50,7 @@ import * as Context from "effect/Context"
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
-import * as Option from "effect/Option"
-import * as Schedule from "effect/Schedule"
+import type * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { EvmAddress } from "./EvmAddress.ts"
@@ -226,7 +224,7 @@ export class EvmIndexer extends Context.Service<EvmIndexer, {
    * The logs matching `filter` between `fromBlock` and `toBlock` (both inclusive), in chain order: sorted by block then
    * log index. `fromBlock > toBlock` returns `[]`. A `toBlock` above {@link lastConfirmedBlock} is accepted. Costs one
    * `eth_getLogs` per `maxBlockRange` blocks of the range. `retry` retries a request failing with a transient reason
-   * ({@link JsonRpc.isTransient}), and is off by default.
+   * (`JsonRpc.isTransient`), and is off by default.
    */
   readonly fetchLogs: (
     filter: EvmIndexerFilter,
@@ -240,7 +238,7 @@ export class EvmIndexer extends Context.Service<EvmIndexer, {
   /**
    * The native balance of `address` in wei at the end of `block`, which needs an archive endpoint for an old block.
    * Costs one `eth_getBalance` at `block`. `retry` retries a request failing with a transient reason
-   * ({@link JsonRpc.isTransient}), and is off by default.
+   * (`JsonRpc.isTransient`), and is off by default.
    *
    * @since 0.3.0
    */
@@ -331,22 +329,6 @@ export const DEFAULT_MAX_BLOCK_RANGE = 1000
  */
 export const DEFAULT_POLL_INTERVAL: Duration.Duration = Confirmations.DEFAULT_POLL_INTERVAL
 
-// the confirmed blocks [next, head] not indexed yet, empty once the stream reaches the head it last read
-interface StreamPosition {
-  readonly next: bigint
-  readonly head: bigint
-}
-
-type Page<A> = readonly [ReadonlyArray<A>, Option.Option<StreamPosition>]
-
-const retrying = <A>(
-  effect: Effect.Effect<A, EvmRpc.EvmRpcError>,
-  retry: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined
-) =>
-  retry === undefined
-    ? effect
-    : Effect.retry(effect, { schedule: retry, while: (error) => JsonRpc.isTransient(error.reason) })
-
 const LayerOptions = Schema.Struct({
   confirmations: Schema.optional(Options.NonNegativeInt),
   maxBlockRange: Schema.optional(Options.PositiveInt)
@@ -381,21 +363,6 @@ export const layer = (options: {
         Effect.map((head) => Confirmations.lastConfirmedBlock(head, confirmations)),
         Effect.withSpan("EvmIndexer.lastConfirmedBlock")
       )
-      // the head last read is reused while it covers `next` (the confirmed head only moves forward), else polled
-      const confirmedHead = (poll: Schedule.Schedule<unknown>, { head, next }: StreamPosition) =>
-        next <= head
-          ? Effect.succeed(head)
-          : lastConfirmedBlock.pipe(Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= next }))
-      const paginate = <A>(
-        start: bigint,
-        retry: Schedule.Schedule<unknown, EvmRpc.EvmRpcError> | undefined,
-        step: (position: StreamPosition) => Effect.Effect<Page<A>, EvmRpc.EvmRpcError>
-      ) =>
-        Stream.paginate(
-          // a head below `start`: the first step reads it
-          { next: start, head: start - BigInt(1) },
-          (position) => retrying(step(position), retry)
-        )
       const fetchLogs = Effect.fn("EvmIndexer.fetchLogs")(
         (
           filter: EvmIndexerFilter,
@@ -406,7 +373,7 @@ export const layer = (options: {
           return Effect.forEach(
             Arr.makeBy(count, (i) => filter.fromBlock + BigInt(i) * size),
             (fromBlock) =>
-              retrying(
+              Confirmations.retryTransient(
                 rpc.getLogs({
                   ...filter,
                   fromBlock,
@@ -429,7 +396,7 @@ export const layer = (options: {
           const distinct = Array.from(new Set(blocks))
           return Effect.forEach(
             distinct,
-            (block) => retrying(rpc.getBalance({ address, blockNumber: block }), retry),
+            (block) => Confirmations.retryTransient(rpc.getBalance({ address, blockNumber: block }), retry),
             { concurrency }
           ).pipe(Effect.map((balances) => blocks.map((block) => balances[distinct.indexOf(block)])))
         }
@@ -454,21 +421,29 @@ export const layer = (options: {
           if (fromBlock > toBlock) return []
           const one = BigInt(1)
           const balanceAt = (block: bigint) =>
-            Effect.map(retrying(rpc.getBalance({ address, blockNumber: block }), retry), (balance) => ({
-              block,
-              balance
-            }))
+            Effect.map(
+              Confirmations.retryTransient(rpc.getBalance({ address, blockNumber: block }), retry),
+              (balance) => ({
+                block,
+                balance
+              })
+            )
           const stateAt = (block: bigint) =>
             Effect.all({
-              balance: retrying(rpc.getBalance({ address, blockNumber: block }), retry),
-              transactionCount: retrying(rpc.getTransactionCount({ address, blockNumber: block }), retry)
+              balance: Confirmations.retryTransient(rpc.getBalance({ address, blockNumber: block }), retry),
+              transactionCount: Confirmations.retryTransient(
+                rpc.getTransactionCount({ address, blockNumber: block }),
+                retry
+              )
             }).pipe(Effect.map((state) => ({ block, ...state })))
           const boundaryAt = (block: bigint) =>
             Effect.all({
               state: stateAt(block),
               // an account delegating to a contract (EIP-7702) has code and moves value as a contract does
-              hasCode: Effect.map(retrying(rpc.getCode({ address, blockNumber: block }), retry), (code) =>
-                code.length > 2)
+              hasCode: Effect.map(
+                Confirmations.retryTransient(rpc.getCode({ address, blockNumber: block }), retry),
+                (code) => code.length > 2
+              )
             })
           const ranges = Arr.makeBy(Number((toBlock - fromBlock) / size) + 1, (i) => ({
             fromBlock: fromBlock + BigInt(i) * size,
@@ -478,16 +453,17 @@ export const layer = (options: {
           const start = BigInt_.max(fromBlock - one, BigInt(0))
           const boundaries = yield* Effect.forEach([
             start,
-            ...ranges.map((range) =>
-              range.toBlock
-            )
+            ...ranges.map((range) => range.toBlock)
           ], boundaryAt)
           const movementsOfBlock = Effect.fnUntraced(function*({ block, change }: NativeMovements.BlockChange) {
-            const full = yield* retrying(rpc.getBlockByNumber({ blockNumber: block, fullTransactions: true }), retry)
-            const receipts = yield* retrying(rpc.getBlockReceipts({ blockNumber: block }), retry)
+            const full = yield* Confirmations.retryTransient(
+              rpc.getBlockByNumber({ blockNumber: block, fullTransactions: true }),
+              retry
+            )
+            const receipts = yield* Confirmations.retryTransient(rpc.getBlockReceipts({ blockNumber: block }), retry)
             const movements = NativeMovements.movementsOf(address, full, receipts)
             if (NativeMovements.netOf(movements) === change) return movements
-            const traces = yield* retrying(rpc.traceBlockByNumber({ blockNumber: block }), retry)
+            const traces = yield* Confirmations.retryTransient(rpc.traceBlockByNumber({ blockNumber: block }), retry)
             return NativeMovements.movementsOf(address, full, receipts, traces)
           })
           const movements = yield* Effect.forEach(
@@ -525,49 +501,36 @@ export const layer = (options: {
         lastConfirmedBlock,
         fetchLogs,
         fetchNativeMovements,
-        streamLogs: ({ filter, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, toBlock }) => {
-          if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
-          return paginate(fromBlock, retry, (position) =>
-            confirmedHead(poll, position).pipe(Effect.flatMap((confirmed) => {
-              const { next } = position
-              const cap = toBlock === undefined ? confirmed : BigInt_.min(confirmed, toBlock)
-              if (next > cap) {
-                return Effect.succeed<Page<EvmIndexerBatch>>([[], Option.none()])
-              }
-              const end = BigInt_.min(next + size - BigInt(1), cap)
-              return fetchLogs({ ...filter, fromBlock: next, toBlock: end }).pipe(Effect.map((logs) =>
-                [
-                  [{ fromBlock: next, toBlock: end, logs }],
-                  end === toBlock ? Option.none() : Option.some({ next: end + BigInt(1), head: confirmed })
-                ] as const
-              ))
-            })))
-        },
+        streamLogs: ({ filter, fromBlock, poll, retry, toBlock }) =>
+          Confirmations.followConfirmed({
+            lastConfirmedBlock,
+            fromBlock,
+            toBlock,
+            poll,
+            retry,
+            size: maxBlockRange,
+            step: (range) => Effect.map(fetchLogs({ ...filter, ...range }), (logs) => ({ ...range, logs }))
+          }).pipe(
+            // the layer has already checked `maxBlockRange`
+            Stream.catchTag("SchemaError", Stream.die)
+          ),
         fetchNativeBalance,
         fetchNativeBalances,
         streamNativeBalance: (options) =>
-          Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), (
-            { address, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
-          ) => {
-            if (toBlock !== undefined && fromBlock > toBlock) {
-              return Stream.empty
-            }
-            const stride = BigInt(step)
-            return paginate(fromBlock, retry, (position) =>
-              confirmedHead(poll, position).pipe(Effect.flatMap((confirmed) => {
-                const block = position.next
-                if (block > confirmed) {
-                  return Effect.succeed<Page<EvmNativeBalance>>([[], Option.none()])
-                }
-                const next = block + stride
-                return fetchNativeBalance({ address, block }).pipe(Effect.map((balance) =>
-                  [
-                    [{ block, balance }],
-                    toBlock !== undefined && next > toBlock ? Option.none() : Option.some({ next, head: confirmed })
-                  ] as const
-                ))
-              })))
-          }))
+          Stream.unwrap(Effect.map(
+            Options.validate(NativeBalanceOptions, options),
+            ({ address, fromBlock, poll, retry, step, toBlock }) =>
+              Confirmations.sampleConfirmed({
+                lastConfirmedBlock,
+                fromBlock,
+                toBlock,
+                poll,
+                retry,
+                step,
+                sample: ({ block }) =>
+                  Effect.map(fetchNativeBalance({ address, block }), (balance) => ({ block, balance }))
+              })
+          ))
       })
     })
   )

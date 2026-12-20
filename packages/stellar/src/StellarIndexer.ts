@@ -60,7 +60,7 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Order from "effect/Order"
-import * as Schedule from "effect/Schedule"
+import type * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { accountBefore, accountChange, accountEntry } from "./internal/accountChange.ts"
@@ -394,19 +394,6 @@ interface KnownSince extends KnownBalance {
   readonly since: bigint
 }
 
-// the next sample, the confirmed head last read, and the balance read at the previous sample
-interface BalancePosition {
-  readonly block: bigint
-  readonly head: bigint
-  readonly known: Option.Option<KnownBalance>
-}
-
-// the confirmed ledgers [next, head] not indexed yet, empty once the stream reaches the head it last read
-interface StreamPosition {
-  readonly next: bigint
-  readonly head: bigint
-}
-
 const LayerOptions = Schema.Struct({
   confirmations: Schema.optional(Options.NonNegativeInt),
   maxBlockRange: Schema.optional(Options.PositiveInt),
@@ -448,15 +435,6 @@ export const layer = (options: {
         Effect.map((ledger) => Confirmations.lastConfirmedBlock(ledger.sequence, confirmations)),
         Effect.withSpan("StellarIndexer.lastConfirmedBlock")
       )
-      // `effect` retried with `retry` while it fails with a transient reason
-      const retrying = <A>(
-        effect: Effect.Effect<A, StellarRpcError>,
-        retry: Schedule.Schedule<unknown, StellarRpcError> | undefined
-      ) =>
-        retry === undefined
-          ? effect
-          : Effect.retry(effect, { schedule: retry, while: (error) => JsonRpc.isTransient(error.reason) })
-
       const fetchEvents = Effect.fn("StellarIndexer.fetchEvents")((
         filter: StellarIndexerFilter,
         options?: { readonly retry?: Schedule.Schedule<unknown, StellarRpcError> | undefined }
@@ -481,7 +459,10 @@ export const layer = (options: {
             return Stream.paginate(
               Option.none<StellarEventsCursor>(),
               (cursor) =>
-                retrying(rpc.getEvents({ ...group, cursor: Option.getOrUndefined(cursor) }), options?.retry).pipe(
+                Confirmations.retryTransient(
+                  rpc.getEvents({ ...group, cursor: Option.getOrUndefined(cursor) }),
+                  options?.retry
+                ).pipe(
                   Effect.mapBoth({
                     onFailure: (error) => Option.isNone(cursor) ? error : { cursorPage: error },
                     onSuccess: (page) =>
@@ -582,7 +563,7 @@ export const layer = (options: {
           ledger: bigint
         ): Effect.Effect<Arr.NonEmptyReadonlyArray<KnownSince>, StellarRpcError> =>
           ledger <= lowest ? Effect.succeed(Arr.append(later, { ...known, since: ledger })) : Effect.flatMap(
-            retrying(ledgersPage(ledger, 1, archive), retry),
+            Confirmations.retryTransient(ledgersPage(ledger, 1, archive), retry),
             ({ cursor, ledgers }) => {
               const invalid = (message: string) =>
                 Effect.fail(
@@ -611,7 +592,7 @@ export const layer = (options: {
           )
         return Effect.flatMap(
           // an endpoint behind the highest block would miss its changes after the endpoint's head
-          retrying(account(address, Arr.max(blocks, BigInt_.Order)), retry),
+          Confirmations.retryTransient(account(address, Arr.max(blocks, BigInt_.Order)), retry),
           ({ account, latestLedger }) =>
             account === undefined
               ? Effect.succeed(Arr.of({ balance: BigInt(0), until: latestLedger, since: lowest }))
@@ -690,29 +671,32 @@ export const layer = (options: {
             })
           )
         })
-        return Effect.flatMap(retrying(transaction, retry), ({ applicationOrder, createdAt, status }) =>
-          Effect.try({
-            try: () =>
-              NativeMovements.movementOf(
-                address,
-                {
-                  transactionHash,
-                  block,
-                  blockTimestamp: BigInt(createdAt),
-                  transactionIndex: applicationOrder,
-                  failed: status === "FAILED"
-                },
-                events
-              ),
-            // an event does not name the endpoint that returned it
-            catch: (cause) =>
-              new StellarRpcError({
-                reason: new JsonRpc.InvalidResponse(),
-                method: "getEvents",
-                endpoint: "unknown",
-                cause
-              })
-          }))
+        return Effect.flatMap(
+          Confirmations.retryTransient(transaction, retry),
+          ({ applicationOrder, createdAt, status }) =>
+            Effect.try({
+              try: () =>
+                NativeMovements.movementOf(
+                  address,
+                  {
+                    transactionHash,
+                    block,
+                    blockTimestamp: BigInt(createdAt),
+                    transactionIndex: applicationOrder,
+                    failed: status === "FAILED"
+                  },
+                  events
+                ),
+              // an event does not name the endpoint that returned it
+              catch: (cause) =>
+                new StellarRpcError({
+                  reason: new JsonRpc.InvalidResponse(),
+                  method: "getEvents",
+                  endpoint: "unknown",
+                  cause
+                })
+            })
+        )
       }
 
       const fetchNativeMovements = Effect.fn("StellarIndexer.fetchNativeMovements")(
@@ -772,7 +756,7 @@ export const layer = (options: {
             return Effect.forEach(
               Arr.makeBy(pages, (i) => fromBlock + BigInt(i) * pageSize),
               (start) =>
-                retrying(
+                Confirmations.retryTransient(
                   Stream.runCollect(readLedgers(start, BigInt_.min(start + pageSize - BigInt(1), toBlock), read, true)),
                   retry
                 ),
@@ -786,65 +770,38 @@ export const layer = (options: {
         fetchNativeBalances,
         fetchNativeMovements,
         streamNativeBalance: (options) =>
-          Stream.unwrap(Effect.map(Options.validate(NativeBalanceOptions, options), (
-            { address, archive = false, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, step, toBlock }
-          ) => {
-            if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
-            const stride = BigInt(step)
-            const sample = (
-              { block, head, known }: BalancePosition
-            ): Effect.Effect<
-              readonly [ReadonlyArray<StellarNativeBalance>, Option.Option<BalancePosition>],
-              StellarRpcError
-            > =>
-              (block <= head
-                ? Effect.succeed(head)
-                : lastConfirmedBlock.pipe(Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= block })))
-                .pipe(Effect.flatMap((confirmed) =>
-                  Option.match(known, {
-                    // the whole sample is retried below
+          Stream.unwrap(Effect.map(
+            Options.validate(NativeBalanceOptions, options),
+            ({ address, archive = false, fromBlock, poll, retry, step, toBlock }) =>
+              Confirmations.sampleConfirmed({
+                lastConfirmedBlock,
+                fromBlock,
+                toBlock,
+                poll,
+                retry,
+                step,
+                // each sample keeps the balance it read, which the next one advances
+                sample: ({ block, previous }): Effect.Effect<StellarNativeBalance & KnownBalance, StellarRpcError> =>
+                  Option.match(previous, {
+                    // the whole sample is retried by `sampleConfirmed`
                     onNone: () => Effect.map(balancesAt(address, [block], undefined, archive), ({ known }) => known),
                     onSome: (known) => advance(address, block, known)
-                  }).pipe(Effect.map((next) => [
-                    [{ block, balance: next.balance }],
-                    toBlock !== undefined && block + stride > toBlock
-                      ? Option.none()
-                      : Option.some({ block: block + stride, head: confirmed, known: Option.some(next) })
-                  ]))
-                ))
-            return Stream.paginate(
-              // a head below `fromBlock`: the first sample reads it
-              { block: fromBlock, head: fromBlock - BigInt(1), known: Option.none() },
-              (position: BalancePosition) => retrying(sample(position), retry)
-            )
-          })),
-        streamEvents: ({ filter, fromBlock, poll = Schedule.spaced(DEFAULT_POLL_INTERVAL), retry, toBlock }) => {
-          if (toBlock !== undefined && fromBlock > toBlock) return Stream.empty
-          // the head last read is reused while it covers `next` (the confirmed head only moves forward), else polled
-          const step = (
-            { head, next }: StreamPosition
-          ): Effect.Effect<
-            readonly [ReadonlyArray<StellarIndexerBatch>, Option.Option<StreamPosition>],
-            StellarRpcError
-          > =>
-            (next <= head
-              ? Effect.succeed(head)
-              : lastConfirmedBlock.pipe(Effect.repeat({ schedule: poll, until: (confirmed) => confirmed >= next })))
-              .pipe(Effect.flatMap((confirmed) => {
-                const cap = toBlock === undefined ? confirmed : BigInt_.min(confirmed, toBlock)
-                if (next > cap) return Effect.succeed([[], Option.none()])
-                const end = BigInt_.min(next + range - BigInt(1), cap)
-                return fetchEvents({ ...filter, fromBlock: next, toBlock: end }).pipe(Effect.map((events) => [
-                  [{ fromBlock: next, toBlock: end, events }],
-                  end === toBlock ? Option.none() : Option.some({ next: end + BigInt(1), head: confirmed })
-                ]))
-              }))
-          return Stream.paginate(
-            // a head below `fromBlock`: the first step reads it
-            { next: fromBlock, head: fromBlock - BigInt(1) },
-            (remaining) => retrying(step(remaining), retry)
+                  }).pipe(Effect.map(({ balance, until }) => ({ block, balance, until })))
+              }).pipe(Stream.map(({ balance, block }) => ({ block, balance })))
+          )),
+        streamEvents: ({ filter, fromBlock, poll, retry, toBlock }) =>
+          Confirmations.followConfirmed({
+            lastConfirmedBlock,
+            fromBlock,
+            toBlock,
+            poll,
+            retry,
+            size: maxBlockRange,
+            step: (range) => Effect.map(fetchEvents({ ...filter, ...range }), (events) => ({ ...range, events }))
+          }).pipe(
+            // the layer has already checked `maxBlockRange`
+            Stream.catchTag("SchemaError", Stream.die)
           )
-        }
       })
     })
   )
