@@ -869,7 +869,7 @@ export const layer = (options: {
             retry
           })
           const expected = after - before
-          const actual = Arr.reduce(listed, BigInt(0), (sum, { change, fee }) => sum + change - fee)
+          const actual = Confirmations.netOf(listed)
           if (actual !== expected) {
             return yield* new SolanaNativeMovementsMismatch({ address, fromBlock, toBlock, expected, actual })
           }

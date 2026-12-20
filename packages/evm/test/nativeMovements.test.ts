@@ -1,3 +1,4 @@
+import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import { type EvmNativeTransfer, nativeTransfersOf } from "@effect-blockchain/evm/EvmIndexer"
@@ -11,8 +12,7 @@ import {
   balanceChanges,
   changedBalances,
   changedBlocks,
-  movementsOf,
-  netOf
+  movementsOf
 } from "../src/internal/nativeMovements.ts"
 
 const address = (byte: string) => EvmAddress.make(`0x${byte.repeat(20)}`)
@@ -334,7 +334,7 @@ describe("movementsOf", () => {
       movement(2, { valueOut: 3, fee: FEE, transfers: [transfer(A, C, 3, false)] }),
       movement(3, { fee: FEE })
     ])
-    expect(netOf(movements)).toBe(BigInt(9 - 3) - FEE - FEE)
+    expect(Confirmations.netOf(movements)).toBe(BigInt(9 - 3) - FEE - FEE)
   })
 
   it("keeps the fee of a failed transaction and drops its value", () => {
@@ -353,7 +353,7 @@ describe("movementsOf", () => {
     expect(movements).toStrictEqual([
       movement(0, { valueIn: 5, valueOut: 5, fee: FEE, transfers: [transfer(A, A, 5, false)] })
     ])
-    expect(netOf(movements)).toBe(-FEE)
+    expect(Confirmations.netOf(movements)).toBe(-FEE)
   })
 
   it("reads the internal transfers from the traces", () => {

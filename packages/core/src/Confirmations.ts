@@ -1,7 +1,9 @@
 /**
  * The confirmation rules shared by the `@effect-blockchain` chain packages: the last confirmed block under a head, the
  * wait for a transaction to reach a final status, and the indexer streams that follow the confirmed head (see
- * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams)).
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams)). Its shape
+ * types (status, relayer, native movement) are the ones every chain satisfies, with the chain's hash, payload and
+ * failure reason as type parameters.
  *
  * @since 0.2.0
  */
@@ -62,6 +64,137 @@ export const awaitConfirmation = <A, E extends { readonly reason: JsonRpc.Reason
   )
 
 /**
+ * Where a transaction stands, by `_tag`: see the status table in
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-status). `block`
+ * is the block holding it and `reason` why it failed, in the chain's own type. A chain whose transactions carry no
+ * expiry never returns `Expired`, so its status satisfies this union with that member left out.
+ *
+ * @example
+ * import type * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * const describe = (status: Confirmations.TransactionStatus<string>): string =>
+ *   status._tag === "Failed" ? `failed in ${status.block}: ${status.reason}` : status._tag
+ *
+ * @since 0.4.0
+ * @category models
+ */
+export type TransactionStatus<Reason = unknown> =
+  | { readonly _tag: "Pending" }
+  | { readonly _tag: "Included"; readonly block: bigint }
+  | { readonly _tag: "Confirmed"; readonly block: bigint }
+  | { readonly _tag: "Failed"; readonly block: bigint; readonly reason: Reason }
+  | { readonly _tag: "Expired" }
+  | { readonly _tag: "NotFound" }
+
+/**
+ * Whether `status` is final: `Confirmed`, `Failed` or `Expired`. It is the `isFinal` of {@link awaitConfirmation} in
+ * every chain relayer.
+ *
+ * @example
+ * import * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * Confirmations.isFinal({ _tag: "Confirmed", block: BigInt(12) }) // true
+ * Confirmations.isFinal({ _tag: "NotFound" }) // false
+ *
+ * @since 0.4.0
+ * @category confirmations
+ */
+export const isFinal = (status: TransactionStatus): boolean =>
+  status._tag === "Confirmed" || status._tag === "Failed" || status._tag === "Expired"
+
+/**
+ * A transaction signed by a chain relayer: `hash` is its transaction hash and `signed` the payload `broadcast` takes.
+ * A chain adds the fields its status lookup needs, such as a nonce or an expiry.
+ *
+ * @example
+ * import type * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * const hashOf = <Hash>(transaction: Confirmations.SignedTransaction<Hash, unknown>): Hash => transaction.hash
+ *
+ * @since 0.4.0
+ * @category models
+ */
+export interface SignedTransaction<Hash, Signed> {
+  readonly hash: Hash
+  readonly signed: Signed
+}
+
+/**
+ * The part of a `<Chain>Relayer` service that every chain shares: `broadcast` sends a signed payload and returns its
+ * hash, `fetchTransactionStatus` reads one status and `awaitConfirmation` reads it until it is final. `sign` is left
+ * out, as its input differs on every chain. A chain lookup that takes more than `hash`, such as an expiry, takes it
+ * as an optional field.
+ *
+ * @example
+ * import type * as Confirmations from "@effect-blockchain/core/Confirmations"
+ * import * as Effect from "effect/Effect"
+ *
+ * const send = <Hash, Signed, Reason, E>(
+ *   relayer: Confirmations.Relayer<Hash, Signed, Reason, E>,
+ *   transaction: Confirmations.SignedTransaction<Hash, Signed>
+ * ) =>
+ *   relayer.broadcast({ signed: transaction.signed }).pipe(
+ *     Effect.andThen((hash) => relayer.awaitConfirmation({ hash }))
+ *   )
+ *
+ * @since 0.4.0
+ * @category models
+ */
+export interface Relayer<Hash, Signed, Reason = unknown, E = unknown> {
+  readonly broadcast: (options: { readonly signed: Signed }) => Effect.Effect<Hash, E>
+  readonly fetchTransactionStatus: (options: { readonly hash: Hash }) => Effect.Effect<TransactionStatus<Reason>, E>
+  readonly awaitConfirmation: (options: {
+    readonly hash: Hash
+    readonly poll?: Schedule.Schedule<unknown> | undefined
+  }) => Effect.Effect<TransactionStatus<Reason>, E>
+}
+
+/**
+ * What one transaction moved of the native coin of an address, in the chain's smallest unit: `valueIn` and
+ * `valueOut` are the sums of its `transfers` to and from the address, and `fee` what the address paid for the
+ * transaction, 0 when another account paid. A `failed` transaction only pays its fee.
+ *
+ * @example
+ * import type * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * const feesPaid = (movements: ReadonlyArray<Confirmations.NativeMovement<string, unknown>>): bigint =>
+ *   movements.reduce((total, movement) => total + movement.fee, BigInt(0))
+ *
+ * @since 0.4.0
+ * @category models
+ */
+export interface NativeMovement<Hash, Transfer> {
+  readonly transactionHash: Hash
+  readonly block: bigint
+  readonly valueIn: bigint
+  readonly valueOut: bigint
+  readonly fee: bigint
+  readonly failed: boolean
+  readonly transfers: ReadonlyArray<Transfer>
+}
+
+/**
+ * The sum of `valueIn - valueOut - fee` over `movements`: what they changed in the balance of their address. The
+ * native movements of a range add up to the balance change over that range.
+ *
+ * @example
+ * import * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * Confirmations.netOf([
+ *   { valueIn: BigInt(10), valueOut: BigInt(0), fee: BigInt(0) },
+ *   { valueIn: BigInt(0), valueOut: BigInt(3), fee: BigInt(1) }
+ * ]) // BigInt(6)
+ *
+ * @since 0.4.0
+ * @category confirmations
+ */
+export const netOf = (
+  movements: ReadonlyArray<Pick<NativeMovement<unknown, unknown>, "valueIn" | "valueOut" | "fee">>
+): bigint => movements.reduce((total, movement) => total + movement.valueIn - movement.valueOut - movement.fee, zero)
+
+const zero = BigInt(0)
+
+/**
  * Retries `effect` on `retry` while it fails with a transient reason ({@link JsonRpc.isTransient}). Any other error
  * fails at once, and an undefined `retry` runs `effect` once.
  *
@@ -100,7 +233,12 @@ export const retryTransient: {
     : Effect.retry(effect, { schedule: retry, while: (error) => JsonRpc.isTransient(error.reason) }))
 
 /**
- * The blocks `fromBlock` to `toBlock`, both included.
+ * An inclusive block range `[fromBlock, toBlock]`, the range of every indexer batch.
+ *
+ * @example
+ * import type * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * const resumeFrom = (batch: Confirmations.BlockRange): bigint => batch.toBlock + BigInt(1)
  *
  * @since 0.4.0
  * @category models
@@ -316,4 +454,22 @@ const sampleValid = <A, E extends { readonly reason: JsonRpc.Reason }, R>(
         retryTransient(options.retry)
       )
   )
+}
+
+/**
+ * The native balance of an address at the end of `block`, in the chain's smallest unit, emitted by every indexer
+ * `streamNativeBalance`.
+ *
+ * @example
+ * import type * as Confirmations from "@effect-blockchain/core/Confirmations"
+ *
+ * const changed = (previous: Confirmations.NativeBalance, next: Confirmations.NativeBalance): boolean =>
+ *   previous.balance !== next.balance
+ *
+ * @since 0.4.0
+ * @category models
+ */
+export interface NativeBalance {
+  readonly block: bigint
+  readonly balance: bigint
 }

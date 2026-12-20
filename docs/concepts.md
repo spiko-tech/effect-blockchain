@@ -146,7 +146,9 @@ answers that it already holds the transaction or has it in a block.
 
 ## Transaction status
 
-`fetchTransactionStatus` answers with one status, as the answering endpoint sees the transaction:
+`fetchTransactionStatus` answers with one status, as the answering endpoint sees the transaction. Every chain status
+satisfies [`Confirmations.TransactionStatus`][confirmations], with the chain's failure `reason` as its type parameter,
+and [`Confirmations.isFinal`][confirmations] is `true` for the final ones:
 
 | status      | meaning                                                             | final |
 | ----------- | ------------------------------------------------------------------- | ----- |
@@ -162,6 +164,8 @@ Solana and Stellar nodes do not expose unprocessed transactions, so their relaye
 
 `awaitConfirmation` reads the status on `poll` (every 10 seconds by default) until it is final, and reads again after
 a transient error. `NotFound` keeps polling, so bound the wait with `Effect.timeout`.
+
+[confirmations]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Confirmations.ts
 
 ## Confirmations and finality
 

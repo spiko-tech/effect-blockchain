@@ -572,7 +572,7 @@ export const layer = (options: {
         awaitConfirmation: ({ poll, ...transaction }) =>
           Confirmations.awaitConfirmation({
             fetch: fetchTransactionStatus(transaction),
-            isFinal: ({ _tag }) => _tag === "Confirmed" || _tag === "Failed" || _tag === "Expired",
+            isFinal: Confirmations.isFinal,
             poll
           }).pipe(Effect.withSpan("SolanaRelayer.awaitConfirmation"))
       })

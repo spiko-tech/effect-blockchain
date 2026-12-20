@@ -730,10 +730,7 @@ export const layer = (options: {
               // a `fee` event takes a sentinel index instead of its transaction's, so the events do not give the order
               const movements = Arr.sort(read, byPosition)
               const expected = balances[index + 1] - balances[index]
-              const actual = movements.reduce(
-                (total, movement) => total + movement.valueIn - movement.valueOut - movement.fee,
-                BigInt(0)
-              )
+              const actual = Confirmations.netOf(movements)
               return expected === actual
                 ? movements
                 : yield* new StellarNativeMovementsMismatch({ address, ...each, expected, actual })

@@ -1,3 +1,4 @@
+import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
@@ -12,7 +13,7 @@ import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Schedule from "effect/Schedule"
-import { movementsOf, netOf } from "../src/internal/nativeMovements.ts"
+import { movementsOf } from "../src/internal/nativeMovements.ts"
 
 const address = (byte: string) => EvmAddress.make(`0x${byte.repeat(20)}`)
 const A = address("aa")
@@ -110,8 +111,9 @@ const chain = (
     const state = { balance: START, transactionCount: BigInt(0) }
     for (let number = BigInt(0); number <= block; number++) {
       const { receipts, traces, transactions } = contentOf(number)
-      state.balance +=
-        netOf(movementsOf(A, { number, timestamp: timestampOf(number), transactions }, receipts, traces)) +
+      state.balance += Confirmations.netOf(
+        movementsOf(A, { number, timestamp: timestampOf(number), transactions }, receipts, traces)
+      ) +
         BigInt(blocks[Number(number)]?.credit ?? 0)
       state.transactionCount += BigInt(transactions.filter(({ from }) => from === A).length)
     }

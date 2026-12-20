@@ -451,10 +451,7 @@ export const layer = (options: {
                   )
               )
               const expected = balances[index + 1] - balances[index]
-              const actual = movements.reduce(
-                (total, movement) => total + movement.valueIn - movement.valueOut - movement.fee,
-                BigInt(0)
-              )
+              const actual = Confirmations.netOf(movements)
               return expected === actual
                 ? movements
                 : yield* new StarknetNativeMovementsMismatch({ address, ...range, expected, actual })

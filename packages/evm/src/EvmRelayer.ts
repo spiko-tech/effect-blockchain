@@ -406,7 +406,7 @@ export const layer = (options: {
         awaitConfirmation: ({ hash, poll }) =>
           Confirmations.awaitConfirmation({
             fetch: fetchTransactionStatus({ hash }),
-            isFinal: ({ _tag }) => _tag === "Confirmed" || _tag === "Failed",
+            isFinal: Confirmations.isFinal,
             poll
           }).pipe(Effect.withSpan("EvmRelayer.awaitConfirmation"))
       })
