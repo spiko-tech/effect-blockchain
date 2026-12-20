@@ -1,5 +1,6 @@
 import * as Options from "@effect-blockchain/core/test/utils/options"
 import * as StarknetIndexer from "@effect-blockchain/starknet/StarknetIndexer"
+import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import * as StarknetRelayer from "@effect-blockchain/starknet/StarknetRelayer"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
 import { describe, it } from "@effect/vitest"
@@ -12,7 +13,7 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 
 const endpoints = [{ name: "a", url: Redacted.make("https://a.rpc.test") }] as const
-const rpc = Layer.mock(StarknetRpc.StarknetRpc)({ network: "Starknet" })
+const rpc = Layer.mock(StarknetRpc.StarknetRpc)({ network: StarknetNetwork.make("Starknet") })
 
 const rpcLayer = (options: { timeout?: Duration.Input; retries?: number; retryDelay?: Duration.Input }) =>
   StarknetRpc.layer({ network: "Starknet", endpoints, ...options }).pipe(Layer.provide(FetchHttpClient.layer))

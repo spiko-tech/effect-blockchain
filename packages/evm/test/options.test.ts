@@ -1,5 +1,6 @@
 import * as Options from "@effect-blockchain/core/test/utils/options"
 import * as EvmIndexer from "@effect-blockchain/evm/EvmIndexer"
+import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import { describe, it } from "@effect/vitest"
@@ -12,7 +13,7 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 
 const endpoints = [{ name: "a", url: Redacted.make("https://a.rpc.test") }] as const
-const rpc = Layer.mock(EvmRpc.EvmRpc)({ network: "Ethereum" })
+const rpc = Layer.mock(EvmRpc.EvmRpc)({ network: EvmNetwork.make("Ethereum") })
 
 const rpcLayer = (options: { timeout?: Duration.Input; retries?: number; retryDelay?: Duration.Input }) =>
   EvmRpc.layer({ network: "Ethereum", endpoints, ...options }).pipe(Layer.provide(FetchHttpClient.layer))
