@@ -1,6 +1,7 @@
 import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
 import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
+import { StellarTransactionEnvelopeXdr } from "@effect-blockchain/stellar/StellarXdr"
 import { describe, expect, it } from "@effect/vitest"
 import { Account, Asset, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk"
 import * as Config from "effect/Config"
@@ -21,7 +22,7 @@ const unsigned = () =>
     .addOperation(Operation.payment({ destination: OTHER.publicKey(), asset: Asset.native(), amount: "1" }))
     .setTimeout(0)
     .build()
-const envelope = unsigned().toEnvelope().toXdr("base64")
+const envelope = StellarTransactionEnvelopeXdr.make(unsigned().toEnvelope().toXdr("base64"))
 const transaction = { network: StellarNetwork.make("StellarTestnet"), envelope }
 
 describe("StellarSigner", () => {
@@ -64,7 +65,10 @@ describe("StellarSigner", () => {
       inner.sign(keypair)
       const bump = TransactionBuilder.buildFeeBumpTransaction(ADDRESS, "200", inner, Networks.TESTNET)
       const bumped = TransactionBuilder.fromXdr(
-        yield* signer.signTransaction({ ...transaction, envelope: bump.toEnvelope().toXdr("base64") }),
+        yield* signer.signTransaction({
+          ...transaction,
+          envelope: StellarTransactionEnvelopeXdr.make(bump.toEnvelope().toXdr("base64"))
+        }),
         Networks.TESTNET
       )
       expect(hashes[1]).toBe(`0x${Buffer.from(bump.hash()).toString("hex")}`)
@@ -98,7 +102,13 @@ describe("StellarSigner", () => {
         signHash: (hash) => Effect.succeed(new Uint8Array(OTHER.sign(Buffer.from(hash.slice(2), "hex"))))
       })
       expect((yield* Effect.flip(foreign.signTransaction(transaction)))._tag).toBe("StellarSignerError")
-      expect((yield* Effect.flip(foreign.signTransaction({ ...transaction, envelope: "not XDR" })))._tag).toBe(
+      expect(
+        (yield* Effect.flip(foreign.signTransaction({
+          ...transaction,
+          // a cast: a value that skipped the schema still fails
+          envelope: "not XDR" as StellarTransactionEnvelopeXdr
+        })))._tag
+      ).toBe(
         "StellarSignerError"
       )
     }))

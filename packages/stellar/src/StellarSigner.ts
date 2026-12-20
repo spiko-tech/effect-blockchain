@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema"
 import { StellarAccountAddress } from "./StellarAddress.ts"
 import type { StellarNetwork } from "./StellarNetwork.ts"
 import { StellarTransactionHash } from "./StellarTransactionHash.ts"
+import * as StellarXdr from "./StellarXdr.ts"
 
 /**
  * A signature could not be produced: `cause` is the signer's own failure, why its signature was refused, or why the
@@ -29,27 +30,29 @@ export class StellarSignerError extends Schema.TaggedError<StellarSignerError>()
 }) {}
 
 /**
- * A transaction to sign: its base64 `TransactionEnvelope` XDR, a transaction or a fee bump, and the network whose
- * passphrase the signature covers.
+ * A transaction to sign: its `TransactionEnvelope` XDR, a transaction or a fee bump, and the network whose passphrase
+ * the signature covers.
  *
  * @since 0.2.0
  * @category models
  */
 export interface StellarUnsignedTransaction {
   readonly network: StellarNetwork
-  readonly envelope: string
+  readonly envelope: StellarXdr.StellarTransactionEnvelopeXdr
 }
 
 /**
  * Signs transactions for the account `address`. `signTransaction` returns the envelope with the signature added, as
- * base64 XDR, as `sendTransaction` takes it.
+ * `sendTransaction` takes it.
  *
  * @since 0.2.0
  * @category models
  */
 export interface StellarSigner {
   readonly address: StellarAccountAddress
-  readonly signTransaction: (transaction: StellarUnsignedTransaction) => Effect.Effect<string, StellarSignerError>
+  readonly signTransaction: (
+    transaction: StellarUnsignedTransaction
+  ) => Effect.Effect<StellarXdr.StellarTransactionEnvelopeXdr, StellarSignerError>
   /**
    * Signs a Soroban authorization entry of `address`: `hash` is the SHA-256 of the entry's `HashIdPreimage`
    * (CAP-46-11), and the result the 64-byte ed25519 signature. Without it, `StellarRelayer.sign` cannot authorize an
@@ -92,7 +95,10 @@ export const fromHashSigner = <E>(options: {
       try: () => {
         // verifies the signature against the hash and the address
         transaction.addSignature(options.address, Buffer.from(signature).toString("base64"))
-        return transaction.toEnvelope().toXdr("base64")
+        // `@stellar/stellar-sdk` writes valid XDR
+        return StellarXdr.StellarTransactionEnvelopeXdr.make(transaction.toEnvelope().toXdr("base64"), {
+          disableChecks: true
+        })
       },
       catch: toError
     })
