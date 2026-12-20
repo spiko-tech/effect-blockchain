@@ -93,6 +93,7 @@ import * as SolanaNetwork from "./SolanaNetwork.ts"
 import * as SolanaRpc from "./SolanaRpc.ts"
 import { type SolanaSigner, SolanaSignerError } from "./SolanaSigner.ts"
 import { SolanaTransactionHash } from "./SolanaTransactionHash.ts"
+import { SolanaWireTransaction } from "./SolanaWireTransaction.ts"
 
 /**
  * Where a transaction stands, by `_tag`: see the module's table. `block` is the slot holding it, and `reason` the
@@ -156,7 +157,7 @@ export interface SolanaInstruction {
  */
 export interface SolanaSignedTransaction {
   readonly hash: SolanaTransactionHash
-  readonly signed: string
+  readonly signed: SolanaWireTransaction
   readonly lastValidBlockHeight: bigint
 }
 
@@ -290,7 +291,7 @@ export class SolanaRelayer extends Context.Service<SolanaRelayer, {
    * transaction is a success.
    */
   readonly broadcast: (options: {
-    readonly signed: string
+    readonly signed: SolanaWireTransaction
   }) => Effect.Effect<SolanaTransactionHash, SolanaBroadcastError | SolanaRpc.SolanaRpcError>
   /**
    * The status of the transaction as the answering endpoint sees it. An endpoint behind the head, or one that never
@@ -342,6 +343,10 @@ const MAX_COMPUTE_UNITS = 1_400_000
 
 // `getRecentPrioritizationFees` takes at most 128 addresses
 const MAX_FEE_ADDRESSES = 128
+
+// `@solana/kit` writes canonical base64
+const toWire = (transaction: Parameters<typeof getBase64EncodedWireTransaction>[0]): SolanaWireTransaction =>
+  SolanaWireTransaction.make(getBase64EncodedWireTransaction(transaction), { disableChecks: true })
 
 const invalid = (message: string) => Effect.fail(new SolanaSignerError({ cause: new Error(message) }))
 
@@ -447,7 +452,7 @@ export const layer = (options: {
             )
           const estimate = Effect.gen(function*() {
             const simulation = yield* rpc.simulateTransaction({
-              transaction: getBase64EncodedWireTransaction(yield* build(MAX_COMPUTE_UNITS)),
+              transaction: toWire(yield* build(MAX_COMPUTE_UNITS)),
               commitment: "confirmed",
               sigVerify: false,
               replaceRecentBlockhash: true
@@ -479,13 +484,13 @@ export const layer = (options: {
           const transaction = { ...compiled, signatures: Object.fromEntries(Arr.zip(required, signatures)) }
           return {
             hash: SolanaTransactionHash.make(getSignatureFromTransaction(transaction)),
-            signed: getBase64EncodedWireTransaction(transaction),
+            signed: toWire(transaction),
             lastValidBlockHeight: lifetime.lastValidBlockHeight
           }
         }
       )
       const broadcast = Effect.fn("SolanaRelayer.broadcast")(
-        function*({ signed }: { readonly signed: string }) {
+        function*({ signed }: { readonly signed: SolanaWireTransaction }) {
           // the blockhash is read at `confirmed`: a preflight at the default `finalized` would not know it yet
           const sent = yield* Effect.result(
             rpc.sendTransaction({ transaction: signed, preflightCommitment: "confirmed" })

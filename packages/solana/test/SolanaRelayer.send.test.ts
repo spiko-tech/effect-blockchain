@@ -4,6 +4,7 @@ import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import * as SolanaSigner from "@effect-blockchain/solana/SolanaSigner"
 import { SolanaTransactionHash } from "@effect-blockchain/solana/SolanaTransactionHash"
+import { SolanaWireTransaction } from "@effect-blockchain/solana/SolanaWireTransaction"
 import { describe, expect, it } from "@effect/vitest"
 import {
   createKeyPairFromPrivateKeyBytes,
@@ -19,6 +20,8 @@ import * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
+
+const WIRE = SolanaWireTransaction.make("AQ==")
 
 // the `SolanaRpc` members these tests never call
 const unused = {
@@ -385,10 +388,10 @@ describe("SolanaRelayer sign and broadcast", () => {
 
   it.effect("broadcasts with a preflight at confirmed and returns the node's hash", () => {
     const { run, state } = setup()
-    return run((relayer) => relayer.broadcast({ signed: "AQ==" })).pipe(Effect.map((hash) => {
+    return run((relayer) => relayer.broadcast({ signed: WIRE })).pipe(Effect.map((hash) => {
       expect(hash).toBe(HASH)
       expect(state.calls).toStrictEqual([["sendTransaction", {
-        transaction: "AQ==",
+        transaction: WIRE,
         preflightCommitment: "confirmed"
       }]])
     }))
@@ -397,7 +400,7 @@ describe("SolanaRelayer sign and broadcast", () => {
   it.effect("leaves a refusal that is not a preflight failure as it is", () => {
     const refused = refusal(-32003)
     const { run, state } = setup({ send: Effect.fail(refused) })
-    return Effect.flip(run((relayer) => relayer.broadcast({ signed: "AQ==" }))).pipe(Effect.map((error) => {
+    return Effect.flip(run((relayer) => relayer.broadcast({ signed: WIRE }))).pipe(Effect.map((error) => {
       expect(error).toBe(refused)
       expect(state.calls.map(([name]) => name)).toStrictEqual(["sendTransaction"])
     }))

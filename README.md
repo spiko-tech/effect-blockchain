@@ -179,6 +179,7 @@ import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import type { StellarSigner } from "@effect-blockchain/stellar/StellarSigner"
 import type { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
+import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
 import { Asset, Operation } from "@stellar/stellar-sdk"
 import * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
@@ -191,7 +192,7 @@ declare const store: (hash: StellarTransactionHash, sequence: bigint, maxLedger:
 
 const program = Effect.gen(function*() {
   const relayer = yield* StellarRelayer.StellarRelayer
-  const payment = Operation.payment({ destination, asset: Asset.native(), amount: "1" }).toXdr("base64")
+  const payment = StellarXdr.fromOperation(Operation.payment({ destination, asset: Asset.native(), amount: "1" }))
   const { hash, maxLedger, sequence, signed } = yield* relayer.sign({ signer, operations: [payment] })
   yield* store(hash, sequence, maxLedger)
   yield* relayer.broadcast({ signed })

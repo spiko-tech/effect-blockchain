@@ -43,6 +43,7 @@ import type { StellarContractAddress } from "./StellarAddress.ts"
 import type { StellarContractEvent } from "./StellarContractEvent.ts"
 import * as StellarNetwork from "./StellarNetwork.ts"
 import type { StellarTransactionHash } from "./StellarTransactionHash.ts"
+import type { StellarTransactionEnvelopeXdr } from "./StellarXdr.ts"
 
 /**
  * A Stellar RPC endpoint. The `name` is shown in errors and spans, and a cursor goes to the first endpoint with the
@@ -506,10 +507,11 @@ export class StellarRpc extends Context.Service<StellarRpc, {
   readonly getFeeStats: Effect.Effect<StellarFeeStats, StellarRpcError>
   /**
    * `simulateTransaction`: runs the base64 `TransactionEnvelope` XDR `transaction`, signed or not, without sending
-   * it. A transaction that would fail is an answer, with no fallback to the next endpoint.
+   * it. A transaction that would fail is an answer, with no fallback to the next endpoint. An envelope that is not XDR
+   * fails `Rejected` without a request.
    */
   readonly simulateTransaction: (options: {
-    readonly transaction: string
+    readonly transaction: StellarTransactionEnvelopeXdr
   }) => Effect.Effect<StellarSimulation, StellarRpcError>
   /**
    * `sendTransaction`: submits the base64 `TransactionEnvelope` XDR `transaction`. Every status is an answer, with no
@@ -517,7 +519,7 @@ export class StellarRpc extends Context.Service<StellarRpc, {
    * without a request, and a reply for another hash than the envelope's fails `InvalidResponse`.
    */
   readonly sendTransaction: (options: {
-    readonly transaction: string
+    readonly transaction: StellarTransactionEnvelopeXdr
   }) => Effect.Effect<StellarSentTransaction, StellarRpcError>
 }>()("@effect-blockchain/stellar/StellarRpc") {}
 

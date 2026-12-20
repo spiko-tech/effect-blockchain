@@ -3,6 +3,7 @@ import * as StellarIndexer from "@effect-blockchain/stellar/StellarIndexer"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import * as StellarSigner from "@effect-blockchain/stellar/StellarSigner"
+import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
 import { describe, expect, it } from "@effect/vitest"
 import {
   Address,
@@ -38,7 +39,7 @@ const fund = (address: string) =>
   })
 
 const payment = (destination: string, amount: string) =>
-  Operation.payment({ destination, asset: Asset.native(), amount }).toXdr("base64")
+  StellarXdr.fromOperation(Operation.payment({ destination, asset: Asset.native(), amount }))
 
 const layer = StellarRelayer.layer().pipe(
   Layer.provideMerge(
@@ -215,23 +216,27 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
     Effect.gen(function*() {
       const relayer = yield* StellarRelayer.StellarRelayer
       const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
-      const send = Effect.fnUntraced(function*(operation: string, resourceFeeMultiplier?: number) {
-        const { hash, maxLedger, signed } = yield* relayer.sign({
-          signer,
-          operations: [operation],
-          resourceFeeMultiplier
-        })
-        yield* relayer.broadcast({ signed })
-        return yield* relayer.awaitConfirmation({ hash, maxLedger, poll })
-      })
+      const send = Effect.fnUntraced(
+        function*(operation: StellarXdr.StellarOperationXdr, resourceFeeMultiplier?: number) {
+          const { hash, maxLedger, signed } = yield* relayer.sign({
+            signer,
+            operations: [operation],
+            resourceFeeMultiplier
+          })
+          yield* relayer.broadcast({ signed })
+          return yield* relayer.awaitConfirmation({ hash, maxLedger, poll })
+        }
+      )
       // the contract of the native asset: creating it is an invocation too, which fails once it exists
-      yield* Effect.ignore(send(Operation.createStellarAssetContract({ asset: Asset.native() }).toXdr("base64")))
+      yield* Effect.ignore(
+        send(StellarXdr.fromOperation(Operation.createStellarAssetContract({ asset: Asset.native() })))
+      )
       const call = (name: string, from: string) =>
-        Operation.invokeContractFunction({
+        StellarXdr.fromOperation(Operation.invokeContractFunction({
           contract: Asset.native().contractId(Networks.STANDALONE),
           function: name,
           args: [new Address(from).toScVal(), new Address(receiver).toScVal(), nativeToScVal(1, { type: "i128" })]
-        }).toXdr("base64")
+        }))
       expect(yield* send(call("transfer", signer.address))).toMatchObject({ _tag: "Confirmed" })
       expect(yield* send(call("transfer", signer.address), 1.5)).toMatchObject({ _tag: "Confirmed" })
       expect(yield* Effect.flip(send(call("transfer", receiver)))).toMatchObject({
@@ -254,11 +259,11 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
       )
       yield* Effect.all([fund(channel.address), fund(owner.address)], { concurrency: 2 })
       const transfer = (from: string) =>
-        Operation.invokeContractFunction({
+        StellarXdr.fromOperation(Operation.invokeContractFunction({
           contract: Asset.native().contractId(Networks.STANDALONE),
           function: "transfer",
           args: [new Address(from).toScVal(), new Address(receiver).toScVal(), nativeToScVal(1, { type: "i128" })]
-        }).toXdr("base64")
+        }))
       const send = Effect.fnUntraced(function*(from: string, cosigners: ReadonlyArray<StellarSigner.StellarSigner>) {
         const { hash, maxLedger, signed } = yield* relayer.sign({
           signer,
@@ -367,23 +372,25 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
         [Keypair.random(), Keypair.random()],
         (key) => StellarSigner.fromPrivateKey({ key: Redacted.make(key.secret()) })
       )
-      const send = Effect.fnUntraced(function*(signer: StellarSigner.StellarSigner, operation: string) {
-        const { hash, maxLedger, signed } = yield* relayer.sign({ signer, operations: [operation] })
-        yield* relayer.broadcast({ signed })
-        yield* relayer.awaitConfirmation({ hash, maxLedger, poll })
-        return hash
-      })
+      const send = Effect.fnUntraced(
+        function*(signer: StellarSigner.StellarSigner, operation: StellarXdr.StellarOperationXdr) {
+          const { hash, maxLedger, signed } = yield* relayer.sign({ signer, operations: [operation] })
+          yield* relayer.broadcast({ signed })
+          yield* relayer.awaitConfirmation({ hash, maxLedger, poll })
+          return hash
+        }
+      )
       const fromBlock = (yield* rpc.getLatestLedger).sequence
       yield* Effect.all([fund(account.address), fund(other.address)])
       yield* Effect.ignore(
-        send(other, Operation.createStellarAssetContract({ asset: Asset.native() }).toXdr("base64"))
+        send(other, StellarXdr.fromOperation(Operation.createStellarAssetContract({ asset: Asset.native() })))
       )
       const received = yield* send(other, payment(account.address, "1"))
       const sent = yield* send(account, payment(other.address, "2"))
       const failed = yield* send(account, payment(Keypair.random().publicKey(), "1"))
       const called = yield* send(
         account,
-        Operation.invokeContractFunction({
+        StellarXdr.fromOperation(Operation.invokeContractFunction({
           contract: Asset.native().contractId(Networks.STANDALONE),
           function: "transfer",
           args: [
@@ -391,7 +398,7 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
             new Address(other.address).toScVal(),
             nativeToScVal(3, { type: "i128" })
           ]
-        }).toXdr("base64")
+        }))
       )
       const toBlock = (yield* rpc.getLatestLedger).sequence
       const movements = yield* indexer.fetchNativeMovements({ address: account.address, fromBlock, toBlock })

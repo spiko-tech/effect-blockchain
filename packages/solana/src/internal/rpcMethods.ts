@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import * as SchemaTransformation from "effect/SchemaTransformation"
 import { SolanaAddress } from "../SolanaAddress.ts"
 import { SolanaTransactionHash } from "../SolanaTransactionHash.ts"
+import { SolanaWireTransaction } from "../SolanaWireTransaction.ts"
 
 /**
  * JSON as `internal/bigIntJson.ts` reads it: every integer is a `bigint`, so u64 values stay exact.
@@ -393,7 +394,7 @@ export const getLatestBlockhash = JsonRpc.bodyMethod({
 export const simulateTransaction = JsonRpc.bodyMethod({
   name: "simulateTransaction",
   params: Schema.Tuple([
-    Schema.String,
+    SolanaWireTransaction,
     Schema.Struct({
       encoding: Schema.Literal("base64"),
       commitment: Commitment,
@@ -422,7 +423,7 @@ export const getRecentPrioritizationFees = JsonRpc.bodyMethod({
 export const sendTransaction = JsonRpc.bodyMethod({
   name: "sendTransaction",
   params: Schema.Tuple([
-    Schema.String,
+    SolanaWireTransaction,
     Schema.Struct({
       encoding: Schema.Literal("base64"),
       skipPreflight: JsonRpc.optionalOmitted(Schema.Boolean),

@@ -3,6 +3,7 @@ import { StellarAccountAddress, StellarContractAddress } from "@effect-blockchai
 import { StellarContractEvent } from "@effect-blockchain/stellar/StellarContractEvent"
 import { toPassphrase } from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
+import { StellarTransactionEnvelopeXdr } from "@effect-blockchain/stellar/StellarXdr"
 import { assert, describe, expect, it } from "@effect/vitest"
 import { Account, Networks, Operation, StrKey, TransactionBuilder } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
@@ -40,7 +41,7 @@ const transaction = new TransactionBuilder(new Account(ACCOUNT, "1"), {
   .addOperation(Operation.bumpSequence({ bumpTo: "5" }))
   .setTimeout(0)
   .build()
-const ENVELOPE = transaction.toEnvelope().toXdr("base64")
+const ENVELOPE = StellarTransactionEnvelopeXdr.make(transaction.toEnvelope().toXdr("base64"))
 const ENVELOPE_HASH = Buffer.from(transaction.hash()).toString("hex")
 const accountEntryXdr = (address: string) => account(address, 7).data.toXdr("base64")
 
@@ -731,7 +732,7 @@ describe("StellarRpc", () => {
     }))
   })
 
-  it.effect("refuses a sendTransaction reply for another hash, and an envelope that is not XDR", () => {
+  it.effect("refuses a sendTransaction reply for another hash, and an envelope that is not XDR before any request", () => {
     const { calls, run } = setup({
       a: { sendTransaction: () => ({ result: { status: "PENDING", hash: TX_HASH, latestLedger: 9 } }) }
     })
@@ -739,10 +740,16 @@ describe("StellarRpc", () => {
       const other = yield* run((rpc) => Effect.flip(rpc.sendTransaction({ transaction: ENVELOPE })))
       expect(other).toMatchObject({ reason: { _tag: "InvalidResponse" }, method: "sendTransaction" })
       expect(calls).toStrictEqual(["a:getNetwork", "a:sendTransaction"])
-      const broken = yield* run((rpc) => Effect.flip(rpc.sendTransaction({ transaction: "not XDR" })))
+      const broken = yield* run((rpc) =>
+        Effect.flip(rpc.sendTransaction({ transaction: "not XDR" as StellarTransactionEnvelopeXdr }))
+      )
       expect(broken).toMatchObject({ reason: { _tag: "Rejected" }, method: "sendTransaction" })
-      // refused before any request
-      expect(calls).toHaveLength(2)
+      const simulated = yield* run((rpc) =>
+        Effect.flip(rpc.simulateTransaction({ transaction: "not XDR" as StellarTransactionEnvelopeXdr }))
+      )
+      expect(simulated).toMatchObject({ reason: { _tag: "Rejected" }, method: "simulateTransaction" })
+      // neither is sent: the second network check is the layer of the last run checking its endpoint
+      expect(calls).toStrictEqual(["a:getNetwork", "a:sendTransaction", "a:getNetwork"])
     })
   })
 
@@ -766,7 +773,7 @@ describe("StellarRpc", () => {
         }
       }
     })
-    const simulate = run((rpc) => rpc.simulateTransaction({ transaction: "envelope" }))
+    const simulate = run((rpc) => rpc.simulateTransaction({ transaction: ENVELOPE }))
     return Effect.all([simulate, simulate, simulate], { concurrency: 1 }).pipe(Effect.map((simulations) => {
       const latestLedger = BigInt(9)
       expect(simulations).toStrictEqual([
@@ -784,7 +791,7 @@ describe("StellarRpc", () => {
         },
         { error: "HostError", latestLedger }
       ])
-      expect(params[0]).toStrictEqual({ transaction: "envelope" })
+      expect(params[0]).toStrictEqual({ transaction: ENVELOPE })
     }))
   })
 

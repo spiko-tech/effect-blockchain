@@ -5,6 +5,7 @@ import { toPassphrase } from "@effect-blockchain/stellar/StellarNetwork"
 import { defaultFees } from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransactionHash"
+import { StellarTransactionEnvelopeXdr } from "@effect-blockchain/stellar/StellarXdr"
 import { assert, describe, expect, it } from "@effect/vitest"
 import { Account, Networks, Operation, TransactionBuilder, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
@@ -66,12 +67,14 @@ const archive = (cases: ReadonlyArray<string>) => {
 const quasarCursor = (cursor: string) => StellarRpc.StellarEventsCursor.make({ endpoint: "quasar", cursor })
 
 const simulation = (name: string) => ({
-  transaction: new TransactionBuilder(new Account(BINANCE, "0"), { fee: "100", networkPassphrase: Networks.PUBLIC })
-    .addOperation(Operation.invokeContractFunction({ contract: EUTBL, function: name, args: [] }))
-    .setTimeout(0)
-    .build()
-    .toEnvelope()
-    .toXdr("base64")
+  transaction: StellarTransactionEnvelopeXdr.make(
+    new TransactionBuilder(new Account(BINANCE, "0"), { fee: "100", networkPassphrase: Networks.PUBLIC })
+      .addOperation(Operation.invokeContractFunction({ contract: EUTBL, function: name, args: [] }))
+      .setTimeout(0)
+      .build()
+      .toEnvelope()
+      .toXdr("base64")
+  )
 })
 
 const eutbl = { contractIds: [EUTBL], fromBlock: FROM, toBlock: TO, limit: 3 } as const
