@@ -155,15 +155,7 @@ export type EvmContractReadName<abi extends Abi> = ContractFunctionName<abi, "vi
 export type EvmContractWriteName<abi extends Abi> = ContractFunctionName<abi, "nonpayable" | "payable">
 
 /**
- * The block a read is made at, passed to `EvmRpc.call`.
- *
- * @since 0.11.0
- * @category models
- */
-export type EvmContractReadBlock = { readonly blockTag: EvmRpc.EvmBlockTag }
-
-/**
- * A read of `functionName` from `from` (no sender by default) at an {@link EvmContractReadBlock}.
+ * A read of `functionName` from `from` (no sender by default) at an `EvmRpc.EvmBlockId`.
  *
  * @since 0.11.0
  * @category models
@@ -171,7 +163,7 @@ export type EvmContractReadBlock = { readonly blockTag: EvmRpc.EvmBlockTag }
 export type EvmContractReadOptions<abi extends Abi, functionName extends EvmContractReadName<abi>> =
   & { readonly functionName: functionName; readonly from?: EvmAddress | undefined }
   & EvmContractArgs<abi, "view" | "pure", functionName>
-  & EvmContractReadBlock
+  & EvmRpc.EvmBlockId
 
 /**
  * A simulation of any function of the ABI from `from` (the zero address by default) on top of a block. `value`, in
@@ -324,7 +316,7 @@ export const make = <const abi extends Abi>(options: {
       { args, from, functionName, ...block }:
         & Untyped
         & { readonly from?: EvmAddress | undefined }
-        & EvmContractReadBlock
+        & EvmRpc.EvmBlockId
     ) {
       const rpc = yield* EvmRpc.EvmRpc
       const data = yield* encode({ functionName, args })
