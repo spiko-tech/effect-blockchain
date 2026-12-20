@@ -1,4 +1,4 @@
-import type * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import { StarknetEvent } from "@effect-blockchain/starknet/StarknetEvent"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
@@ -1029,5 +1029,53 @@ describe("layerConfig", () => {
       // @ts-expect-error a plain string url is rejected
       endpoints: Config.all([Config.all({ name: Config.succeed("a"), url: Config.String("STARKNET_RPC_URL") })])
     })
+  })
+})
+
+describe("StarknetRpc.request", () => {
+  const version = JsonRpc.method({ name: "juno_version", params: Schema.Undefined, result: Schema.String })
+  const storageAt = JsonRpc.method({
+    name: "starknet_getStorageAt",
+    params: Schema.Struct({ contract_address: Schema.String, key: Schema.String, block_id: Schema.Literal("latest") }),
+    result: Schema.String
+  })
+
+  it.effect("sends no params when they encode to undefined, and falls back on a JSON-RPC error", () => {
+    let params: Schema.Json | undefined = null
+    const { calls, run } = setup({
+      a: {},
+      b: {
+        juno_version: (p) => {
+          params = p
+          return { result: "0.14.0" }
+        }
+      }
+    })
+    return run((rpc) => rpc.request(version, undefined)).pipe(Effect.map((result) => {
+      expect(result).toBe("0.14.0")
+      expect(params).toBeUndefined()
+      expect(calls).toStrictEqual(["a:starknet_chainId", "a:juno_version", "b:starknet_chainId", "b:juno_version"])
+    }))
+  })
+
+  it.effect("fails with the reason of the Starknet error code", () => {
+    const { run } = setup({ a: { starknet_getStorageAt: () => ({ error: { code: 63, message: "unexpected" } }) } })
+    return run((rpc) =>
+      Effect.flip(rpc.request(storageAt, { contract_address: TOKEN, key: "0x1", block_id: "latest" }))
+    ).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "Unavailable" }, method: "starknet_getStorageAt", code: 63 })
+    }))
+  })
+
+  it.effect("requestAt fails Lagging when no endpoint reached the block", () => {
+    const { calls, run } = setup({
+      a: { starknet_blockNumber: head(5), starknet_getStorageAt: () => ({ result: "0x0" }) }
+    })
+    return run((rpc) =>
+      Effect.flip(rpc.requestAt(storageAt, { contract_address: TOKEN, key: "0x1", block_id: "latest" }, BigInt(10)))
+    ).pipe(Effect.map((error) => {
+      expect(error).toMatchObject({ reason: { _tag: "Lagging", head: BigInt(5), toBlock: BigInt(10) } })
+      expect(calls).toStrictEqual(["a:starknet_chainId", "a:starknet_blockNumber"])
+    }))
   })
 })

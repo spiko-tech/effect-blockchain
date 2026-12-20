@@ -22,6 +22,7 @@ import * as Redacted from "effect/Redacted"
 
 // the `SolanaRpc` members these tests never call
 const unused = {
+  request: () => Effect.die("unused"),
   getFirstAvailableBlock: Effect.die("unused"),
   minimumLedgerSlot: Effect.die("unused"),
   getHighestSnapshotSlot: Effect.die("unused"),

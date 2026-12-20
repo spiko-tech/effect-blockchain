@@ -382,6 +382,8 @@ const fakeRpc = (
     StellarRpc.StellarRpc.of({
       network: "Stellar",
       getNetwork: Effect.die("unused"),
+      request: () => Effect.die("unused"),
+      requestAt: () => Effect.die("unused"),
       getLedgers: () => Effect.die("unused"),
       getTransactions: () => Effect.die("unused"),
       getVersionInfo: Effect.die("unused"),

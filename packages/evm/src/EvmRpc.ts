@@ -254,6 +254,38 @@ export interface EvmBadBlock {
 }
 
 /**
+ * The EVM JSON-RPC service: one member per method, and `request` and `requestAt` for a method it does not wrap.
+ *
+ * @example
+ * ```ts
+ * import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+ * import type { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+ * import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+ * import * as Effect from "effect/Effect"
+ * import * as Schema from "effect/Schema"
+ *
+ * // `trace_filter` of the Erigon and Reth `trace` namespace: the traces of the calls to some addresses
+ * const traceFilter = JsonRpc.method({
+ *   name: "trace_filter",
+ *   params: Schema.Tuple([
+ *     Schema.Struct({ fromBlock: Schema.String, toBlock: Schema.String, toAddress: Schema.Array(Schema.String) })
+ *   ]),
+ *   result: Schema.Array(Schema.Struct({ blockNumber: Schema.Number, transactionHash: Schema.optional(Schema.String) }))
+ * })
+ *
+ * declare const contract: EvmAddress
+ *
+ * // the calls to `contract` in blocks 100 to 200, only from an endpoint whose head has reached block 200
+ * const calls = Effect.gen(function*() {
+ *   const rpc = yield* EvmRpc.EvmRpc
+ *   return yield* rpc.requestAt(
+ *     traceFilter,
+ *     [{ fromBlock: "0x64", toBlock: "0xc8", toAddress: [contract] }],
+ *     BigInt(200)
+ *   )
+ * })
+ * ```
+ *
  * @since 0.1.0
  * @category services
  */
@@ -263,6 +295,23 @@ export class EvmRpc extends Context.Service<EvmRpc, {
   readonly chainId: Effect.Effect<EvmNetwork.EvmChainId, EvmRpcError>
   /** `eth_blockNumber` */
   readonly blockNumber: Effect.Effect<bigint, EvmRpcError>
+  /**
+   * Sends `method`, a JSON-RPC method this service does not wrap, with fallback, and decodes its result. See
+   * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#methods-the-library-does-not-wrap).
+   *
+   * @since 0.12.0
+   */
+  readonly request: <Params, A>(method: JsonRpc.Method<Params, A>, params: Params) => Effect.Effect<A, EvmRpcError>
+  /**
+   * `request`, only answered by an endpoint whose head has reached `toBlock`.
+   *
+   * @since 0.12.0
+   */
+  readonly requestAt: <Params, A>(
+    method: JsonRpc.Method<Params, A>,
+    params: Params,
+    toBlock: bigint
+  ) => Effect.Effect<A, EvmRpcError>
   /**
    * `eth_getBlockByNumber`, only answered by an endpoint whose head has reached `blockNumber`, with the transaction
    * hashes or, when `fullTransactions` is `true`, the transactions. A block unknown to an endpoint past it (`null`)
@@ -845,6 +894,8 @@ export const layer = (options: {
         network,
         chainId: rpc.withFallback(rpc.checkNetwork),
         blockNumber: rpc.withFallback(rpc.head),
+        request: rpc.request,
+        requestAt: rpc.requestAt,
         getBlockByNumber,
         getBlockReceipts: ({ blockNumber }) =>
           rpc.withFallback((endpoint) => getBlockReceiptsOn(endpoint, blockNumber)),

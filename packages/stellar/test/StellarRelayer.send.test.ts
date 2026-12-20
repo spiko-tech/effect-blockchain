@@ -98,6 +98,8 @@ const setup = <E = never>(
     StellarRpc.StellarRpc.of({
       network: "StellarTestnet",
       getNetwork: Effect.die("unused"),
+      request: () => Effect.die("unused"),
+      requestAt: () => Effect.die("unused"),
       getLatestLedger: Effect.die("unused"),
       getEvents: () => Effect.die("unused"),
       getLedgers: () => Effect.die("unused"),

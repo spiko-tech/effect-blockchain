@@ -435,6 +435,23 @@ export class StellarRpc extends Context.Service<StellarRpc, {
   /** `getLatestLedger` */
   readonly getLatestLedger: Effect.Effect<StellarLatestLedger, StellarRpcError>
   /**
+   * Sends `method`, a JSON-RPC method this service does not wrap, with fallback, and decodes its result. See
+   * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#methods-the-library-does-not-wrap).
+   *
+   * @since 0.13.0
+   */
+  readonly request: <Params, A>(method: JsonRpc.Method<Params, A>, params: Params) => Effect.Effect<A, StellarRpcError>
+  /**
+   * `request`, only answered by an endpoint whose latest ledger has reached `toBlock`.
+   *
+   * @since 0.13.0
+   */
+  readonly requestAt: <Params, A>(
+    method: JsonRpc.Method<Params, A>,
+    params: Params,
+    toBlock: bigint
+  ) => Effect.Effect<A, StellarRpcError>
+  /**
    * `getEvents` for contract events, one page in chain order (by event id), only answered by an endpoint whose latest
    * ledger has reached `toBlock` and that still retains `fromBlock`. Events above `toBlock` are dropped, and an event of
    * another type, of another contract or below `fromBlock` fails with `InvalidResponse`.
@@ -561,6 +578,7 @@ export const layer = (options: {
               )
             )
           ),
+        latest: (call) => Effect.map(call(RpcMethods.getLatestLedger, undefined), (ledger) => ledger.sequence),
         makeError: (fields: JsonRpc.ErrorFields) => new StellarRpcError(fields)
       })
       const { call, fail, withFallback } = rpc
@@ -718,6 +736,8 @@ export const layer = (options: {
             Effect.tap((ledger) => rpc.updateHead(endpoint, ledger.sequence))
           )
         ),
+        request: rpc.request,
+        requestAt: rpc.requestAt,
         getLedgers: (options) => {
           const method = RpcMethods.getLedgers.name
           if ("cursor" in options) {
