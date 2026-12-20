@@ -13,6 +13,8 @@ const FROM = 26083549
 const TO = 26083558
 // the Ethereum Foundation's wallet, lowercased as `EvmAddress` encodes it
 const FOUNDATION = "0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae"
+// the hash of block FROM, for the EIP-1898 block parameter
+const FROM_HASH = "0xebffcdc425e4c9fad20245382350bcf847f91c1f2aff1f47342586fa20e2df6e"
 // in block FROM: the transaction of the first `getLogs` log, and one that reverted
 const TRANSACTION = "0x5b742dac0f3747de0d0196a04c4d821c8e086f06c4b98d024b08ae18ea39678e"
 const REVERTED = "0x94bb947f04a680590b0c639820e7c7552521a26b2fa424824984be66e5bcc39c"
@@ -99,6 +101,23 @@ const baseCases: ReadonlyArray<Case> = [
   { name: "getCode-after", method: "eth_getCode", params: [BASE_SENDER, hex(BASE_BLOCK)] }
 ]
 
+// `eth_call` and `eth_estimateGas` at the pinned block FROM, by number and by EIP-1898 hash
+const callCases: ReadonlyArray<Case> = [
+  { name: "blockNumber", method: "eth_blockNumber", params: [] },
+  { name: "call-at-number", method: "eth_call", params: [{ to: USDC, data: DECIMALS }, hex(FROM)] },
+  { name: "call-at-hash", method: "eth_call", params: [{ to: USDC, data: DECIMALS }, { blockHash: FROM_HASH }] },
+  {
+    name: "estimateGas-at-number",
+    method: "eth_estimateGas",
+    params: [{ from: FOUNDATION, to: BURN, value: "0x1" }, hex(FROM)]
+  },
+  {
+    name: "estimateGas-at-hash",
+    method: "eth_estimateGas",
+    params: [{ from: FOUNDATION, to: BURN, value: "0x1" }, { blockHash: FROM_HASH }]
+  }
+]
+
 // a keyless public node with the `debug` namespace
 const drpc = (subdomain: string) => ({ name: "drpc", url: () => `https://${subdomain}.drpc.org`, key: "" })
 
@@ -128,7 +147,8 @@ await record({
   providers: [drpc("eth")],
   cases: [
     { name: "chainId", method: "eth_chainId", params: [] },
-    { name: "traceTransaction", method: "debug_traceTransaction", params: [UNWRAP, CALL_TRACER] }
+    { name: "traceTransaction", method: "debug_traceTransaction", params: [UNWRAP, CALL_TRACER] },
+    ...callCases
   ]
 })
 
