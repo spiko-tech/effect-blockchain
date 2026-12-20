@@ -510,7 +510,10 @@ export const layer = (options: {
             retry,
             size: maxBlockRange,
             step: (range) => Effect.map(fetchLogs({ ...filter, ...range }), (logs) => ({ ...range, logs }))
-          }),
+          }).pipe(
+            // the layer has already checked `maxBlockRange`
+            Stream.catchTag("SchemaError", Stream.die)
+          ),
         fetchNativeBalance,
         fetchNativeBalances,
         streamNativeBalance: (options) =>

@@ -123,6 +123,16 @@ describe("Confirmations.retryTransient", () => {
       )
         .toBe(unavailable)
     }))
+
+  it.effect("keeps the tagged error of the effect in its curried form", () =>
+    Effect.gen(function*() {
+      const failing = chain(0, [rejected]).step({ fromBlock: BigInt(1), toBlock: BigInt(1) })
+      const recovered = failing.pipe(
+        Confirmations.retryTransient(Schedule.recurs(2)),
+        Effect.catchTag("FakeRpcError", (error) => Effect.succeed(error.reason._tag))
+      )
+      expect(yield* recovered).toBe("Rejected")
+    }))
 })
 
 describe("Confirmations.followConfirmed", () => {
@@ -143,6 +153,22 @@ describe("Confirmations.followConfirmed", () => {
       const batches = yield* Stream.runCollect(follow(fake, { fromBlock: BigInt(5), toBlock: BigInt(30) }))
       expect(batches).toStrictEqual(["5-14", "15-24", "25-30"])
       expect(fake.state.heads).toBe(1)
+    }))
+
+  it.effect("fails with a SchemaError when size is not a positive safe integer", () =>
+    Effect.gen(function*() {
+      for (const size of [0, -1, 1.5]) {
+        const fake = chain(100)
+        const stream = Confirmations.followConfirmed({
+          lastConfirmedBlock: fake.lastConfirmedBlock,
+          size,
+          step: fake.step,
+          fromBlock: BigInt(0)
+        })
+        const error = yield* Effect.flip(Stream.runCollect(stream))
+        expect(error._tag).toBe("SchemaError")
+        expect(fake.state.heads).toBe(0)
+      }
     }))
 
   it.effect("is empty when fromBlock > toBlock", () =>
@@ -210,6 +236,22 @@ describe("Confirmations.sampleConfirmed", () => {
       sample: fake.sample,
       ...options
     })
+
+  it.effect("fails with a SchemaError when step is not a positive safe integer", () =>
+    Effect.gen(function*() {
+      for (const step of [0, -1, 1.5]) {
+        const fake = chain(100)
+        const stream = Confirmations.sampleConfirmed({
+          lastConfirmedBlock: fake.lastConfirmedBlock,
+          step,
+          sample: fake.sample,
+          fromBlock: BigInt(0)
+        })
+        const error = yield* Effect.flip(Stream.runCollect(stream))
+        expect(error._tag).toBe("SchemaError")
+        expect(fake.state.heads).toBe(0)
+      }
+    }))
 
   it.effect("samples every step blocks with the previous sample and ends after toBlock", () =>
     Effect.gen(function*() {

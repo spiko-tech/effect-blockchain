@@ -12,8 +12,10 @@ import { dual } from "effect/Function"
 import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as JsonRpc from "./JsonRpc.ts"
+import * as Options from "./Options.ts"
 
 /**
  * The default interval between two reads of the head or of a transaction status: 10 seconds.
@@ -82,9 +84,9 @@ export const awaitConfirmation = <A, E extends { readonly reason: JsonRpc.Reason
  * @category retries
  */
 export const retryTransient: {
-  <E extends { readonly reason: JsonRpc.Reason }>(
-    retry: Schedule.Schedule<unknown, E> | undefined
-  ): <A, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  <E0 extends { readonly reason: JsonRpc.Reason }>(
+    retry: Schedule.Schedule<unknown, E0> | undefined
+  ): <A, E extends E0, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   <A, E extends { readonly reason: JsonRpc.Reason }, R>(
     effect: Effect.Effect<A, E, R>,
     retry: Schedule.Schedule<unknown, E> | undefined
@@ -152,7 +154,8 @@ const confirmedHead = <E, R>(
  * integer), and follows the confirmed head with the rules of
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
  * A step reads the head again only once the stream has caught up with the head it last read, and `retry` retries the
- * head read and the step together, at the same range.
+ * head read and the step together, at the same range. The stream fails with a `Schema.SchemaError` when `size` is not
+ * a positive safe integer.
  *
  * @example
  * ```ts
@@ -184,6 +187,16 @@ const confirmedHead = <E, R>(
  * @category streams
  */
 export const followConfirmed = <A, E extends { readonly reason: JsonRpc.Reason }, R>(
+  options: FollowOptions<E, R> & {
+    readonly size: number
+    readonly step: (range: BlockRange) => Effect.Effect<A, E, R>
+  }
+): Stream.Stream<A, E | Schema.SchemaError, R> =>
+  Stream.unwrap(Effect.map(Options.validate(SizeOptions, options), followValid))
+
+const SizeOptions = Schema.Struct({ size: Options.PositiveInt })
+
+const followValid = <A, E extends { readonly reason: JsonRpc.Reason }, R>(
   options: FollowOptions<E, R> & {
     readonly size: number
     readonly step: (range: BlockRange) => Effect.Effect<A, E, R>
@@ -230,7 +243,8 @@ export interface SamplePosition<A> {
  * follows the confirmed head with the rules of
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams).
  * A sample reads the head again only once the stream has caught up with the head it last read, or before every sample
- * when `reuseHead` is `false`. `retry` retries the head read and the sample together, at the same block.
+ * when `reuseHead` is `false`. `retry` retries the head read and the sample together, at the same block. The stream
+ * fails with a `Schema.SchemaError` when `step` is not a positive safe integer.
  *
  * @example
  * ```ts
@@ -261,6 +275,17 @@ export interface SamplePosition<A> {
  * @category streams
  */
 export const sampleConfirmed = <A, E extends { readonly reason: JsonRpc.Reason }, R>(
+  options: FollowOptions<E, R> & {
+    readonly step: number
+    readonly reuseHead?: boolean | undefined
+    readonly sample: (position: SamplePosition<A>) => Effect.Effect<A, E, R>
+  }
+): Stream.Stream<A, E | Schema.SchemaError, R> =>
+  Stream.unwrap(Effect.map(Options.validate(StepOptions, options), sampleValid))
+
+const StepOptions = Schema.Struct({ step: Options.PositiveInt })
+
+const sampleValid = <A, E extends { readonly reason: JsonRpc.Reason }, R>(
   options: FollowOptions<E, R> & {
     readonly step: number
     readonly reuseHead?: boolean | undefined

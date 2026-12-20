@@ -879,7 +879,7 @@ export const layer = (options: {
 
       const balanceStream = (
         { address, fromBlock, poll, retry, step, toBlock }: SolanaIndexerNativeBalanceOptions
-      ): Stream.Stream<SolanaNativeBalance, SolanaRpcError> =>
+      ): Stream.Stream<SolanaNativeBalance, SolanaRpcError | Schema.SchemaError> =>
         Confirmations.sampleConfirmed({
           lastConfirmedBlock,
           fromBlock,

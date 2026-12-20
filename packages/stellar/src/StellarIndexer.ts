@@ -798,7 +798,10 @@ export const layer = (options: {
             retry,
             size: maxBlockRange,
             step: (range) => Effect.map(fetchEvents({ ...filter, ...range }), (events) => ({ ...range, events }))
-          })
+          }).pipe(
+            // the layer has already checked `maxBlockRange`
+            Stream.catchTag("SchemaError", Stream.die)
+          )
       })
     })
   )
