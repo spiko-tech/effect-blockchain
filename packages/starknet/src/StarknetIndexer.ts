@@ -159,6 +159,8 @@ export interface StarknetNativeTransfer {
  * {@link StarknetIndexer.Service.fetchNativeMovements}. `transfers` lists the transfers from or to the address in
  * execution order, without the fee transfer: `valueIn` and `valueOut` are its sums, and `fee` is what the address
  * paid for the transaction, 0 when another account paid. A `failed` transaction reverted: it only pays its fee.
+ * `blockTimestamp` is the `timestamp` of the block, in seconds since the Unix epoch, read from the block header the
+ * call fetches once per block.
  *
  * @since 0.8.0
  * @category models
@@ -166,6 +168,7 @@ export interface StarknetNativeTransfer {
 export interface StarknetNativeMovement {
   readonly transactionHash: StarknetTransactionHash
   readonly block: bigint
+  readonly blockTimestamp: bigint
   readonly valueIn: bigint
   readonly valueOut: bigint
   readonly fee: bigint
@@ -253,13 +256,14 @@ export class StarknetIndexer extends Context.Service<StarknetIndexer, {
   /**
    * One record per transaction that moved STRK from or to `address` or made it pay a fee in `[fromBlock, toBlock]`,
    * ordered by block, then by position in the block. `fromBlock > toBlock` returns no record. Reads the STRK `Transfer`
-   * events with `address` as sender, then as recipient, and the receipt of each of their transactions for its transfers,
-   * fee and execution status. Each range of at most `maxBlockRange` blocks is checked against the change of the STRK
+   * events with `address` as sender, then as recipient, the header of each of their blocks for its timestamp and the
+   * order of its transactions, and the receipt of each of their transactions for its transfers, fee and execution
+   * status. Each range of at most `maxBlockRange` blocks is checked against the change of the STRK
    * balance of `address`, and fails with {@link StarknetNativeMovementsMismatch} when they differ.
    *
-   * Costs two `fetchEvents` over the range, one `starknet_getTransactionReceipt` per record, one `starknet_call` per
-   * range plus one, and one `starknet_getBlockWithTxHashes` per block holding several records when the node returns no
-   * `transaction_index` (before RPC 0.10). `retry` works as in {@link fetchNativeBalance}.
+   * Costs two `fetchEvents` over the range, one `starknet_getBlockWithTxHashes` per block holding a record, one
+   * `starknet_getTransactionReceipt` per record, and one `starknet_call` per range plus one. `retry` works as in
+   * {@link fetchNativeBalance}.
    *
    * Blind spots: the STRK token only emits `from` and `to` as event keys since mainnet block 8987786 and Sepolia block
    * 7987930. A node cannot filter the earlier events by address, so the movements before those blocks are not read
@@ -440,14 +444,18 @@ export const layer = (options: {
               )
               const transactions = NativeMovements.transactionsOf(token, address, Arr.flatten(events))
               const blocks = yield* Effect.forEach(
-                NativeMovements.blocksToRead(transactions),
+                Arr.dedupe(transactions.map(({ block }) => block)),
                 (blockNumber) => Confirmations.retryTransient(rpc.getBlockWithTxHashes({ blockNumber }), retry)
               )
+              // every block holding a record is read: the lookup always finds it
+              const timestamps = new Map(blocks.map((block) => [block.blockNumber, block.timestamp]))
               const movements = yield* Effect.forEach(
                 NativeMovements.inChainOrder(transactions, blocks),
-                ({ transactionHash }) =>
+                ({ block, transactionHash }) =>
                   Confirmations.retryTransient(rpc.getTransactionReceipt({ transactionHash }), retry).pipe(
-                    Effect.map((receipt) => NativeMovements.movementOf(token, address, receipt))
+                    Effect.map((receipt) =>
+                      NativeMovements.movementOf(token, address, receipt, timestamps.get(block) ?? BigInt(0))
+                    )
                   )
               )
               const expected = balances[index + 1] - balances[index]

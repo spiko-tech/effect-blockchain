@@ -645,7 +645,7 @@ describe("SolanaIndexer.fetchNativeMovements", () => {
         })
       )
       expect(error.message).toBe(
-        `the native movements of ${ADDRESS} over [15, 30] sum to -20000, its balance changed by -19993`
+        `the native movements of ${ADDRESS} over [15, 30] add up to -20000, its balance changed by -19993`
       )
     }))
   })

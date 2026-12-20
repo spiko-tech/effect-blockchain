@@ -446,12 +446,18 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
         _tag: "StellarSimulationError",
         reason: { _tag: "SimulationFailed", error: "HostError" }
       })
+      expect(failed.cause).toStrictEqual(new Error("simulateTransaction answered HostError"))
       const foreign = yield* Effect.flip(
         setup({ sequence: 41, simulation: simulation(ADDRESS_AUTH) }).run((relayer) =>
           relayer.sign({ signer, operations })
         )
       )
       expect(foreign).toMatchObject({ _tag: "StellarSimulationError", reason: { _tag: "UnsupportedAuth" } })
+      expect(foreign.cause).toStrictEqual(
+        new Error(
+          `no signer covers the authorization entry of ${Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2)).publicKey()}`
+        )
+      )
     }))
 
   it.effect("signs the address entries of the signers like authorizeEntry and simulates again", () =>
@@ -521,7 +527,11 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
       expect(yield* sign([wrong])).toMatchObject({ _tag: "StellarSignerError" })
       // address-bound credentials (CAP-71) are not signed
       const bound = authEntry(xdr.SorobanCredentials.sorobanCredentialsAddressV2(ADDRESS_CREDENTIALS))
-      expect(yield* sign([signer], bound)).toMatchObject(unsupported)
+      const unbound = yield* sign([signer], bound)
+      expect(unbound).toMatchObject(unsupported)
+      expect(unbound.cause).toStrictEqual(
+        new Error("no signer covers the authorization entry of sorobanCredentialsAddressV2")
+      )
     }))
 
   it.effect("fails before signing when the simulation asks to restore archived entries", () =>
@@ -536,6 +546,7 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
         _tag: "StellarSimulationError",
         reason: { _tag: "RestoreRequired", ...restorePreamble }
       })
+      expect(archived.cause).toStrictEqual(new Error("simulateTransaction answered a restorePreamble of 700 stroops"))
     }))
 })
 

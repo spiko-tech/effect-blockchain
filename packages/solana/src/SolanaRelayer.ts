@@ -236,13 +236,14 @@ export type SolanaSimulationReason = typeof SolanaSimulationReason.Type
 
 /**
  * The simulation {@link SolanaRelayer.sign} runs to estimate the compute unit limit shows the transaction would fail,
- * for `reason`. Nothing was signed.
+ * for `reason`: `cause` holds the `simulateTransaction` reply. Nothing was signed.
  *
  * @since 0.3.0
  * @category errors
  */
 export class SolanaSimulationError extends Schema.TaggedError<SolanaSimulationError>()("SolanaSimulationError", {
-  reason: SolanaSimulationReason
+  reason: SolanaSimulationReason,
+  cause: Schema.Defect()
 }) {}
 
 /**
@@ -467,7 +468,8 @@ export const layer = (options: {
             })
             if (simulation.err !== null) {
               return yield* new SolanaSimulationError({
-                reason: new SimulationFailed({ error: simulation.err, logs: simulation.logs ?? [] })
+                reason: new SimulationFailed({ error: simulation.err, logs: simulation.logs ?? [] }),
+                cause: new Error(`simulateTransaction answered ${JSON.stringify(simulation.err)}`)
               })
             }
             const units = Number(simulation.unitsConsumed ?? MAX_COMPUTE_UNITS)
