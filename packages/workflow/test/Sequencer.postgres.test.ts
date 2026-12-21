@@ -173,8 +173,8 @@ describe.skipIf(Postgres.url === "")("Sequencer.layerSql on PostgreSQL", () => {
         expect(yield* before.sequencer.allocate({ lane: counter(BigInt(5)), key: "a" })).toBe(BigInt(5))
         // what a process leaves when it is killed between taking a Lease lane and reading its floor
         yield* before.sql`
-        INSERT INTO ${before.sql(`${prefix}_allocations`)} (allocation_key, lane_key, lane_tag, sequence, state)
-        VALUES ('l', 'stellar:GABC', 'Lease', NULL, 'Held')
+        INSERT INTO ${before.sql(`${prefix}_allocations`)} (allocation_key, lane_key, lane_tag, sequence, state, claim)
+        VALUES ('l', 'stellar:GABC', 'Lease', NULL, 'Held', 'claim-of-the-stopped-process')
       `
         yield* Scope.close(first, Exit.void)
 

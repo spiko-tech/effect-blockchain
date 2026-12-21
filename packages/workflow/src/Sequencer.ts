@@ -84,7 +84,8 @@ export interface Allocation {
  * - `release` and `abandon` are safe to call again after they succeeded, and for a `key` that allocated nothing.
  * - `prune` deletes ended rows only, and never the released row with the highest sequence of a `Counter` lane: every
  *   released row it deletes is below that one, so the last sequence of the lane never goes down and no `floor` has
- *   to be read.
+ *   to be read. The row it keeps no longer belongs to its `key`, which is forgotten like the others: it is stored
+ *   under a key of the lane, which starts with `@effect-blockchain/workflow/watermark:`.
  *
  * @since 0.1.0
  * @category services
@@ -126,8 +127,8 @@ export class Sequencer extends Context.Service<Sequencer, {
   readonly allocations: (laneKey: string) => Effect.Effect<ReadonlyArray<Allocation>>
   /**
    * Deletes the allocations that ended before `endedBefore`, in Unix milliseconds, and answers how many. A `key`
-   * whose row is deleted is forgotten: `allocate` no longer fails with {@link AllocationEnded} for it. One released
-   * row stays per `Counter` lane.
+   * that ended before is forgotten: `allocate` no longer fails with {@link AllocationEnded} for it. One released
+   * row stays per `Counter` lane, under a key of the lane, and is not counted.
    */
   readonly prune: (options: { readonly endedBefore: number }) => Effect.Effect<number>
 }>()("@effect-blockchain/workflow/Sequencer") {}
@@ -252,17 +253,30 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
             if (highest === undefined || row.sequence > highest) kept.set(row.laneKey, row.sequence)
           }
           let pruned = 0
+          const watermarks: Array<readonly [key: string, row: Row]> = []
           for (const [key, row] of rows) {
             if (row.endedAt === undefined || row.endedAt >= endedBefore) continue
-            if (row.lane === "Counter" && row.state === "Released" && kept.get(row.laneKey) === row.sequence) continue
+            if (row.lane === "Counter" && row.state === "Released" && kept.get(row.laneKey) === row.sequence) {
+              watermarks.push([key, row])
+              continue
+            }
             rows.delete(key)
             pruned += 1
+          }
+          // the kept row leaves its key, which may allocate again
+          for (const [key, row] of watermarks) {
+            rows.delete(key)
+            rows.set(watermarkKey(row.laneKey), row)
           }
           return pruned
         })
     })
   })
 )
+
+// the key of the released row `prune` keeps for a `Counter` lane
+const watermarkPrefix = "@effect-blockchain/workflow/watermark:"
+const watermarkKey = (laneKey: string) => `${watermarkPrefix}${laneKey}`
 
 /**
  * The options of {@link layerSql}.
@@ -292,6 +306,8 @@ interface SqlRow {
   // the NUMERIC column as text: the driver would answer a JavaScript number
   readonly sequence_text: string | null
   readonly state: "Held" | "Released" | "Abandoned"
+  // the token of one claim of a `Lease` lane, `NULL` on a `Counter` row
+  readonly claim: string | null
 }
 
 const isUniqueViolation = (error: SqlError.SqlError): boolean => error.reason._tag === "UniqueViolation"
@@ -367,7 +383,7 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
       const find = (key: string) =>
         Effect.map(
           sql<SqlRow>`
-            SELECT allocation_key, lane_key, lane_tag, CAST(sequence AS TEXT) AS sequence_text, state
+            SELECT allocation_key, lane_key, lane_tag, CAST(sequence AS TEXT) AS sequence_text, state, claim
             FROM ${table} WHERE allocation_key = ${key}
           `,
           (rows) => rows[0]
@@ -404,34 +420,39 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
           run
         )
 
-      // the unique index of the lane refuses the row while another key holds the lane
+      // The unique index of the lane refuses the row while another key holds the lane. Each claim has its own token:
+      // a caller that read the floor for a claim since deleted must not settle a later claim of the same key
       const claim = (laneKey: string, key: string) =>
         Effect.map(
-          run(sql`
-            INSERT INTO ${table} (allocation_key, lane_key, lane_tag, sequence, state)
-            VALUES (${key}, ${laneKey}, 'Lease', NULL, 'Held')
+          run(sql<{ readonly claim: string }>`
+            INSERT INTO ${table} (allocation_key, lane_key, lane_tag, sequence, state, claim)
+            VALUES (${key}, ${laneKey}, 'Lease', NULL, 'Held', CAST(gen_random_uuid() AS TEXT))
             ON CONFLICT DO NOTHING
-            RETURNING allocation_key
+            RETURNING claim
           `),
-          (rows) => rows.length > 0
+          (rows) => rows[0]?.claim
         )
 
-      const unclaim = (key: string) =>
+      const unclaim = (key: string, token: string) =>
         Effect.flatMap(
           run(sql<Pick<SqlRow, "lane_key" | "lane_tag">>`
-            DELETE FROM ${table} WHERE allocation_key = ${key} AND state = 'Held' AND sequence IS NULL
+            DELETE FROM ${table}
+            WHERE allocation_key = ${key} AND state = 'Held' AND sequence IS NULL AND claim = ${token}
             RETURNING lane_key, lane_tag
           `),
           (rows) => wake(rows[0])
         )
 
       // answers `undefined` when the lane was given back meanwhile: the caller reads the row again
-      const settle = <E, R>(floor_: Effect.Effect<bigint, E, R>, key: string) =>
+      const settle = <E, R>(floor_: Effect.Effect<bigint, E, R>, key: string, token: string) =>
         Effect.gen(function*() {
-          const floor = yield* Effect.onExit(floor_, (exit) => Exit.isSuccess(exit) ? Effect.void : unclaim(key))
+          const floor = yield* Effect.onExit(
+            floor_,
+            (exit) => Exit.isSuccess(exit) ? Effect.void : unclaim(key, token)
+          )
           const stored = yield* run(sql`
             UPDATE ${table} SET sequence = ${floor.toString()}
-            WHERE allocation_key = ${key} AND state = 'Held' AND sequence IS NULL
+            WHERE allocation_key = ${key} AND state = 'Held' AND sequence IS NULL AND claim = ${token}
             RETURNING allocation_key
           `)
           return stored.length > 0 ? floor : undefined
@@ -448,11 +469,13 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
             if (sequence !== undefined) return sequence
             continue
           }
-          if (row === undefined && !(yield* claim(lane.key, key))) {
+          // a held row without a sequence is a claim whose holder stopped before it stored the floor
+          const token = row === undefined ? yield* claim(lane.key, key) : row.claim ?? undefined
+          if (token === undefined) {
             yield* wait(lane.key)
             continue
           }
-          const sequence = yield* settle(lane.floor, key)
+          const sequence = yield* settle(lane.floor, key, token)
           if (sequence !== undefined) return sequence
         }
       })
@@ -498,7 +521,7 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
         allocations: (laneKey) =>
           Effect.map(
             run(sql<SqlRow>`
-              SELECT allocation_key, lane_key, lane_tag, CAST(sequence AS TEXT) AS sequence_text, state
+              SELECT allocation_key, lane_key, lane_tag, CAST(sequence AS TEXT) AS sequence_text, state, claim
               FROM ${table} WHERE lane_key = ${laneKey} AND state = 'Held'
               ORDER BY sequence ASC NULLS LAST
             `),
@@ -511,10 +534,11 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
               }))
           ),
         prune: ({ endedBefore }) =>
-          Effect.map(
-            run(sql`
+          run(sql.withTransaction(Effect.gen(function*() {
+            const before = Math.floor(endedBefore)
+            const deleted = yield* sql`
               DELETE FROM ${table} AS ended
-              WHERE ended.ended_at < ${Math.floor(endedBefore)}
+              WHERE ended.ended_at < ${before}
               AND (
                 ended.lane_tag <> 'Counter'
                 OR ended.state = 'Abandoned'
@@ -525,9 +549,16 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
                 )
               )
               RETURNING ended.allocation_key
-            `),
-            (rows) => rows.length
-          )
+            `
+            // The kept row leaves its key, which may allocate again. An earlier kept row of the lane is below this
+            // one, and was deleted above
+            yield* sql`
+              UPDATE ${table} SET allocation_key = ${watermarkPrefix} || lane_key
+              WHERE ended_at < ${before} AND lane_tag = 'Counter' AND state = 'Released'
+              AND allocation_key <> ${watermarkPrefix} || lane_key
+            `
+            return deleted.length
+          })))
       })
     })
   )

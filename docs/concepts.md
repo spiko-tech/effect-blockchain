@@ -324,7 +324,8 @@ cannot give a sequence twice. A `Lease` holder reads it after taking the lane, s
 previous holder consumed. A process that waits for a `Lease` lane reads the table every `pollInterval`, 1 second by
 default, and at once when the same process frees the lane. A unique index on the sequences of a `Counter` lane backs
 the lock. `Sequencer.prune` deletes the ended allocations older than a time, except the released one with the highest
-sequence of each `Counter` lane, so the next sequence of a lane never decreases.
+sequence of each `Counter` lane, so the next sequence of a lane never decreases. That row is kept under a key of the
+lane: every key that ended before that time can allocate again.
 
 Two signals reach an execution from outside, with a token derived from the business `key`. They are stored, so they
 can be sent before the execution reads them.
@@ -381,15 +382,16 @@ only as long as it keeps the journal of the execution.
 The engine keeps the journal of an execution for ever, and its `MessageRetention` also deletes the journal of
 suspended executions, which then sign again. [`Retention.layer`][retention] deletes the journal of the executions that
 completed longer ago than `after`. The `completed` activity writes one row per execution in `<prefix>_executions`,
-and a cluster `Singleton` reads the rows older than `after` every `interval`: when the engine answers that the
-execution is complete, it deletes the journal with `MessageStorage.clearAddress` and the row in one transaction, then
-calls `Sequencer.prune` for the same time. A suspended, running or interrupted execution keeps its journal.
+and a cluster `Singleton` reads the rows older than `after` every `interval`. It first calls `Sequencer.prune` for
+that time. Then, when the engine answers that an execution is complete, it deletes the row and the journal with
+`MessageStorage.clearAddress` in one transaction. A suspended, running or interrupted execution keeps its journal.
 
 - After `after`, a second `execute` with the same business `key` starts a new execution, which signs a new
   transaction. It has the execution id of the deleted one, and its events carry the same `idempotencyKey` values.
-- A runner keeps an idle execution in memory for 10 to 20 seconds (effect 4.2.0, `entityMaxIdleTime` in
-  `cluster/ClusterWorkflowEngine.ts`), and an execution started again from that memory reads results of the deleted
-  one. Count `after` in days.
+- A runner keeps an execution in memory for 10 to 20 seconds after its last message, an `execute` or a `poll` of a
+  completed one included (effect 4.2.0, `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`). An execution
+  started again from that memory reads results of the deleted one. Count `after` in days, and leave 20 seconds
+  between the last read of an old execution and a new `execute` of its key.
 
 The production wiring (the engine and its storage, `Sequencer.layerSql`, `Retention.layer` and a transactional hook
 on one `SqlClient`) is the example of the [`Retention`][retention] module. It was run on PostgreSQL 17 with one runner

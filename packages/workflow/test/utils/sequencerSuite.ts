@@ -169,10 +169,26 @@ export const suite = (makeLayer: () => Layer.Layer<Sequencer.Sequencer>) => {
       // the lane goes on above its last sequence, whatever the floor says
       expect(yield* sequencer.abandon({ lane, key: "c" })).toBe(true)
       expect(yield* sequencer.allocate({ lane, key: "e" })).toBe(BigInt(2))
-      // a pruned key is forgotten, and a kept one still ended
+      // every key that ended before is forgotten, the one whose row was kept for the lane included
       expect(yield* sequencer.allocate({ lane, key: "a" })).toBe(BigInt(3))
-      expect(yield* Effect.flip(sequencer.allocate({ lane, key: "b" }))).toStrictEqual(
-        new Sequencer.AllocationEnded({ key: "b" })
+      expect(yield* sequencer.allocate({ lane, key: "b" })).toBe(BigInt(4))
+    }))
+
+  test("lets the only key of a Counter lane allocate again after a prune, above its last sequence", (sequencer) =>
+    Effect.gen(function*() {
+      const lane = counter(BigInt(5))
+      const later = { endedBefore: Date.now() + 60_000 }
+      expect(yield* sequencer.allocate({ lane, key: "a" })).toBe(BigInt(5))
+      yield* sequencer.release({ lane, key: "a" })
+      expect(yield* Effect.flip(sequencer.allocate({ lane, key: "a" }))).toStrictEqual(
+        new Sequencer.AllocationEnded({ key: "a" })
       )
+      expect(yield* sequencer.prune(later)).toBe(0)
+      expect(yield* sequencer.allocate({ lane, key: "a" })).toBe(BigInt(6))
+      yield* sequencer.release({ lane, key: "a" })
+      // the row kept before is now below the last one of the lane
+      expect(yield* sequencer.prune(later)).toBe(1)
+      expect(yield* sequencer.prune(later)).toBe(0)
+      expect(yield* sequencer.allocate({ lane, key: "a" })).toBe(BigInt(7))
     }))
 }

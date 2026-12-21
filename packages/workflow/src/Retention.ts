@@ -158,11 +158,11 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  *
  * **Job**
  *
- * For each row older than `after`, the job asks the engine for the result of the execution. When it is `Complete`,
- * the job deletes the journal with `MessageStorage.clearAddress` and the index row, in one transaction when the
- * storage is `SqlMessageStorage` on the same `SqlClient`. Otherwise it leaves both. It then calls `Sequencer.prune`
- * for the allocations that ended before the same time. A failed run is logged and the next one starts `interval`
- * later.
+ * The job first calls `Sequencer.prune` for the allocations that ended before `after` ago. Then, for each row older
+ * than `after`, it asks the engine for the result of the execution. When it is `Complete`, the job deletes the index
+ * row and the journal with `MessageStorage.clearAddress`, in one transaction when the storage is `SqlMessageStorage`
+ * on the same `SqlClient`. Otherwise it leaves both. Two runs at once delete a journal once: the second finds no
+ * index row and leaves the journal. A failed run is logged and the next one starts `interval` later.
  *
  * **What the duration bounds**
  *
@@ -172,8 +172,10 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  * - A new execution of a business key has the execution id of the deleted one, and its events carry the same
  *   `idempotencyKey` values. A hook that stores them deletes them with the same retention.
  * - A runner keeps the state of an execution in memory for 10 to 20 seconds after its last message (effect 4.2.0,
- *   `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`). An execution started again from that memory reads
- *   results of the deleted one, and can end with their outcome. `after` is therefore counted in days.
+ *   `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`), and an `execute` or a `poll` of a completed execution
+ *   is such a message. An execution started again from that memory reads results of the deleted one, and can end
+ *   with their outcome. Nothing here evicts that memory: an application that sends a business key again after
+ *   `after` must leave 20 seconds between its last read of the old execution and the new `execute`.
  *
  * The layer is built once per application, and the layer of each workflow is provided with it.
  *
@@ -231,30 +233,43 @@ export const layer = (options: Options): Layer.Layer<
       ) => Effect.Effect<Option.Option<Workflow.Result<unknown, unknown>>>
 
       // answers whether the journal of the execution was deleted
-      const clear = Effect.fnUntraced(function*(name: string, executionId: string) {
+      const clear = Effect.fnUntraced(function*(name: string, executionId: string, completedAt: string) {
         const workflow = workflows.get(name)
         if (workflow === undefined) return false
         const result = yield* poll(workflow, executionId)
         if (Option.isNone(result) || result.value._tag !== "Complete") return false
-        yield* sql.withTransaction(Effect.gen(function*() {
+        return yield* sql.withTransaction(Effect.gen(function*() {
+          // The index row first, which locks it: another run that read the same row waits, then finds it gone and
+          // leaves the journal, which may by then be the one of a new execution of the same key
+          const indexed = yield* sql`
+            DELETE FROM ${table}
+            WHERE workflow = ${name} AND execution_id = ${executionId} AND completed_at = ${completedAt}
+            RETURNING execution_id
+          `
+          if (indexed.length === 0) return false
           yield* storage.clearAddress(address(workflowEntity(workflow), workflow, executionId))
           yield* storage.clearAddress(address(clockEntity, workflow, executionId))
-          yield* sql`DELETE FROM ${table} WHERE workflow = ${name} AND execution_id = ${executionId}`
+          return true
         }))
-        return true
       })
 
       const sweep: Effect.Effect<Swept> = Effect.gen(function*() {
         const cutoff = (yield* Clock.currentTimeMillis) - after
+        // Before the journals: an allocation ends before its execution completes, so every execution deleted below
+        // has lost its row, and its key can allocate again
+        const allocations = yield* sequencer.prune({ endedBefore: cutoff })
         let executions = 0
         let kept = 0
-        let last = { completed_at: "-1", workflow: "", execution_id: "" }
+        let last = { completed: "-1", workflow: "", execution_id: "" }
         while (true) {
+          // `completed` is not the name of the column: `ORDER BY` must sort the number, as the index does
           const rows = yield* sql<typeof last>`
-            SELECT workflow, execution_id, CAST(completed_at AS TEXT) AS completed_at FROM ${table}
-            WHERE completed_at < ${cutoff}
-            AND (completed_at, workflow, execution_id) > (${last.completed_at}, ${last.workflow}, ${last.execution_id})
-            ORDER BY completed_at, workflow, execution_id
+            SELECT indexed.workflow, indexed.execution_id, CAST(indexed.completed_at AS TEXT) AS completed
+            FROM ${table} AS indexed
+            WHERE indexed.completed_at < ${cutoff}
+            AND (indexed.completed_at, indexed.workflow, indexed.execution_id)
+              > (CAST(${last.completed} AS BIGINT), ${last.workflow}, ${last.execution_id})
+            ORDER BY indexed.completed_at, indexed.workflow, indexed.execution_id
             LIMIT ${batchSize}
           `
           const next = rows[rows.length - 1]
@@ -262,7 +277,7 @@ export const layer = (options: Options): Layer.Layer<
           last = next
           for (const row of rows) {
             // one execution that cannot be read or deleted must not hold the others
-            const cleared = yield* clear(row.workflow, row.execution_id).pipe(
+            const cleared = yield* clear(row.workflow, row.execution_id, row.completed).pipe(
               Effect.catchCause((cause) =>
                 Effect.as(
                   Effect.logWarning("Retention: an execution was kept", cause).pipe(
@@ -276,7 +291,6 @@ export const layer = (options: Options): Layer.Layer<
             else kept += 1
           }
         }
-        const allocations = yield* sequencer.prune({ endedBefore: cutoff })
         return { executions, kept, allocations }
       }).pipe(Effect.orDie)
 

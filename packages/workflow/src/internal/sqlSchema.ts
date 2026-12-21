@@ -29,7 +29,8 @@ export const loader = (prefix: string = defaultPrefix): Migrator.Loader => {
       const allocations = sql(names.allocations)
       const executions = sql(names.executions)
       // `sequence` is NULL while the holder of a `Lease` lane has not read its floor, and `ended_at` (Unix
-      // milliseconds) while the allocation is held. NUMERIC(78, 0) holds a 256-bit nonce
+      // milliseconds) while the allocation is held. NUMERIC(78, 0) holds a 256-bit nonce. `claim` is the token of
+      // one claim of a `Lease` lane
       yield* sql`
         CREATE TABLE IF NOT EXISTS ${allocations} (
           allocation_key TEXT PRIMARY KEY,
@@ -37,7 +38,8 @@ export const loader = (prefix: string = defaultPrefix): Migrator.Loader => {
           lane_tag VARCHAR(16) NOT NULL,
           sequence NUMERIC(78, 0),
           state VARCHAR(16) NOT NULL,
-          ended_at BIGINT
+          ended_at BIGINT,
+          claim TEXT
         )
       `
       // a `Counter` sequence is counted once, and also serves the read of the last sequence of a lane
