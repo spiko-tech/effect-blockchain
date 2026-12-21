@@ -354,7 +354,9 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 `fill` exists on the `Counter` lanes:
 
 - On EVM, `fill` signs a transfer of 0 to the zero address, which runs no code.
-- On Starknet, `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run.
+- On Starknet, `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run. A
+  Braavos account refuses it at its validation: the broadcast fails with `ValidationFailure`, and the sequence of a
+  submission that ends without a transaction is a `Gap`.
 
 [submission]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Submission.ts
 

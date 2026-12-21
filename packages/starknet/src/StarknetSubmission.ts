@@ -321,7 +321,10 @@ export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): 
  * - `fill` signs an `INVOKE` with an empty call list, which only uses the nonce. With attempts it takes the fees
  *   `replace` would offer from the last one, sends no request, and fails with `FeeCapReached` as `replace` does.
  *   Without one it prices the empty `INVOKE` with `starknet_estimateFee` and `StarknetRelayer.defaultFees`, and
- *   `prepared` is not read. OpenZeppelin and Argent accounts run an empty call list.
+ *   `prepared` is not read. OpenZeppelin and Argent accounts run an empty call list. A Braavos account (v1.2.0)
+ *   refuses it, as its `__validate__` reads the first call
+ *   ([`_assert_valid_etd_call`](https://github.com/myBraavos/braavos-account-cairo/blob/v1.2.0/src/presets/braavos_account.cairo#L414)):
+ *   the node answers `ValidationFailure` to the broadcast and the nonce stays unused.
  *
  * **Observations**
  *

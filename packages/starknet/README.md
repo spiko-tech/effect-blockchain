@@ -147,6 +147,36 @@ const main = program.pipe(
 
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).
 
+## Testnet suite
+
+`test/StarknetSubmission.sepolia.test.ts` runs `StarknetSubmission` on Starknet Sepolia, where the sequencer has a mempool and the accounts are the contracts of the wallets. It is run by hand from the root of the repository, is skipped without its variables and is no CI job.
+
+| variable                           | value                                                                                                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `STARKNET_SEPOLIA_RPC_URL`         | A Sepolia endpoint of the JSON-RPC spec v0.10. The suite is skipped without it.                                                                        |
+| `STARKNET_SEPOLIA_ACCOUNT_ADDRESS` | A deployed account. Alone, it runs the scenarios that send nothing.                                                                                    |
+| `STARKNET_SEPOLIA_PRIVATE_KEY`     | The Stark private key of that account, which must hold STRK for six transactions. It is read from the environment only and never printed.              |
+| `STARKNET_SEPOLIA_ACCOUNT_TYPE`    | `openzeppelin`, `argent` or `braavos`: the account contract, for the expectations that depend on it. A Braavos account is expected to refuse a filler. |
+
+```sh
+STARKNET_SEPOLIA_RPC_URL=<url> STARKNET_SEPOLIA_ACCOUNT_ADDRESS=<address> STARKNET_SEPOLIA_PRIVATE_KEY=<key> \
+  STARKNET_SEPOLIA_ACCOUNT_TYPE=argent \
+  pnpm vitest run packages/starknet/test/StarknetSubmission.sepolia.test.ts --reporter=verbose
+```
+
+`--reporter=verbose` prints the report of each scenario, and the reason of a skipped one. Run it once per account type.
+
+| scenario                                                                                     | needs   | what it proves                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| reads the nonce of an account at each block the adapter reads it at                          | the URL | The endpoint answers the nonce at `l1_accepted`, the confirmed block, `latest` and `pre_confirmed`, and an unknown hash is `NotFound`.                                                                |
+| reports whether the account contract validates and runs an empty call list in a fee estimate | address | `__execute__` runs the empty call list of a filler, and whether `__validate__` takes it in a fee estimate. An OpenZeppelin account refuses the signature of an estimate, so only a sent filler tells. |
+| confirms an invocation through the workflow                                                  | key     | `TransactionWorkflow` lands an `INVOKE` and reads `Confirmed`.                                                                                                                                        |
+| replaces an attempt waiting in the mempool, and only the replacement lands                   | key     | The sequencer takes a replacement that raises the tip and the L2 gas price by exactly its minimum of 10%, and only the replacement lands.                                                             |
+| is refused a replacement one FRI below the 10% rule, and the attempt in the mempool lands    | key     | A replacement one FRI short on either fee is refused with `InvalidNonce` or `ReplacementUnderpriced`, and the attempt it did not replace lands.                                                       |
+| fills a nonce with an INVOKE that runs no call, when the account contract takes one          | key     | The account validates the empty `INVOKE` of `fill`, which uses its nonce. With `braavos`, the node refuses it with `ValidationFailure` and the nonce stays free.                                      |
+
+The two replacement scenarios park an attempt one nonce ahead of the account, which the sequencer holds in its mempool. A node that holds no transaction ahead of the nonce, as starknet-devnet, skips them as not exercised.
+
 ## License
 
 MIT

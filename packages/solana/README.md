@@ -124,6 +124,29 @@ const program = Effect.gen(function*() {
 
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).
 
+## Testnet suite
+
+`test/SolanaSubmission.devnet.test.ts` runs `SolanaSubmission` on Solana devnet, where an endpoint keeps a part of the ledger only. It is run by hand from the root of the repository, is skipped without its variables and is no CI job.
+
+| variable                   | value                                                                                                                                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SOLANA_DEVNET_RPC_URL`    | A devnet endpoint, such as `https://api.devnet.solana.com`. The suite is skipped without it.                                                                                                                                                 |
+| `SOLANA_DEVNET_SECRET_KEY` | The base58 secret key (64 bytes) of an account holding at least 0.005 SOL on devnet, from <https://faucet.solana.com>. Without it the suite asks the endpoint for an airdrop, which the public endpoint refuses since its RPC faucet closed. |
+
+```sh
+SOLANA_DEVNET_RPC_URL=https://api.devnet.solana.com SOLANA_DEVNET_SECRET_KEY=<base58 secret key> \
+  pnpm vitest run packages/solana/test/SolanaSubmission.devnet.test.ts --reporter=verbose
+```
+
+`--reporter=verbose` prints the report of each scenario, and the reason of a skipped one.
+
+| scenario                                                                                   | funds | what it proves                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------ | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| confirms a transfer through the workflow                                                   | yes   | `TransactionWorkflow` lands a transfer and reads `Confirmed` from the endpoint.                                                                                                                       |
+| signs again once the endpoint proves that an attempt never sent expired, and confirms      | yes   | An attempt that is signed and never sent is `Expired` once its window of 150 blocks closes, then the workflow signs again and exactly one transfer lands.                                             |
+| proves the expiry of an attempt never sent through the steps of the adapter, without funds | no    | The same proof through `sign`, `observe` and `replace`: nothing is signed while the window is open, and the report gives how long the endpoint took to answer `Expired` after the window closed.      |
+| reports what the endpoint answers to the requests of the Expired proof                     | no    | The answers to `getSlot`, `getSignatureStatuses`, `getFirstAvailableBlock` and `minimumLedgerSlot`, and whether the ledger is deep enough. Without that proof a submission stays `NotFound` for ever. |
+
 ## License
 
 MIT
