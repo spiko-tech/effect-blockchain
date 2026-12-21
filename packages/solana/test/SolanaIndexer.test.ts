@@ -26,6 +26,7 @@ import * as TestClock from "effect/testing/TestClock"
 const unused = {
   request: () => Effect.die("unused"),
   getFirstAvailableBlock: Effect.die("unused"),
+  getRetainedSignatureStatus: () => Effect.die("unused"),
   minimumLedgerSlot: Effect.die("unused"),
   getHighestSnapshotSlot: Effect.die("unused"),
   getMaxRetransmitSlot: Effect.die("unused"),

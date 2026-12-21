@@ -35,6 +35,11 @@ export * as SolanaRpc from "./SolanaRpc.ts"
 export * as SolanaSigner from "./SolanaSigner.ts"
 
 /**
+ * @since 0.14.0
+ */
+export * as SolanaSubmission from "./SolanaSubmission.ts"
+
+/**
  * @since 0.1.0
  */
 export * as SolanaTransactionHash from "./SolanaTransactionHash.ts"

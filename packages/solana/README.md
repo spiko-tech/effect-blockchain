@@ -1,6 +1,6 @@
 # `@effect-blockchain/solana`
 
-Solana blockchain toolkit for Effect: RPC methods with endpoint fallback, an indexer, a relayer and signers.
+Solana blockchain toolkit for Effect: RPC methods with endpoint fallback, an indexer, a relayer, signers and a `Submission` adapter.
 
 ## Installation
 
@@ -83,6 +83,43 @@ const RpcLive = SolanaRpc.layerConfig({
 const main = program.pipe(
   Effect.provide(SolanaRelayer.layer().pipe(Layer.provide(RpcLive), Layer.provide(FetchHttpClient.layer)))
 )
+```
+
+## Submitting a transaction in stored steps
+
+`SolanaSubmission.make({ signer })` builds the `Submission` of one signing account over `SolanaRelayer`, for a caller that stores each step before the next. `TransactionWorkflow.make({ name, submission, policy, isFinal: SolanaSubmission.isFinal })` of `@effect-blockchain/workflow` runs it as a durable execution. A transaction has no sequence number, so an attempt is signed after another one only once every earlier attempt is proven `Expired`, on an endpoint whose ledger still holds their slots. `Policy.feeCap` is a compute unit price, in micro-lamports per compute unit.
+
+```ts
+import * as Submission from "@effect-blockchain/core/Submission"
+import { SYSTEM_PROGRAM_ADDRESS } from "@effect-blockchain/solana/SolanaAddress"
+import type { SolanaSigner } from "@effect-blockchain/solana/SolanaSigner"
+import * as SolanaSubmission from "@effect-blockchain/solana/SolanaSubmission"
+import * as Effect from "effect/Effect"
+
+declare const signer: SolanaSigner
+declare const transfer: Uint8Array
+
+const submission = SolanaSubmission.make({ signer })
+
+// plain data: the application stores it, and a workflow journals it
+const intent: SolanaSubmission.SolanaIntent = {
+  instructions: [{
+    programAddress: SYSTEM_PROGRAM_ADDRESS,
+    accounts: [{ address: signer.address, signer: true, writable: true }],
+    data: transfer
+  }]
+}
+
+// needs a `SolanaRelayer`
+const program = Effect.gen(function*() {
+  // instructions that would fail stop here, before anything is signed
+  const prepared = yield* submission.prepare(intent)
+  const attempt = yield* submission.sign({ intent, prepared, sequence: undefined, previous: [] })
+  // store `attempt` here, before the broadcast
+  yield* submission.broadcast(attempt)
+  const observation = yield* submission.observe({ intent, attempts: [attempt], sequence: undefined })
+  return Submission.isFinal(observation)
+})
 ```
 
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).

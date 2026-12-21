@@ -1,3 +1,4 @@
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
@@ -13,6 +14,7 @@ import * as TestClock from "effect/testing/TestClock"
 const unused = {
   request: () => Effect.die("unused"),
   getFirstAvailableBlock: Effect.die("unused"),
+  getRetainedSignatureStatus: () => Effect.die("unused"),
   minimumLedgerSlot: Effect.die("unused"),
   getHighestSnapshotSlot: Effect.die("unused"),
   getMaxRetransmitSlot: Effect.die("unused"),
@@ -74,6 +76,14 @@ interface Node {
   // the slot the status is answered at, `head` by default
   readonly statusSlot?: number | undefined
   readonly status?: SolanaRpc.SolanaSignatureStatus | undefined
+  // what the endpoint proving an expiry answers: its slot (`statusSlot` by default), the lowest slot of its ledger
+  // (0 by default), the status it knows (`status` by default), or the reason it fails with
+  readonly proof?: {
+    readonly slot?: number | undefined
+    readonly lowestSlot?: number | undefined
+    readonly status?: SolanaRpc.SolanaSignatureStatus | undefined
+    readonly fails?: JsonRpc.Reason | undefined
+  } | undefined
 }
 
 // a fake service answering from `node.current`, which a test replaces between polls
@@ -114,6 +124,28 @@ const setup = (initial: Node, options?: Parameters<typeof SolanaRelayer.layer>[0
             value: [node.current.status ?? null]
           }
         }),
+      getRetainedSignatureStatus: ({ signature }) =>
+        Effect.suspend(() => {
+          node.calls = [...node.calls, "getRetainedSignatureStatus"]
+          expect(signature).toBe(HASH)
+          const { proof = {}, head, status, statusSlot } = node.current
+          if (proof.fails !== undefined) {
+            return Effect.fail(
+              new SolanaRpc.SolanaRpcError({
+                reason: proof.fails,
+                method: "minimumLedgerSlot",
+                endpoint: "main",
+                cause: new Error("refused")
+              })
+            )
+          }
+          const value = proof.status ?? status ?? null
+          return Effect.succeed({
+            slot: BigInt(proof.slot ?? statusSlot ?? head),
+            value,
+            lowestSlot: value === null ? BigInt(proof.lowestSlot ?? 0) : undefined
+          })
+        }),
       getBalance: () => Effect.die("unused"),
       getLatestBlockhash: () => Effect.die("unused"),
       simulateTransaction: () => Effect.die("unused"),
@@ -133,14 +165,20 @@ const setup = (initial: Node, options?: Parameters<typeof SolanaRelayer.layer>[0
 const statusOf = (
   node: Node,
   options?: Parameters<typeof SolanaRelayer.layer>[0],
-  lastValidBlockHeight?: number
+  lastValidBlockHeight?: number,
+  blockhashSlot?: number
 ) =>
   setup(node, options).run((relayer) =>
     relayer.fetchTransactionStatus({
       hash: HASH,
-      lastValidBlockHeight: lastValidBlockHeight === undefined ? undefined : BigInt(lastValidBlockHeight)
+      lastValidBlockHeight: lastValidBlockHeight === undefined ? undefined : BigInt(lastValidBlockHeight),
+      blockhashSlot: blockhashSlot === undefined ? undefined : BigInt(blockhashSlot)
     })
   )
+
+// an unknown transaction whose window closed at slot 100: its blockhash was read at slot 40
+const guarded = (proof: NonNullable<Node["proof"]>, node: Partial<Node> = {}) =>
+  statusOf({ head: 100, height: 51, ...node, proof }, undefined, 50, 40)
 
 describe("SolanaRelayer", () => {
   it.effect("maps what the node knows to a status", () =>
@@ -209,6 +247,71 @@ describe("SolanaRelayer", () => {
       expect(yield* statusOf({ head: 100, height: 50, statusSlot: 132 }, undefined, 50)).toStrictEqual({
         _tag: "NotFound"
       })
+    }))
+
+  it.effect("with blockhashSlot, reports Expired only from an endpoint whose ledger holds the window", () =>
+    Effect.gen(function*() {
+      const expired = { _tag: "Expired" }
+      const notFound = { _tag: "NotFound" }
+      expect(yield* guarded({ lowestSlot: 0 })).toStrictEqual(expired)
+      expect(yield* guarded({ lowestSlot: 40 })).toStrictEqual(expired)
+      // the ledger starts after the slot of the blockhash: the transaction may be in a slot the node purged
+      expect(yield* guarded({ lowestSlot: 41 })).toStrictEqual(notFound)
+      expect(yield* guarded({ lowestSlot: 90 })).toStrictEqual(notFound)
+      // the endpoint that holds the window is behind the block closing it
+      expect(yield* guarded({ lowestSlot: 0, slot: 99 })).toStrictEqual(notFound)
+      // without blockhashSlot the ledger is not read
+      expect(yield* statusOf({ head: 100, height: 51, proof: { lowestSlot: 90 } }, undefined, 50)).toStrictEqual(
+        expired
+      )
+    }))
+
+  it.effect("with blockhashSlot, takes the status of the endpoint that proves the window", () =>
+    Effect.gen(function*() {
+      // the first read came from an endpoint that does not know the transaction, the second from one that does
+      expect(yield* guarded({ status: status(60, "confirmed") })).toStrictEqual({ _tag: "Included", block: BigInt(60) })
+      expect(yield* guarded({ status: status(60) })).toStrictEqual({ _tag: "Confirmed", block: BigInt(60) })
+      expect(yield* guarded({ status: status(60, "finalized", ERR) })).toStrictEqual({
+        _tag: "Failed",
+        block: BigInt(60),
+        reason: ERR
+      })
+    }))
+
+  it.effect("with blockhashSlot, an endpoint that cannot tell where its ledger starts proves nothing", () =>
+    Effect.gen(function*() {
+      expect(yield* guarded({ fails: new JsonRpc.Rejected() })).toStrictEqual({ _tag: "NotFound" })
+      expect(yield* guarded({ fails: new JsonRpc.Pruned() })).toStrictEqual({ _tag: "NotFound" })
+      // a transient failure is an error, read again later
+      const error = yield* Effect.flip(guarded({ fails: new JsonRpc.Unavailable() }))
+      expect(error).toMatchObject({ _tag: "SolanaRpcError", reason: { _tag: "Unavailable" } })
+    }))
+
+  it.effect("with blockhashSlot, reads the ledger only for an unknown transaction whose window closed", () =>
+    Effect.gen(function*() {
+      const reads = (node: Node) =>
+        Effect.gen(function*() {
+          const test = setup(node)
+          yield* test.run((relayer) =>
+            relayer.fetchTransactionStatus({ hash: HASH, lastValidBlockHeight: BigInt(50), blockhashSlot: BigInt(40) })
+          )
+          return test.node.calls
+        })
+      expect(yield* reads({ head: 100, height: 50 })).toStrictEqual(["getEpochInfo", "getSignatureStatuses"])
+      expect(yield* reads({ head: 100, height: 51, statusSlot: 99 })).toStrictEqual([
+        "getEpochInfo",
+        "getSignatureStatuses"
+      ])
+      expect(yield* reads({ head: 100, height: 51, status: status(100) })).toStrictEqual([
+        "getEpochInfo",
+        "getSignatureStatuses",
+        "getSlot"
+      ])
+      expect(yield* reads({ head: 100, height: 51 })).toStrictEqual([
+        "getEpochInfo",
+        "getSignatureStatuses",
+        "getRetainedSignatureStatus"
+      ])
     }))
 
   it.effect("reads the finalized block before the status, and only with lastValidBlockHeight", () =>

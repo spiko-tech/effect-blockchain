@@ -24,9 +24,15 @@
  *
  * A transaction has no sequence number, so two transactions signed from the same instructions with different
  * blockhashes can both land. Sign the instructions again only once `fetchTransactionStatus` has answered `Expired` for
- * every transaction signed before, each read with its own `lastValidBlockHeight`. `Expired` is a proof only on an
- * endpoint that still holds the blocks of the transaction's window: one without the transaction history forgets a
- * transaction that landed once it leaves its cache of recent slots, and then answers `Expired` for it.
+ * every transaction signed before, each read with its own `lastValidBlockHeight` and `blockhashSlot`.
+ *
+ * `Expired` is a proof only on an endpoint that still holds the slots the transaction could land in: a node forgets a
+ * transaction that landed once its ledger no longer holds that slot. With `blockhashSlot`, `fetchTransactionStatus`
+ * answers `Expired` only when one endpoint both does not know the transaction and holds its own ledger from that slot
+ * on (`SolanaRpc.getRetainedSignatureStatus`), and `NotFound` otherwise. Without it, an endpoint whose ledger starts
+ * later answers `Expired` for a transaction that landed. Three limits remain: a ledger with a gap, as after a restart
+ * from a snapshot, reports the slot it starts at; a node that recorded no transaction history for a slot it holds
+ * knows none of its transactions; and one URL in front of several nodes can answer each request from another node.
  *
  * @example
  * ```ts
@@ -66,6 +72,7 @@
  * @since 0.2.0
  */
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Options from "@effect-blockchain/core/Options"
 import {
   AccountRole,
@@ -117,8 +124,10 @@ export type SolanaTransactionStatus =
   | { readonly _tag: "NotFound" }
 
 /**
- * The transaction to look up: its `hash` (its first signature) and the `lastValidBlockHeight` returned with its
- * recent blockhash. Without `lastValidBlockHeight`, an unknown transaction is `NotFound`, never `Expired`.
+ * The transaction to look up: its `hash` (its first signature), and the `lastValidBlockHeight` and `blockhashSlot`
+ * returned with its recent blockhash. Without `lastValidBlockHeight`, an unknown transaction is `NotFound`, never
+ * `Expired`. With `blockhashSlot`, it is `Expired` only on an endpoint whose ledger holds every slot from that one on:
+ * see the module header.
  *
  * @since 0.2.0
  * @category models
@@ -126,6 +135,7 @@ export type SolanaTransactionStatus =
 export interface SolanaTransactionStatusOptions {
   readonly hash: SolanaTransactionHash
   readonly lastValidBlockHeight?: bigint | undefined
+  readonly blockhashSlot?: bigint | undefined
 }
 
 /**
@@ -157,6 +167,8 @@ export interface SolanaInstruction {
 /**
  * A transaction signed by {@link SolanaRelayer.sign}: `signed` is the base64 wire transaction `broadcast` takes,
  * `hash` the signature of its `signer` and `lastValidBlockHeight` the last block height it can land at.
+ * `blockhashSlot` is the slot its blockhash was read at, which the transaction can only land after: it is `undefined`
+ * when `sign` was given a `blockhash` without its `slot`.
  *
  * @since 0.2.0
  * @category models
@@ -165,6 +177,20 @@ export interface SolanaSignedTransaction {
   readonly hash: SolanaTransactionHash
   readonly signed: SolanaWireTransaction
   readonly lastValidBlockHeight: bigint
+  readonly blockhashSlot?: bigint | undefined
+}
+
+/**
+ * The blockhash a transaction is signed with, as `getLatestBlockhash` returns it. `slot` is optional: without it the
+ * signed transaction has no `blockhashSlot`.
+ *
+ * @since 0.14.0
+ * @category models
+ */
+export interface SolanaBlockhash {
+  readonly blockhash: string
+  readonly lastValidBlockHeight: bigint
+  readonly slot?: bigint | undefined
 }
 
 /**
@@ -325,13 +351,13 @@ export class SolanaRelayer extends Context.Service<SolanaRelayer, {
    * are the other accounts the instructions mark as signer. A missing `blockhash` is the latest one at `confirmed`
    * commitment, and a missing `computeUnitLimit` or `fees` is the one of `estimateFees`. With the `computeUnitLimit`
    * and the `fees` of `estimateFees`, the blockhash is the only read left, and with a `blockhash` too `sign` sends no
-   * request.
+   * request. The slot of the blockhash is returned as `blockhashSlot`.
    */
   readonly sign: (options: {
     readonly signer: SolanaSigner
     readonly cosigners?: ReadonlyArray<SolanaSigner> | undefined
     readonly instructions: Arr.NonEmptyReadonlyArray<SolanaInstruction>
-    readonly blockhash?: Pick<SolanaRpc.SolanaLatestBlockhash, "blockhash" | "lastValidBlockHeight"> | undefined
+    readonly blockhash?: SolanaBlockhash | undefined
     readonly fees?: SolanaFees | undefined
     readonly computeUnitLimit?: number | undefined
   }) => Effect.Effect<SolanaSignedTransaction, SolanaRpc.SolanaRpcError | SolanaSignerError | SolanaSimulationError>
@@ -436,7 +462,7 @@ const roleOf = ({ signer = false, writable = false }: SolanaAccountMeta) =>
 
 const compile = (
   signer: SolanaAddress,
-  lifetime: Pick<SolanaRpc.SolanaLatestBlockhash, "blockhash" | "lastValidBlockHeight">,
+  lifetime: SolanaBlockhash,
   instructions: ReadonlyArray<SolanaInstruction>
 ) =>
   Effect.try({
@@ -492,7 +518,7 @@ export const layer = (options: {
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const build = (
         payer: SolanaAddress,
-        lifetime: Pick<SolanaRpc.SolanaLatestBlockhash, "blockhash" | "lastValidBlockHeight">,
+        lifetime: SolanaBlockhash,
         instructions: ReadonlyArray<SolanaInstruction>,
         budget: SolanaComputeBudget
       ) =>
@@ -576,7 +602,8 @@ export const layer = (options: {
           return {
             hash: SolanaTransactionHash.make(getSignatureFromTransaction(transaction)),
             signed: toWire(transaction),
-            lastValidBlockHeight: lifetime.lastValidBlockHeight
+            lastValidBlockHeight: lifetime.lastValidBlockHeight,
+            blockhashSlot: lifetime.slot
           }
         }
       )
@@ -619,7 +646,7 @@ export const layer = (options: {
         }
       )
       const fetchTransactionStatus = Effect.fn("SolanaRelayer.fetchTransactionStatus")(
-        function*({ hash, lastValidBlockHeight }: SolanaTransactionStatusOptions) {
+        function*({ blockhashSlot, hash, lastValidBlockHeight }: SolanaTransactionStatusOptions) {
           // read before the status: a finalized block above `lastValidBlockHeight` closes the transaction's window
           const closing = lastValidBlockHeight === undefined
             ? undefined
@@ -633,13 +660,25 @@ export const layer = (options: {
             signatures: [hash],
             searchTransactionHistory: true
           })
-          const status = value[0] ?? null
+          let status = value[0] ?? null
           if (status === null) {
             // the two reads can come from different nodes: the status proves the transaction is in none of the blocks
             // of its window only when the node answering it, at `slot`, had reached the block closing that window
-            return closing !== undefined && slot >= closing
-              ? { _tag: "Expired" } as const
-              : { _tag: "NotFound" } as const
+            if (closing === undefined || slot < closing) return { _tag: "NotFound" } as const
+            if (blockhashSlot === undefined) return { _tag: "Expired" } as const
+            // and only when that node still holds the window: read again, with its lowest slot, on one endpoint. An
+            // endpoint that cannot answer these reads proves nothing
+            const retained = yield* rpc.getRetainedSignatureStatus({ signature: hash }).pipe(
+              Effect.catchIf((error) => !JsonRpc.isTransient(error.reason), () => Effect.succeed(undefined))
+            )
+            if (retained === undefined) return { _tag: "NotFound" } as const
+            if (retained.value === null) {
+              return retained.slot >= closing && retained.lowestSlot !== undefined &&
+                  retained.lowestSlot <= blockhashSlot
+                ? { _tag: "Expired" } as const
+                : { _tag: "NotFound" } as const
+            }
+            status = retained.value
           }
           const block = status.slot
           if (status.confirmationStatus !== "finalized") return { _tag: "Included", block } as const
