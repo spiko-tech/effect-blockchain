@@ -31,6 +31,9 @@ const TO = Schema.decodeSync(EvmAddress)("0x" + "22".repeat(20))
 const KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 const SIGNED = EvmHexData.make("0x02ab")
 
+// a fee history without rewards
+const HISTORY: EvmFeeHistory = { oldestBlock: BigInt(7), baseFeePerGas: [BigInt(9)], gasUsedRatio: [] }
+
 // the error of a single endpoint whose node answered a JSON-RPC error
 const rejected = (message: string) =>
   new EvmRpc.EvmRpcError({
@@ -346,6 +349,121 @@ describe("EvmRelayer", () => {
         })
       ))
       expect(error).toBe(unavailable)
+    }))
+
+  it.effect("estimateFees returns the buffered gas and the strategy's fees, for a signer or an address", () =>
+    Effect.gen(function*() {
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      const asked: Array<unknown> = []
+      const fees = { maxFeePerGas: BigInt(50), maxPriorityFeePerGas: BigInt(3) }
+      const { run } = setup({ head: 100 }, { gasMultiplier: 2, fees: () => fees }, {
+        estimateGas: (options) => Effect.sync(() => (asked.push(options), BigInt(30000))),
+        feeHistory: (options) => Effect.sync(() => (asked.push(options), HISTORY))
+      })
+      const data = EvmHexData.make("0xab")
+      const estimated = yield* run((relayer) => relayer.estimateFees({ address: signer.address, to: TO, data }))
+      expect(estimated).toStrictEqual({ gas: BigInt(60000), fees })
+      expect(asked).toStrictEqual([
+        { from: signer.address, to: TO, value: undefined, data },
+        { blockCount: 10, newestBlock: "latest", rewardPercentiles: [25, 50, 75] }
+      ])
+      expect(yield* run((relayer) => relayer.estimateFees({ signer, to: TO, value: BigInt(5) }))).toStrictEqual(
+        estimated
+      )
+      expect(asked[2]).toStrictEqual({ from: signer.address, to: TO, value: BigInt(5), data: undefined })
+    }))
+
+  it.effect("estimateFees fails as sign does when the node refuses the estimate", () =>
+    Effect.gen(function*() {
+      const refused = rejected("execution reverted")
+      const reverting = setup({ head: 100 }, undefined, {
+        estimateGas: () => Effect.fail(refused),
+        feeHistory: () => Effect.succeed(HISTORY)
+      })
+      const error = yield* Effect.flip(reverting.run((relayer) => relayer.estimateFees({ address: TO, to: TO })))
+      expect(error).toMatchObject({
+        _tag: "EvmSimulationError",
+        reason: { _tag: "SimulationFailed", error: "execution reverted" }
+      })
+      expect(error.cause).toBe(refused)
+      const unavailable = new EvmRpc.EvmRpcError({
+        reason: new JsonRpc.Unavailable({}),
+        method: "eth_estimateGas",
+        endpoint: "a",
+        cause: new Error("Transport")
+      })
+      const down = setup({ head: 100 }, undefined, {
+        estimateGas: () => Effect.fail(unavailable),
+        feeHistory: () => Effect.succeed(HISTORY)
+      })
+      expect(yield* Effect.flip(down.run((relayer) => relayer.estimateFees({ address: TO, to: TO })))).toBe(unavailable)
+    }))
+
+  it.effect("sign sends no request when given a nonce and the values of estimateFees", () =>
+    Effect.gen(function*() {
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      const call = { to: TO, value: BigInt(5), data: EvmHexData.make("0xab") }
+      const nonce = BigInt(7)
+      const estimating = setup({ head: 100 }, undefined, {
+        getTransactionCount: () => Effect.succeed(nonce),
+        estimateGas: () => Effect.succeed(BigInt(30000)),
+        feeHistory: () => Effect.succeed(HISTORY)
+      })
+      const estimated = yield* estimating.run((relayer) => relayer.estimateFees({ address: signer.address, ...call }))
+      const direct = yield* estimating.run((relayer) => relayer.sign({ signer, ...call }))
+      // every member of this service but `network` is a defect
+      const offline = Effect.gen(function*() {
+        const relayer = yield* EvmRelayer.EvmRelayer
+        return yield* relayer.sign({ signer, ...call, nonce, ...estimated })
+      }).pipe(
+        Effect.provide(
+          EvmRelayer.layer().pipe(Layer.provide(Layer.mock(EvmRpc.EvmRpc)({ network: EvmNetwork.make("Ethereum") })))
+        )
+      )
+      expect(yield* offline).toStrictEqual(direct)
+      expect(parseTransaction(direct.signed)).toMatchObject({ nonce: 7, gas: estimated.gas, ...estimated.fees })
+    }))
+
+  it.effect("fetchNonce reads the pending transaction count", () =>
+    Effect.gen(function*() {
+      const asked: Array<unknown> = []
+      const { run } = setup({ head: 100 }, undefined, {
+        getTransactionCount: (options) => Effect.sync(() => (asked.push(options), BigInt(7)))
+      })
+      expect(yield* run((relayer) => relayer.fetchNonce({ address: TO }))).toBe(BigInt(7))
+      expect(asked).toStrictEqual([{ address: TO, blockTag: "pending" }])
+    }))
+
+  it.effect("fetchConfirmedNonce reads the transaction count at the block fetchTransactionStatus confirms", () =>
+    Effect.gen(function*() {
+      const confirmedNonce = (head: number, options?: Parameters<typeof EvmRelayer.layer>[0]) => {
+        const asked: Array<unknown> = []
+        return setup({ head, receipt: receipt(100) }, options, {
+          getTransactionCount: (position) => Effect.sync(() => (asked.push(position), BigInt(7)))
+        }).run((relayer) =>
+          Effect.all({
+            confirmed: relayer.fetchConfirmedNonce({ address: TO }),
+            status: relayer.fetchTransactionStatus({ hash: HASH }),
+            asked: Effect.succeed(asked)
+          })
+        )
+      }
+      // Ethereum confirms after 64 blocks: the count is read at block 100 once a transaction of block 100 is confirmed
+      expect(yield* confirmedNonce(164)).toStrictEqual({
+        confirmed: { nonce: BigInt(7), block: BigInt(100) },
+        status: { _tag: "Confirmed", block: BigInt(100) },
+        asked: [{ address: TO, blockNumber: BigInt(100) }]
+      })
+      expect(yield* confirmedNonce(163)).toMatchObject({
+        confirmed: { nonce: BigInt(7), block: BigInt(99) },
+        status: { _tag: "Included" }
+      })
+      expect(yield* confirmedNonce(102, { confirmations: 2 })).toMatchObject({
+        confirmed: { block: BigInt(100) },
+        status: { _tag: "Confirmed" }
+      })
+      // a chain shorter than the confirmations
+      expect((yield* confirmedNonce(10)).confirmed).toStrictEqual({ nonce: BigInt(7), block: BigInt(0) })
     }))
 
   it.effect("layerConfig reads the confirmations from config", () =>
