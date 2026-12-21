@@ -97,6 +97,7 @@ const setup = <E = never>(
 ) => {
   const calls: Array<string> = []
   const read: Array<string> = []
+  const simulated: Array<string> = []
   const range = { endpoint: "fake", latestLedger: BigInt(100), oldestLedger: BigInt(1) }
   const rpc = Layer.succeed(
     StellarRpc.StellarRpc,
@@ -123,10 +124,11 @@ const setup = <E = never>(
         calls.push("getFeeStats")
         return { inclusionFee: fees(0, node.p90 ?? 0), sorobanInclusionFee: fees(9999), latestLedger: BigInt(100) }
       }),
-      simulateTransaction: () =>
+      simulateTransaction: ({ transaction }) =>
         Effect.sync(() => {
           const again = calls.includes("simulateTransaction")
           calls.push("simulateTransaction")
+          simulated.push(transaction)
           return (again ? node.resimulation : undefined) ?? node.simulation ??
             { error: "unused", latestLedger: BigInt(100) }
         }),
@@ -156,7 +158,7 @@ const setup = <E = never>(
     Effect.gen(function*() {
       return yield* f(yield* StellarRelayer.StellarRelayer)
     }).pipe(Effect.provide(relayer.pipe(Layer.provide(rpc))))
-  return { calls, read, run }
+  return { calls, read, run, simulated }
 }
 
 const decode = (signed: string) => {
@@ -280,6 +282,11 @@ describe("StellarRelayer sign", () => {
         "300",
         105
       ])
+      // nothing is read for a transaction that comes with all three
+      expect(calls).toStrictEqual([])
+      yield* run((relayer) =>
+        relayer.sign({ signer, operations: [PAYMENT], sequence: BigInt(7), fees: { fee: BigInt(300) } })
+      )
       expect(calls).toStrictEqual(["getLedgerEntries"])
     }))
 
@@ -509,6 +516,29 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
       ])
     }))
 
+  it.effect("calls signAuthEntry on its signer, so that a method reading `this` signs", () =>
+    Effect.gen(function*() {
+      const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2))
+      const inner = StellarSigner.fromHashSigner({
+        address: StellarAccountAddress.make(owner.publicKey()),
+        signHash: (hash) => Effect.succeed(new Uint8Array(owner.sign(Buffer.from(hash.slice(2), "hex"))))
+      })
+      const cosigner: StellarSigner.StellarSigner & { readonly inner: StellarSigner.StellarSigner } = {
+        inner,
+        address: inner.address,
+        signTransaction: inner.signTransaction,
+        signAuthEntry(options) {
+          return this.inner.signAuthEntry?.(options) ?? Effect.die("no signAuthEntry")
+        }
+      }
+      const { run } = setup({ sequence: 41, simulation: simulation(ADDRESS_AUTH) })
+      const signed = yield* run((relayer) =>
+        relayer.sign({ signer, cosigners: [cosigner], operations, maxLedger: BigInt(160) })
+      )
+      const expected = yield* Effect.promise(() => authorizeEntry(ADDRESS_AUTH, owner, 160, Networks.TESTNET))
+      expect(authOf(signed.signed)).toStrictEqual([expected.toXdr("base64")])
+    }))
+
   it.effect("applies resourceFeeMultiplier to the resource fee of the simulation after signing address entries", () =>
     Effect.gen(function*() {
       const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2))
@@ -728,4 +758,268 @@ describe("StellarRelayer sign through a channel", () => {
       { type: "endSponsoringFutureReserves", source: third.address }
     ])
   })
+})
+
+describe("StellarRelayer estimateFees", () => {
+  const operations = [StellarXdr.fromOperation(INVOCATION)] as const
+  const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2))
+  const cosigner = StellarSigner.fromHashSigner({
+    address: StellarAccountAddress.make(owner.publicKey()),
+    signHash: (hash) => Effect.succeed(new Uint8Array(owner.sign(Buffer.from(hash.slice(2), "hex"))))
+  })
+  const position = { sequence: BigInt(42), maxLedger: BigInt(160) }
+
+  it.effect("returns the inclusion fee of classic operations without a simulation or the account", () =>
+    Effect.gen(function*() {
+      // the account does not exist
+      const { calls, run } = setup({ p90: 5000 })
+      expect(yield* run((relayer) => relayer.estimateFees({ address: ADDRESS, operations: [PAYMENT, PAYMENT] })))
+        .toStrictEqual({ fee: BigInt(5000) })
+      expect(calls).toStrictEqual(["getFeeStats"])
+      const custom = setup({ p90: 5000 }, { fees: (estimate) => ({ fee: estimate.p90 * BigInt(2) }) })
+      expect(yield* custom.run((relayer) => relayer.estimateFees({ signer, operations: [PAYMENT] })))
+        .toStrictEqual({ fee: BigInt(10000) })
+    }))
+
+  it.effect("returns the Soroban inclusion fee and the simulated resources, entries unsigned", () =>
+    Effect.gen(function*() {
+      const node = { simulation: simulation(ADDRESS_AUTH, 5001) }
+      const { calls, run, simulated } = setup(node, { resourceFeeMultiplier: 1.5 })
+      const fees = yield* run((relayer) => relayer.estimateFees({ address: ADDRESS, operations }))
+      const data = xdr.SorobanTransactionData.fromXdr(fees.soroban?.transactionData ?? "", "base64")
+      // 5001 * 1.5 = 7501.5, rounded up
+      expect(data.resourceFee).toBe(BigInt(7502))
+      expect(fees).toStrictEqual({
+        fee: BigInt(9999),
+        soroban: {
+          transactionData: data.toXdr("base64"),
+          resourceFee: BigInt(7502),
+          auth: [ADDRESS_AUTH.toXdr("base64")]
+        }
+      })
+      // neither the account nor its sequence number is read
+      expect(calls.slice().sort()).toStrictEqual(["getFeeStats", "simulateTransaction"])
+      expect(decode(simulated[0] ?? "")).toMatchObject({ source: ADDRESS, signatures: [] })
+      const call = yield* run((relayer) =>
+        relayer.estimateFees({ address: ADDRESS, operations, resourceFeeMultiplier: 2 })
+      )
+      expect(call.soroban?.resourceFee).toBe(BigInt(10002))
+    }))
+
+  it.effect("simulates from the channel, with the address as the source of the operations", () =>
+    Effect.gen(function*() {
+      const channel = StellarAccountAddress.make(Keypair.fromRawEd25519Seed(Buffer.alloc(32, 5)).publicKey())
+      const { run, simulated } = setup({ simulation: simulation(SOURCE_AUTH) })
+      yield* run((relayer) => relayer.estimateFees({ address: ADDRESS, channel: { address: channel }, operations }))
+      const transaction = decode(simulated[0] ?? "")
+      expect([transaction.source, transaction.operations[0]?.source]).toStrictEqual([channel, ADDRESS])
+    }))
+
+  it.effect("fails like sign on a failed simulation, archived entries and a wrong option", () =>
+    Effect.gen(function*() {
+      const estimate = (node: Node, options: { readonly resourceFeeMultiplier?: number } = {}) =>
+        Effect.flip(setup(node).run((relayer) => relayer.estimateFees({ address: ADDRESS, operations, ...options })))
+      expect(yield* estimate({ simulation: { error: "HostError", latestLedger: BigInt(100) } })).toMatchObject({
+        _tag: "StellarSimulationError",
+        reason: { _tag: "SimulationFailed", error: "HostError" }
+      })
+      const restorePreamble = { transactionData: "AAAA", minResourceFee: BigInt(700) }
+      expect(yield* estimate({ simulation: { ...simulation(SOURCE_AUTH), restorePreamble } })).toMatchObject({
+        _tag: "StellarSimulationError",
+        reason: { _tag: "RestoreRequired", ...restorePreamble }
+      })
+      expect(yield* estimate({ simulation: simulation(SOURCE_AUTH) }, { resourceFeeMultiplier: 0.5 }))
+        .toMatchObject({ _tag: "StellarSignerError" })
+      const broken = yield* Effect.flip(
+        setup({}).run((relayer) =>
+          relayer.estimateFees({ address: ADDRESS, operations: ["not XDR" as StellarXdr.StellarOperationXdr] })
+        )
+      )
+      expect(broken._tag).toBe("StellarSignerError")
+    }))
+
+  it.effect("fails with UnsupportedAuth on an entry no given signer covers, and not from an address", () =>
+    Effect.gen(function*() {
+      const { run } = setup({ simulation: simulation(ADDRESS_AUTH) })
+      expect(yield* Effect.flip(run((relayer) => relayer.estimateFees({ signer, operations })))).toMatchObject({
+        _tag: "StellarSimulationError",
+        reason: { _tag: "UnsupportedAuth" }
+      })
+      const covered = yield* run((relayer) => relayer.estimateFees({ signer, cosigners: [cosigner], operations }))
+      expect(covered.soroban?.auth).toStrictEqual([ADDRESS_AUTH.toXdr("base64")])
+    }))
+
+  it.effect("returns no entry for an operation that comes with its own", () =>
+    Effect.gen(function*() {
+      const fees = yield* setup({ simulation: simulation(SOURCE_AUTH) }).run((relayer) =>
+        relayer.estimateFees({ signer, operations: [StellarXdr.fromOperation(withAuth([ADDRESS_AUTH]))] })
+      )
+      expect(fees.soroban?.auth).toStrictEqual([])
+    }))
+
+  it.effect("sign with the estimated fees, a sequence and maxLedger sends no request and signs the same bytes", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ sequence: 41, simulation: simulation(SOURCE_AUTH, 5001) }, {
+        resourceFeeMultiplier: 1.5
+      })
+      const direct = yield* run((relayer) => relayer.sign({ signer, operations, ...position }))
+      const fees = yield* run((relayer) => relayer.estimateFees({ address: ADDRESS, operations }))
+      calls.length = 0
+      const signed = yield* run((relayer) => relayer.sign({ signer, operations, ...position, fees }))
+      expect(calls).toStrictEqual([])
+      expect(signed).toStrictEqual(direct)
+      const transaction = decode(signed.signed)
+      // the margin of the estimate is not applied a second time
+      expect([transaction.fee, transaction.toEnvelope().value.tx.ext.value?.resourceFee]).toStrictEqual([
+        "17501",
+        BigInt(7502)
+      ])
+      // without `maxLedger`, the latest ledger is the only read
+      const dated = yield* run((relayer) => relayer.sign({ signer, operations, sequence: BigInt(42), fees }))
+      expect(calls).toStrictEqual(["getLedgerEntries"])
+      expect(dated).toStrictEqual(direct)
+    }))
+
+  it.effect("sign signs the estimated address entries up to maxLedger without simulating", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ simulation: simulation(ADDRESS_AUTH) })
+      const fees = yield* run((relayer) => relayer.estimateFees({ signer, cosigners: [cosigner], operations }))
+      calls.length = 0
+      const sign = (maxLedger: number) =>
+        run((relayer) =>
+          relayer.sign({
+            signer,
+            cosigners: [cosigner],
+            operations,
+            sequence: BigInt(42),
+            maxLedger: BigInt(maxLedger),
+            fees
+          })
+        )
+      const signed = yield* sign(160)
+      const expected = yield* Effect.promise(() => authorizeEntry(ADDRESS_AUTH, owner, 160, Networks.TESTNET))
+      expect(authOf(signed.signed)).toStrictEqual([expected.toXdr("base64")])
+      expect(decode(signed.signed).signatures.map((signature) => signature.hint.toBytes())).toStrictEqual([
+        keypair.signatureHint()
+      ])
+      // after an expiry, the same estimate is signed again with a later validity
+      const again = yield* sign(220)
+      const later = yield* Effect.promise(() => authorizeEntry(ADDRESS_AUTH, owner, 220, Networks.TESTNET))
+      expect(authOf(again.signed)).toStrictEqual([later.toXdr("base64")])
+      expect(calls).toStrictEqual([])
+    }))
+
+  it.effect("sign keeps the entries of the operation and fails on entries it cannot use", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ simulation: simulation(SOURCE_AUTH) })
+      const own = [StellarXdr.fromOperation(withAuth([ADDRESS_AUTH]))] as const
+      const fees = yield* run((relayer) => relayer.estimateFees({ signer, operations: own }))
+      calls.length = 0
+      const kept = yield* run((relayer) => relayer.sign({ signer, operations: own, ...position, fees }))
+      expect(authOf(kept.signed)).toStrictEqual([ADDRESS_AUTH.toXdr("base64")])
+      expect(calls).toStrictEqual([])
+      const foreign = { ...fees, soroban: { ...fees.soroban!, auth: [ADDRESS_AUTH.toXdr("base64")] } }
+      expect(yield* Effect.flip(run((relayer) => relayer.sign({ signer, operations, ...position, fees: foreign }))))
+        .toMatchObject({ _tag: "StellarSimulationError", reason: { _tag: "UnsupportedAuth" } })
+      const broken = { ...fees, soroban: { ...fees.soroban!, auth: ["not XDR"] } }
+      expect(yield* Effect.flip(run((relayer) => relayer.sign({ signer, operations, ...position, fees: broken }))))
+        .toMatchObject({ _tag: "StellarSignerError" })
+      const classic = yield* Effect.flip(
+        run((relayer) => relayer.sign({ signer, operations: [PAYMENT], ...position, fees }))
+      )
+      expect(String(classic.cause)).toContain("fees.soroban")
+    }))
+})
+
+describe("StellarRelayer feeBump of a queued transaction", () => {
+  const payer = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 4))
+  const sponsor = StellarSigner.fromHashSigner({
+    address: StellarAccountAddress.make(payer.publicKey()),
+    signHash: (hash) => Effect.succeed(new Uint8Array(payer.sign(Buffer.from(hash.slice(2), "hex"))))
+  })
+  const feeOf = (signed: string) => TransactionBuilder.fromXdr(signed, Networks.TESTNET).fee
+  const position = { sequence: BigInt(42), maxLedger: BigInt(160) }
+
+  it.effect("offers 10 times the inclusion fee per operation of the envelope it replaces", () =>
+    Effect.gen(function*() {
+      const { run } = setup({})
+      const { signed } = yield* run((relayer) =>
+        relayer.sign({ signer, operations: [PAYMENT, PAYMENT], ...position, fees: { fee: BigInt(150) } })
+      )
+      // without `replaces`: the fee of the inner transaction
+      const plain = yield* run((relayer) => relayer.feeBump({ signer: sponsor, signed }))
+      expect(feeOf(plain.signed)).toBe("450")
+      // 1500 stroops for each of the two operations and for the fee bump
+      const first = yield* run((relayer) => relayer.feeBump({ signer: sponsor, signed, replaces: signed }))
+      expect(feeOf(first.signed)).toBe("4500")
+      // the queued fee bump pays 1500 stroops for each of its three operations
+      const second = yield* run((relayer) => relayer.feeBump({ signer: sponsor, signed, replaces: first.signed }))
+      expect(feeOf(second.signed)).toBe("45000")
+      expect([second.sequence, second.maxLedger]).toStrictEqual([BigInt(42), BigInt(160)])
+    }))
+
+  it.effect("keeps a higher fee of the strategy, and leaves the resource fee out of the comparison", () =>
+    Effect.gen(function*() {
+      const surge = setup({ p90: 5000 })
+      const payment = yield* surge.run((relayer) =>
+        relayer.sign({ signer, operations: [PAYMENT], ...position, fees: { fee: BigInt(100) } })
+      )
+      const priced = yield* surge.run((relayer) =>
+        relayer.feeBump({ signer: sponsor, signed: payment.signed, replaces: payment.signed })
+      )
+      expect(feeOf(priced.signed)).toBe("10000")
+      const { run } = setup({ simulation: simulation(SOURCE_AUTH) })
+      const invocation = yield* run((relayer) =>
+        relayer.sign({
+          signer,
+          operations: [StellarXdr.fromOperation(INVOCATION)],
+          ...position,
+          fees: { fee: BigInt(2000) }
+        })
+      )
+      const bumped = yield* run((relayer) =>
+        relayer.feeBump({ signer: sponsor, signed: invocation.signed, replaces: invocation.signed })
+      )
+      // 20000 stroops for the invocation and for the fee bump, plus the resource fee once
+      expect(feeOf(bumped.signed)).toBe("45000")
+    }))
+
+  it.effect("fails with a StellarSignerError on fees too low to replace and on another transaction", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({})
+      const sign = (sequence: number) =>
+        run((relayer) =>
+          relayer.sign({
+            signer,
+            operations: [PAYMENT],
+            sequence: BigInt(sequence),
+            maxLedger: BigInt(160),
+            fees: { fee: BigInt(100) }
+          })
+        )
+      const { signed } = yield* sign(42)
+      const bump = (fee: number, replaces = signed) =>
+        run((relayer) => relayer.feeBump({ signer: sponsor, signed, replaces, fees: { fee: BigInt(fee) } }))
+      expect(String((yield* Effect.flip(bump(999))).cause)).toContain("below the 1000")
+      expect(feeOf((yield* bump(1000)).signed)).toBe("2000")
+      const other = yield* Effect.flip(bump(1000, (yield* sign(43)).signed))
+      expect(String(other.cause)).toContain("does not hold the transaction")
+      expect(calls).toStrictEqual([])
+    }))
+})
+
+describe("StellarRelayer fetchSequence", () => {
+  it.effect("reads the sequence number of the account and the ledger it was read at", () =>
+    Effect.gen(function*() {
+      const { read, run } = setup({ sequence: 41 })
+      expect(yield* run((relayer) => relayer.fetchSequence({ address: ADDRESS }))).toStrictEqual({
+        sequence: BigInt(41),
+        ledger: BigInt(100)
+      })
+      expect(read).toStrictEqual([accountKey(ADDRESS).toXdr("base64")])
+      expect(yield* setup({}).run((relayer) => relayer.fetchSequence({ address: ADDRESS }))).toStrictEqual({
+        sequence: undefined,
+        ledger: BigInt(100)
+      })
+    }))
 })

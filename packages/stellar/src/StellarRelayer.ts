@@ -8,6 +8,17 @@
  * with the same sequence number is safe. A node holds the transactions of the ledgers it retains, about 7 days by
  * default: past that, a transaction that succeeded reads `NotFound`, so store its final status.
  *
+ * A validator queues one transaction per source account. While it holds one, it answers `TRY_AGAIN_LATER` to another
+ * transaction of that account, and takes a fee bump of the same sequence number only when its inclusion fee per
+ * operation is at least 10 times the queued one, refusing a lower one with `txInsufficientFee` (`canReplaceByFee` in
+ * [stellar-core v30.0.0](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L231)).
+ * It drops a transaction that entered no ledger after 4 ledgers, and answers `TRY_AGAIN_LATER` to that envelope for
+ * 10 more ledgers (`TRANSACTION_QUEUE_TIMEOUT_LEDGERS` and `TRANSACTION_QUEUE_BAN_LEDGERS` in
+ * [HerderImpl.cpp](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/HerderImpl.cpp#L64)).
+ *
+ * A closed ledger is never reverted. With the default `confirmations` of 0, a transaction is `Confirmed` or `Failed`
+ * as soon as it is in a ledger.
+ *
  * | status | meaning | final |
  * |---|---|---|
  * | `Pending` | never returned: Stellar RPC only knows the transactions of closed ledgers | no |
@@ -71,6 +82,7 @@ import {
   hash as sha256,
   Keypair,
   Operation,
+  type Transaction,
   TransactionBuilder,
   xdr
 } from "@stellar/stellar-sdk"
@@ -134,14 +146,56 @@ export interface StellarSignedTransaction {
 }
 
 /**
+ * The simulated part of the fees of a Soroban invocation, from {@link StellarRelayer.estimateFees}: `transactionData`
+ * is the base64 `SorobanTransactionData` XDR holding its footprint, its resources and `resourceFee`, the resource fee
+ * in stroops with the margin of `resourceFeeMultiplier`. `auth` holds the base64 `SorobanAuthorizationEntry` XDRs the
+ * simulation recorded, unsigned, and is empty for an operation that comes with its own entries.
+ *
+ * @example
+ * ```ts
+ * import type { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
+ * import { StellarRelayer } from "@effect-blockchain/stellar/StellarRelayer"
+ * import type { StellarSigner } from "@effect-blockchain/stellar/StellarSigner"
+ * import type { StellarOperationXdr } from "@effect-blockchain/stellar/StellarXdr"
+ * import type * as Arr from "effect/Array"
+ * import * as Effect from "effect/Effect"
+ *
+ * declare const signer: StellarSigner
+ * declare const address: StellarAccountAddress
+ * declare const operations: Arr.NonEmptyReadonlyArray<StellarOperationXdr>
+ * declare const allocate: (address: StellarAccountAddress) => Effect.Effect<bigint>
+ *
+ * const program = Effect.gen(function*() {
+ *   const relayer = yield* StellarRelayer
+ *   // an invocation that would fail stops here, before a sequence number is taken
+ *   const fees = yield* relayer.estimateFees({ address, operations })
+ *   const sequence = yield* allocate(address)
+ *   // simulates nothing: only the latest ledger is read, for `maxLedger`
+ *   return yield* relayer.sign({ signer, operations, sequence, fees })
+ * })
+ * ```
+ *
+ * @since 0.15.0
+ * @category models
+ */
+export interface StellarSorobanFees {
+  readonly transactionData: string
+  readonly resourceFee: bigint
+  readonly auth: ReadonlyArray<string>
+}
+
+/**
  * The fees of a transaction: `fee` is the most it pays per operation, in stroops, a fee bump counting as one more
- * operation. The resource fee of a Soroban invocation comes on top.
+ * operation. The resource fee of a Soroban invocation comes on top. `soroban` is set by
+ * {@link StellarRelayer.estimateFees} for a Soroban invocation: `sign` then simulates nothing, and `feeBump` and a
+ * fee strategy ignore it.
  *
  * @since 0.3.0
  * @category models
  */
 export interface StellarFees {
   readonly fee: bigint
+  readonly soroban?: StellarSorobanFees | undefined
 }
 
 /**
@@ -199,6 +253,7 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * Signs a transaction of `operations` (each a base64 `Operation` XDR, at most 100) from the account
    * `signer.address` without sending it. A missing `sequence` is the account's sequence number plus 1, missing `fees`
    * come from the layer's fee strategy, and a missing `maxLedger` is the latest ledger plus the layer's `validity`.
+   * With `sequence` and `maxLedger`, the account is not read.
    *
    * A single `invokeHostFunction` operation is simulated. The transaction gets its footprint and resources from the
    * simulation, missing `fees` are estimated from the Soroban inclusion fees, and the resource fee is added on top,
@@ -210,6 +265,10 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * with a {@link StellarSimulationError} when the simulation fails, or when it asks to restore an archived entry
    * first.
    *
+   * With the `fees` of `estimateFees`, nothing is simulated: the transaction takes `fees.soroban.transactionData` as
+   * it is, without `resourceFeeMultiplier`, and an operation without authorization entries gets `fees.soroban.auth`,
+   * signed as above. With `sequence` and `maxLedger` too, `sign` sends no request.
+   *
    * A `channel` is another account lending its sequence number, so that one `signer` sends several transactions at
    * once: the transaction uses the channel's sequence number and pays the fee from its balance, the operations
    * without a source account get `signer.address`, and the channel signs before `signer`. The application chooses a
@@ -218,7 +277,8 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * a transaction carrying a signature it does not need (`txBadAuthExtra`).
    *
    * Fails with a `StellarSignerError` when an operation is not XDR, when the account does not exist and no
-   * `sequence` is given, or when `resourceFeeMultiplier` is below 1.
+   * `sequence` is given, when `resourceFeeMultiplier` is below 1, or when `fees.soroban` comes with operations that
+   * are not one `invokeHostFunction`.
    */
   readonly sign: (options: {
     readonly signer: StellarSigner
@@ -242,13 +302,72 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * never reads `Expired`. Fails with a `StellarSignerError` when `signed` is not a transaction envelope, or `fees`
    * are below its fee.
    *
+   * `replaces` is an envelope a validator may still hold in its queue: `signed` itself, or an earlier fee bump of it.
+   * A validator only swaps it for a fee bump whose inclusion fee per operation is at least
+   * {@link REPLACEMENT_FEE_MULTIPLIER} times its own, a fee bump counting as one more operation than the transaction
+   * it wraps, and refuses a lower one with `txInsufficientFee`. Missing `fees` are then at least that fee, and `fees`
+   * below it, or a `replaces` holding another transaction, fail with a `StellarSignerError`. Without `replaces`, the
+   * default fee can be as low as the fee of `signed`: a validator takes that fee bump only once it holds no
+   * transaction of the account, which is 4 ledgers after it queued one that entered no ledger.
+   *
    * The `@example` of {@link StellarRelayer} sends a channel's transaction with a fee bump.
    */
   readonly feeBump: (options: {
     readonly signer: StellarSigner
     readonly signed: StellarXdr.StellarTransactionEnvelopeXdr
     readonly fees?: StellarFees | undefined
+    readonly replaces?: StellarXdr.StellarTransactionEnvelopeXdr | undefined
   }) => Effect.Effect<StellarSignedTransaction, StellarRpc.StellarRpcError | StellarSignerError>
+  /**
+   * The fees `sign` would use for the same `operations` from the account `signer.address` or `address`, to pass as
+   * its `fees`: the inclusion fee per operation from the layer's fee strategy and, for a single `invokeHostFunction`
+   * operation, the `soroban` part of one simulation, its resource fee multiplied by `resourceFeeMultiplier` (default
+   * the layer's) and rounded up. `channel` is the channel of `sign`, or its address. The account is not read: it
+   * needs no sequence number, and classic operations are not simulated.
+   *
+   * The authorization entries stay unsigned: their signature covers `maxLedger`, so `sign` signs them, and signs them
+   * again for the transaction that follows an `Expired` one. The simulation meters one ed25519 signature for each
+   * entry of an account (`emulate_authentication` in
+   * [soroban-env-host](https://github.com/stellar/rs-soroban-env/blob/112b5847f481773021267c94f099490ecb10df28/soroban-env-host/src/auth.rs#L2796)),
+   * so its resources cover the entries `sign` signs. With `signer` and `cosigners`, an entry that none of them covers
+   * fails here with `UnsupportedAuth`, as in `sign`.
+   *
+   * Fails with a {@link StellarSimulationError} when the simulation fails, or when it asks to restore an archived
+   * entry first, and with a `StellarSignerError` when an operation is not XDR or `resourceFeeMultiplier` is below 1.
+   *
+   * The `@example` of {@link StellarSorobanFees} estimates, takes a sequence number, then signs.
+   *
+   * @since 0.15.0
+   */
+  readonly estimateFees: (
+    options:
+      & (
+        | { readonly signer: StellarSigner; readonly cosigners?: ReadonlyArray<StellarSigner> | undefined }
+        | { readonly address: StellarAccountAddress }
+      )
+      & {
+        readonly operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>
+        readonly channel?: Pick<StellarSigner, "address"> | undefined
+        readonly resourceFeeMultiplier?: number | undefined
+      }
+  ) => Effect.Effect<StellarFees, StellarRpc.StellarRpcError | StellarSignerError | StellarSimulationError>
+  /**
+   * The sequence number of the account `address`, the one its last transaction used, `undefined` for an account that
+   * does not exist, with the latest `ledger` of the answering endpoint, at which it was read. The next transaction
+   * of the account uses `sequence + 1`.
+   *
+   * A transaction signed at a sequence number at or below `sequence` can no longer enter a ledger. When that
+   * transaction also reads `Expired` or `NotFound` at a ledger at or above `ledger`, another transaction used its
+   * sequence number.
+   *
+   * @since 0.15.0
+   */
+  readonly fetchSequence: (options: {
+    readonly address: StellarAccountAddress
+  }) => Effect.Effect<
+    { readonly sequence: bigint | undefined; readonly ledger: bigint },
+    StellarRpc.StellarRpcError
+  >
   /**
    * Sends a signed envelope with `sendTransaction` and returns its hash. Sending the same envelope again is safe: a
    * node that already holds the transaction, or has it in a ledger, is a success. `TRY_AGAIN_LATER` and a refusal
@@ -308,6 +427,16 @@ export const DEFAULT_POLL_INTERVAL: Duration.Duration = Confirmations.DEFAULT_PO
 
 // the network's minimum base fee: https://developers.stellar.org/docs/learn/fundamentals/fees-resource-limits-metering
 const MIN_FEE = BigInt(100)
+
+/**
+ * What a validator multiplies the inclusion fee per operation of the transaction in its queue by, to get the lowest
+ * one of a fee bump that replaces it: 10, `FEE_MULTIPLIER` in
+ * [stellar-core v30.0.0](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L52).
+ *
+ * @since 0.15.0
+ * @category constants
+ */
+export const REPLACEMENT_FEE_MULTIPLIER = BigInt(10)
 
 /**
  * The library's fee strategy: the 90th percentile of the recent inclusion fees, at least the network's minimum of 100
@@ -401,151 +530,260 @@ export const layer = (options: {
             ),
           catch: toSignerError
         })
+      const layerMultiplier = options.resourceFeeMultiplier ?? 1
       const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
+      const percentOf = (multiplier: number) =>
+        Number.isFinite(multiplier) && multiplier >= 1
+          ? Effect.succeed(BigInt(Math.round(multiplier * 100)))
+          : Effect.fail(
+            new StellarSignerError({
+              cause: new Error(`resourceFeeMultiplier ${multiplier} is not a finite number of at least 1`)
+            })
+          )
+      const parse = (
+        operations: ReadonlyArray<StellarXdr.StellarOperationXdr>,
+        address: StellarAccountAddress,
+        channel: boolean
+      ) =>
+        Effect.try({
+          try: () =>
+            operations.map((operation) => {
+              const decoded = xdr.Operation.fromXdr(operation, "base64")
+              // an operation without a source account acts for the source of the transaction: the channel
+              return channel && decoded.sourceAccount === null
+                ? new xdr.Operation({ sourceAccount: decodeAddressToMuxedAccount(address), body: decoded.body })
+                : decoded
+            }),
+          catch: toSignerError
+        })
+      const invocationOf = ([first, ...rest]: ReadonlyArray<xdr.Operation>) =>
+        rest.length === 0 && first?.body.type === "invokeHostFunction"
+          ? { operation: first, op: first.body.invokeHostFunctionOp }
+          : undefined
+      // the part of `resourceFee` above the non-refundable fees of `resources` is the refundable budget (rent,
+      // events, return value), so the whole margin goes there: `SorobanTransactionData` in Stellar-transaction.x
+      // https://github.com/stellar/stellar-xdr/blob/curr/Stellar-transaction.x
+      const withMargin = (transactionData: string, percent: bigint) => {
+        const data = xdr.SorobanTransactionData.fromXdr(transactionData, "base64")
+        return new xdr.SorobanTransactionData({
+          ext: data.ext,
+          resources: data.resources,
+          resourceFee: (data.resourceFee * percent + BigInt(99)) / BigInt(100)
+        })
+      }
+      const build = (transaction: {
+        readonly source: string
+        readonly sequence: bigint
+        // 0 for no upper bound
+        readonly maxLedger: bigint
+        readonly fee: bigint
+        readonly operations: ReadonlyArray<xdr.Operation>
+        readonly sorobanData?: (() => xdr.SorobanTransactionData) | undefined
+      }) =>
+        Effect.try({
+          try: () => {
+            // the builder signs with the sequence number after the account's
+            const account = new Account(transaction.source, (transaction.sequence - BigInt(1)).toString())
+            const builder = new TransactionBuilder(account, {
+              fee: transaction.fee.toString(),
+              networkPassphrase,
+              ledgerbounds: { minLedger: 0, maxLedger: Number(transaction.maxLedger) },
+              timebounds: { minTime: 0, maxTime: 0 },
+              // the builder adds the resource fee of `sorobanData` to the transaction's fee (`TransactionBuilder.build`)
+              ...(transaction.sorobanData === undefined ? {} : { sorobanData: transaction.sorobanData() })
+            })
+            transaction.operations.forEach((operation) => builder.addOperation(operation))
+            return fromSdk(builder.build().toEnvelope())
+          },
+          catch: toSignerError
+        })
+      const simulate = Effect.fnUntraced(function*(transaction: StellarXdr.StellarTransactionEnvelopeXdr) {
+        const simulation = yield* rpc.simulateTransaction({ transaction })
+        if ("error" in simulation) {
+          return yield* new StellarSimulationError({
+            reason: new SimulationFailed({ error: simulation.error }),
+            cause: new Error(`simulateTransaction answered ${simulation.error}`)
+          })
+        }
+        // signed as is, the invocation would fail in a ledger on its archived entries and still pay its fee
+        if (simulation.restorePreamble !== undefined) {
+          return yield* new StellarSimulationError({
+            reason: new RestoreRequired(simulation.restorePreamble),
+            cause: new Error(
+              `simulateTransaction answered a restorePreamble of ${simulation.restorePreamble.minResourceFee} stroops`
+            )
+          })
+        }
+        return simulation
+      })
+      const decodeAuth = (entries: ReadonlyArray<string>) =>
+        Effect.try({
+          try: () => entries.map((entry) => xdr.SorobanAuthorizationEntry.fromXdr(entry, "base64")),
+          catch: toSignerError
+        })
+      // the signer of an address entry among `signers`, `undefined` for an entry the source account covers by signing
+      // the transaction
+      const authorizerOf = (entry: xdr.SorobanAuthorizationEntry, signers: ReadonlyArray<StellarSigner>) => {
+        if (entry.credentials.type === "sorobanCredentialsSourceAccount") return Effect.succeed(undefined)
+        const address = entry.credentials.type === "sorobanCredentialsAddress"
+          ? Address.fromScAddress(entry.credentials.address.address).toString()
+          : undefined
+        const authorizer = signers.find((each) => each.address === address)
+        return authorizer?.signAuthEntry === undefined
+          ? Effect.fail(
+            new StellarSimulationError({
+              reason: new UnsupportedAuth(),
+              cause: new Error(`no signer covers the authorization entry of ${address ?? entry.credentials.type}`)
+            })
+          )
+          : Effect.succeed({ signer: authorizer, signAuthEntry: authorizer.signAuthEntry.bind(authorizer) })
+      }
+      const estimateFees = Effect.fn("StellarRelayer.estimateFees")(
+        function*(options: Parameters<StellarRelayer["Service"]["estimateFees"]>[0]) {
+          const percent = yield* percentOf(options.resourceFeeMultiplier ?? layerMultiplier)
+          const address = "signer" in options ? options.signer.address : options.address
+          const operations = yield* parse(options.operations, address, options.channel !== undefined)
+          const invocation = invocationOf(operations)
+          if (invocation === undefined) return { fee: yield* estimateFee(false) }
+          // a simulation reads neither the sequence number nor the fee of its transaction
+          const transaction = yield* build({
+            source: options.channel?.address ?? address,
+            sequence: BigInt(1),
+            maxLedger: BigInt(0),
+            fee: MIN_FEE,
+            operations
+          })
+          const [fee, simulation] = yield* Effect.all([estimateFee(true), simulate(transaction)], {
+            concurrency: "unbounded"
+          })
+          const data = yield* Effect.try({
+            try: () => withMargin(simulation.transactionData, percent),
+            catch: toSignerError
+          })
+          // entries the caller built and signed are kept by `sign`
+          const auth = invocation.op.auth.length > 0 ? [] : simulation.results?.[0]?.auth ?? []
+          if ("signer" in options) {
+            const signers = [options.signer, ...(options.cosigners ?? [])]
+            yield* Effect.forEach(yield* decodeAuth(auth), (entry) => authorizerOf(entry, signers), { discard: true })
+          }
+          return { fee, soroban: { transactionData: data.toXdr("base64"), resourceFee: data.resourceFee, auth } }
+        }
+      )
+      const fetchSequence = Effect.fn("StellarRelayer.fetchSequence")(
+        function*({ address }: { readonly address: StellarAccountAddress }) {
+          const { entries: [account], latestLedger } = yield* rpc.getLedgerEntries({ keys: [accountKey(address)] })
+          return {
+            sequence: account === undefined ? undefined : accountEntry(account.xdr).seqNum,
+            ledger: latestLedger
+          }
+        }
+      )
       const sign = Effect.fn("StellarRelayer.sign")(
         function*(
           { channel, cosigners = [], operations, signer, ...given }: Parameters<StellarRelayer["Service"]["sign"]>[0]
         ) {
-          const multiplier = given.resourceFeeMultiplier ?? options.resourceFeeMultiplier ?? 1
-          if (!(Number.isFinite(multiplier) && multiplier >= 1)) {
+          const percent = yield* percentOf(given.resourceFeeMultiplier ?? layerMultiplier)
+          const source = (channel ?? signer).address
+          const parsed = yield* parse(operations, signer.address, channel !== undefined)
+          const invocation = invocationOf(parsed)
+          const estimated = given.fees?.soroban
+          if (estimated !== undefined && invocation === undefined) {
             return yield* new StellarSignerError({
-              cause: new Error(`resourceFeeMultiplier ${multiplier} is not a finite number of at least 1`)
+              cause: new Error("fees.soroban is given for operations that are not one Soroban invocation")
             })
           }
-          const percent = BigInt(Math.round(multiplier * 100))
-          const source = (channel ?? signer).address
-          const parsed = yield* Effect.try({
-            try: () =>
-              operations.map((operation) => {
-                const decoded = xdr.Operation.fromXdr(operation, "base64")
-                // an operation without a source account acts for the source of the transaction: the channel
-                return channel !== undefined && decoded.sourceAccount === null
-                  ? new xdr.Operation({
-                    sourceAccount: decodeAddressToMuxedAccount(signer.address),
-                    body: decoded.body
-                  })
-                  : decoded
-              }),
-            catch: toSignerError
-          })
-          const [first] = parsed
-          const invocation = parsed.length === 1 && first?.body.type === "invokeHostFunction"
-            ? { operation: first, op: first.body.invokeHostFunctionOp }
-            : undefined
-          const [{ entries: [account], latestLedger }, fee] = yield* Effect.all([
-            rpc.getLedgerEntries({ keys: [accountKey(source)] }),
+          // nothing is read for a transaction that comes with its sequence number and its `maxLedger`
+          const position = given.sequence !== undefined && given.maxLedger !== undefined
+            ? Effect.succeed({ sequence: given.sequence, maxLedger: given.maxLedger })
+            : Effect.flatMap(
+              rpc.getLedgerEntries({ keys: [accountKey(source)] }),
+              ({ entries: [account], latestLedger }) => {
+                const maxLedger = given.maxLedger ?? latestLedger + BigInt(options.validity ?? 60)
+                if (given.sequence !== undefined) return Effect.succeed({ sequence: given.sequence, maxLedger })
+                return account === undefined
+                  ? Effect.fail(new StellarSignerError({ cause: new Error(`account ${source} does not exist`) }))
+                  : Effect.succeed({ sequence: accountEntry(account.xdr).seqNum + BigInt(1), maxLedger })
+              }
+            )
+          const [{ maxLedger, sequence }, fee] = yield* Effect.all([
+            position,
             given.fees === undefined ? estimateFee(invocation !== undefined) : Effect.succeed(given.fees.fee)
           ], { concurrency: "unbounded" })
-          const maxLedger = given.maxLedger ?? latestLedger + BigInt(options.validity ?? 60)
-          const sequence = given.sequence ?? (account === undefined
-            ? yield* new StellarSignerError({ cause: new Error(`account ${source} does not exist`) })
-            : accountEntry(account.xdr).seqNum + BigInt(1))
-          // the part of `resourceFee` above the non-refundable fees of `resources` is the refundable budget (rent,
-          // events, return value), so the whole margin goes there: `SorobanTransactionData` in Stellar-transaction.x
-          // https://github.com/stellar/stellar-xdr/blob/curr/Stellar-transaction.x
-          const withMargin = (transactionData: string) => {
-            const data = xdr.SorobanTransactionData.fromXdr(transactionData, "base64")
-            return new xdr.SorobanTransactionData({
-              ext: data.ext,
-              resources: data.resources,
-              resourceFee: (data.resourceFee * percent + BigInt(99)) / BigInt(100)
-            })
-          }
-          const build = (operations: ReadonlyArray<xdr.Operation>, fee: bigint, sorobanData?: string) =>
-            Effect.try({
-              try: () => {
-                // the builder signs with the sequence number after the account's
-                const account = new Account(source, (sequence - BigInt(1)).toString())
-                const builder = new TransactionBuilder(account, {
-                  fee: fee.toString(),
-                  networkPassphrase,
-                  ledgerbounds: { minLedger: 0, maxLedger: Number(maxLedger) },
-                  timebounds: { minTime: 0, maxTime: 0 },
-                  ...(sorobanData === undefined ? {} : { sorobanData: withMargin(sorobanData) })
-                })
-                operations.forEach((operation) => builder.addOperation(operation))
-                return fromSdk(builder.build().toEnvelope())
-              },
-              catch: toSignerError
-            })
-          const simulate = Effect.fnUntraced(function*(operations: ReadonlyArray<xdr.Operation>) {
-            const simulation = yield* rpc.simulateTransaction({ transaction: yield* build(operations, fee) })
-            if ("error" in simulation) {
-              return yield* new StellarSimulationError({
-                reason: new SimulationFailed({ error: simulation.error }),
-                cause: new Error(`simulateTransaction answered ${simulation.error}`)
-              })
-            }
-            // signed as is, the invocation would fail in a ledger on its archived entries and still pay its fee
-            if (simulation.restorePreamble !== undefined) {
-              return yield* new StellarSimulationError({
-                reason: new RestoreRequired(simulation.restorePreamble),
-                cause: new Error(
-                  `simulateTransaction answered a restorePreamble of ${simulation.restorePreamble.minResourceFee} stroops`
-                )
-              })
-            }
-            return simulation
-          })
+          const draft = { source, sequence, maxLedger, fee }
           // the signers of address entries, which sign the transaction only as the source of an operation
           const authorizers = new Set<StellarSigner>()
           // the preimage of CAP-46-11 (https://github.com/stellar/stellar-protocol/blob/master/core/cap-0046-11.md),
           // signed as the `authorizeEntry` of `@stellar/stellar-sdk` signs for an account, valid up to `maxLedger`
           const authorize = Effect.fnUntraced(function*(entry: xdr.SorobanAuthorizationEntry) {
-            if (entry.credentials.type === "sorobanCredentialsSourceAccount") return entry
-            const address = entry.credentials.type === "sorobanCredentialsAddress"
-              ? Address.fromScAddress(entry.credentials.address.address).toString()
-              : undefined
-            const authorizer = [signer, ...cosigners].find((each) => each.address === address)
-            if (authorizer?.signAuthEntry === undefined) {
-              return yield* new StellarSimulationError({
-                reason: new UnsupportedAuth(),
-                cause: new Error(`no signer covers the authorization entry of ${address ?? entry.credentials.type}`)
-              })
-            }
+            const authorizer = yield* authorizerOf(entry, [signer, ...cosigners])
+            if (authorizer === undefined) return entry
             const validity = Number(maxLedger)
             const preimage = buildAuthorizationEntryPreimage(entry, validity, networkPassphrase)
             const signature = yield* authorizer.signAuthEntry({
               network: rpc.network,
               hash: sha256(preimage.toXdr())
             })
-            authorizers.add(authorizer)
+            authorizers.add(authorizer.signer)
             return yield* Effect.tryPromise({
               // verifies the signature against the preimage and the address
               try: () =>
                 authorizeEntry(
                   entry,
-                  async () => ({ signature, publicKey: authorizer.address }),
+                  async () => ({ signature, publicKey: authorizer.signer.address }),
                   validity,
                   networkPassphrase
                 ),
               catch: toSignerError
             })
           })
-          const prepare = Effect.fnUntraced(
-            function*({ op, operation }: { operation: xdr.Operation; op: xdr.InvokeHostFunctionOp }) {
-              const simulation = yield* simulate(parsed)
-              // entries the caller built and signed are kept
-              if (op.auth.length > 0) return yield* build(parsed, fee, simulation.transactionData)
-              const auth = yield* Effect.forEach(
-                simulation.results?.[0]?.auth ?? [],
-                (entry) => authorize(xdr.SorobanAuthorizationEntry.fromXdr(entry, "base64"))
+          const authorized = (
+            { op, operation }: NonNullable<ReturnType<typeof invocationOf>>,
+            auth: Array<xdr.SorobanAuthorizationEntry>
+          ) =>
+            new xdr.Operation({
+              sourceAccount: operation.sourceAccount,
+              body: xdr.OperationBody.invokeHostFunction(
+                new xdr.InvokeHostFunctionOp({ hostFunction: op.hostFunction, auth })
               )
-              const authorized = new xdr.Operation({
-                sourceAccount: operation.sourceAccount,
-                body: xdr.OperationBody.invokeHostFunction(
-                  new xdr.InvokeHostFunctionOp({ hostFunction: op.hostFunction, auth })
-                )
-              })
-              // the first simulation ran on unsigned entries: the resources come from the entries that are sent, as
-              // for entries the caller signed
-              const resources = authorizers.size === 0 ? simulation : yield* simulate([authorized])
-              // the builder adds the resource fee of `sorobanData` to the transaction's fee (`TransactionBuilder.build`)
-              return yield* build([authorized], fee, resources.transactionData)
+            })
+          const prepare = Effect.fnUntraced(function*(invocation: NonNullable<ReturnType<typeof invocationOf>>) {
+            // entries the caller built and signed are kept
+            const kept = invocation.op.auth.length > 0
+            if (estimated !== undefined) {
+              const sorobanData = () => xdr.SorobanTransactionData.fromXdr(estimated.transactionData, "base64")
+              if (kept) return yield* build({ ...draft, operations: parsed, sorobanData })
+              // the recorded entries are signed here, where `maxLedger` is known. The simulation that recorded them
+              // metered one ed25519 signature for each account entry, so its resources cover the signed entries:
+              // `emulate_authentication` in soroban-env-host/src/auth.rs
+              // https://github.com/stellar/rs-soroban-env/blob/112b5847f481773021267c94f099490ecb10df28/soroban-env-host/src/auth.rs#L2796
+              const auth = yield* Effect.forEach(yield* decodeAuth(estimated.auth), authorize)
+              return yield* build({ ...draft, operations: [authorized(invocation, auth)], sorobanData })
             }
-          )
-          const envelope = yield* (invocation === undefined ? build(parsed, fee) : prepare(invocation))
+            const simulation = yield* simulate(yield* build({ ...draft, operations: parsed }))
+            if (kept) {
+              return yield* build({
+                ...draft,
+                operations: parsed,
+                sorobanData: () => withMargin(simulation.transactionData, percent)
+              })
+            }
+            const auth = yield* Effect.forEach(yield* decodeAuth(simulation.results?.[0]?.auth ?? []), authorize)
+            const operations = [authorized(invocation, auth)]
+            // the first simulation ran on unsigned entries: the resources come from the entries that are sent, as
+            // for entries the caller signed
+            const resources = authorizers.size === 0
+              ? simulation
+              : yield* simulate(yield* build({ ...draft, operations }))
+            return yield* build({
+              ...draft,
+              operations,
+              sorobanData: () => withMargin(resources.transactionData, percent)
+            })
+          })
+          const envelope = yield* (invocation === undefined
+            ? build({ ...draft, operations: parsed })
+            : prepare(invocation))
           const sources = new Set(
             parsed.flatMap(({ sourceAccount }) =>
               sourceAccount === null ? [] : [extractBaseAddress(encodeMuxedAccountToAddress(sourceAccount))]
@@ -560,24 +798,45 @@ export const layer = (options: {
           return { hash: yield* hashOf(signed), signed, sequence, maxLedger }
         }
       )
+      const resourceFeeOf = (transaction: Transaction) =>
+        transaction.tx instanceof xdr.Transaction && transaction.tx.ext.type === "sorobanData"
+          ? transaction.tx.ext.sorobanData.resourceFee
+          : undefined
       const feeBump = Effect.fn("StellarRelayer.feeBump")(
-        function*({ signed, signer, ...given }: Parameters<StellarRelayer["Service"]["feeBump"]>[0]) {
-          const inner = yield* Effect.try({
+        function*({ replaces, signed, signer, ...given }: Parameters<StellarRelayer["Service"]["feeBump"]>[0]) {
+          const { inner, replacement } = yield* Effect.try({
             try: () => {
-              const transaction = TransactionBuilder.fromXdr(signed, networkPassphrase)
-              if (transaction instanceof FeeBumpTransaction) throw new Error("already a fee bump")
-              return transaction
+              const inner = TransactionBuilder.fromXdr(signed, networkPassphrase)
+              if (inner instanceof FeeBumpTransaction) throw new Error("already a fee bump")
+              if (replaces === undefined) return { inner, replacement: BigInt(0) }
+              const queued = TransactionBuilder.fromXdr(replaces, networkPassphrase)
+              const bumped = queued instanceof FeeBumpTransaction
+              if (!Buffer.from((bumped ? queued.innerTransaction : queued).hash()).equals(inner.hash())) {
+                throw new Error("`replaces` does not hold the transaction of `signed`")
+              }
+              // `canReplaceByFee`: a fee bump counts as one more operation than the transaction it wraps
+              const operations = BigInt(inner.operations.length + (bumped ? 1 : 0))
+              const inclusionFee = BigInt(queued.fee) - (resourceFeeOf(inner) ?? BigInt(0))
+              return {
+                inner,
+                replacement: (inclusionFee * REPLACEMENT_FEE_MULTIPLIER + operations - BigInt(1)) / operations
+              }
             },
             catch: toSignerError
           })
-          const sorobanData = inner.tx instanceof xdr.Transaction && inner.tx.ext.type === "sorobanData"
-            ? inner.tx.ext.sorobanData
-            : undefined
+          const resourceFee = resourceFeeOf(inner)
           const count = BigInt(inner.operations.length)
-          const resourceFee = sorobanData?.resourceFee ?? BigInt(0)
           // a fee bump must offer at least the inclusion fee per operation of its inner transaction (CAP-0015)
-          const innerFee = (BigInt(inner.fee) - resourceFee + count - BigInt(1)) / count
-          const fee = given.fees?.fee ?? BigInt_.max(innerFee, yield* estimateFee(sorobanData !== undefined))
+          const innerFee = (BigInt(inner.fee) - (resourceFee ?? BigInt(0)) + count - BigInt(1)) / count
+          const fee = given.fees?.fee ??
+            BigInt_.max(BigInt_.max(innerFee, replacement), yield* estimateFee(resourceFee !== undefined))
+          if (fee < replacement) {
+            return yield* new StellarSignerError({
+              cause: new Error(
+                `a fee of ${fee} stroops per operation is below the ${replacement} that replace \`replaces\``
+              )
+            })
+          }
           const envelope = yield* Effect.try({
             try: () =>
               fromSdk(
@@ -642,6 +901,8 @@ export const layer = (options: {
       return StellarRelayer.of({
         sign: (options) => sign(options).pipe(recordSign),
         feeBump: (options) => feeBump(options).pipe(recordSign),
+        estimateFees,
+        fetchSequence,
         broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ poll, ...transaction }) =>
@@ -775,7 +1036,7 @@ const isOperationResultCode = Schema.is(StellarOperationResultCode)
 
 /**
  * The node did not take the transaction and asks to send it again later: it already holds a transaction of this
- * account, or its queue is full.
+ * account, its queue is full, or it dropped this envelope from its queue less than 10 ledgers ago.
  *
  * @since 0.2.0
  * @category reasons
