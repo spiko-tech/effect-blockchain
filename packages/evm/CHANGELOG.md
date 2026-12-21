@@ -1,5 +1,20 @@
 # @effect-blockchain/evm
 
+## 0.14.0
+
+### Minor Changes
+
+- [#173](https://github.com/spiko-tech/effect-blockchain/pull/173) [`82464e7`](https://github.com/spiko-tech/effect-blockchain/commit/82464e74338a894dd0453cf0b4a4a85555a8f73a) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `EvmRelayer` in `@effect-blockchain/evm` 0.14.0 separates the estimates from the signature, so that a caller can simulate a transaction before it takes a nonce. `estimateFees` takes `{ signer }` or `{ address }` with `to`, `data` and `value`, and returns the `{ gas, fees }` that `sign` would use: `eth_estimateGas` times the layer's `gasMultiplier`, and the layer's fee strategy. A call the node refuses to estimate fails with an `EvmSimulationError`, as in `sign`. `sign` given `nonce`, `gas` and `fees` sends no request. `fetchNonce` reads the pending transaction count of an address, the nonce `sign` uses when none is given. `fetchConfirmedNonce` reads the transaction count at the last confirmed block, with that block, using the layer's `confirmations`: every nonce below it is used by a transaction that `fetchTransactionStatus` reports as `Confirmed` or `Failed`. The module documents how a replacement is signed.
+  
+  Breaking: a hand-built `EvmRelayer` service (`EvmRelayer.of`, `Layer.succeed`) needs the three new members, `estimateFees`, `fetchNonce` and `fetchConfirmedNonce`. `sign` is unchanged.
+
+- [#178](https://github.com/spiko-tech/effect-blockchain/pull/178) [`26d6395`](https://github.com/spiko-tech/effect-blockchain/commit/26d6395cdfe00b38fc8cb61f291399871b9e6cf1) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Add `EvmSubmission` to `@effect-blockchain/evm` 0.14.0: the `Submission` of `@effect-blockchain/core` 0.6.0 for one signing account, over `EvmRelayer` and `EvmRpc`. `EvmSubmission.make({ signer, network })` returns it, with the schemas `EvmIntent` (`to`, `data`, `value`), `EvmPrepared` (`gas`, `fees`), `EvmAttempt` (`hash`, `signed`, `nonce`, `gas`, `fees`), `EvmObservation`, `EvmFailureReason` and `EvmSubmissionError`. The lane is a `Counter` keyed `evm:<chainId>:<address>`. `sign` given a sequence sends no request. `observe` answers `SequenceTaken` from the confirmed nonce only when no attempt has a receipt on an endpoint that reached the confirmed block. `replace` keeps the nonce and the gas and raises both fees by the higher of `policy.feeMultiplier` and 10%, at least to a new estimate, with `policy.feeCap` bounding `maxFeePerGas` in wei per gas. `fill` signs a transfer of 0 to the zero address, which runs no code, and replaces the last attempt with the fees `replace` would offer from `policy`, failing with `FeeCapReached` as `replace` does. `EvmSubmission.isFinal` is the `isFinal` option of `TransactionWorkflow.make` in `@effect-blockchain/workflow` 0.1.0, and takes a `Submission.Step`: only a simulation error at `prepare` is final.
+
+### Patch Changes
+
+- Updated dependencies [[`851e30c`](https://github.com/spiko-tech/effect-blockchain/commit/851e30ceea9742eea6ed0440f933b5072255a51f), [`41dc470`](https://github.com/spiko-tech/effect-blockchain/commit/41dc47060f9bd2a06b388b4e9ae934db55d31a48)]:
+  - @effect-blockchain/core@0.6.0
+
 ## 0.13.0
 
 ### Minor Changes
