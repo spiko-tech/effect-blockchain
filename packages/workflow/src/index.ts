@@ -7,6 +7,16 @@
 /**
  * @since 0.1.0
  */
+export * as Migrations from "./Migrations.ts"
+
+/**
+ * @since 0.1.0
+ */
+export * as Retention from "./Retention.ts"
+
+/**
+ * @since 0.1.0
+ */
 export * as Sequencer from "./Sequencer.ts"
 
 /**

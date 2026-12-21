@@ -293,6 +293,7 @@ is the idempotency key of the workflow. The design and what was measured on the 
 | `fill`, `broadcast-fill`        | signs and sends the `fill` transaction of a cancelled submission                    |
 | `abandon`, `release`            | gives the sequence back unused, or ends its allocation                              |
 | `hook:<Event>/i`                | delivers the `i`-th event of that tag to the `TransactionHooks`                     |
+| `completed`                     | records the completion time for `Retention`, when its layer is provided             |
 
 A name is used for one step only, since the engine reads a result back by name. `observe/t` is raced against the
 signals, and the winner is stored, so a replay does not race again. The body reads the time only from the results of
@@ -306,8 +307,24 @@ block emits `Reorganized` and is observed again.
 The `Sequencer` allocates what the lane asks for, once per `key`: calling `allocate` again answers the same sequence.
 The workflow passes its execution id as the `key`, so two workflows that share a business key share no allocation.
 `release` ends an allocation, and `abandon` gives back a sequence no transaction can use any more, answering `false`
-when later sequences of a `Counter` lane are allocated, so that the caller fills the gap. `Sequencer.layerMemory` is the
-only layer for now.
+when later sequences of a `Counter` lane are allocated, so that the caller fills the gap.
+
+`Sequencer.layerMemory` is for tests and for one process. `Sequencer.layerSql` keeps one row per allocation in
+`<prefix>_allocations` on PostgreSQL, through the `SqlClient` of the application, and creates its tables when it is
+built (`Migrations` runs them from a deploy step instead). Its rules hold across processes:
+
+| lane      | how one allocation at a time is enforced                                                              |
+| --------- | ----------------------------------------------------------------------------------------------------- |
+| `Counter` | a transaction takes `pg_advisory_xact_lock` on the lane, reads the highest sequence and inserts the row |
+| `Lease`   | a partial unique index allows one `Held` row per lane, and the holder inserts its row to take the lane  |
+
+`floor` is read outside any transaction, so a node that stalls holds no lock and no connection. A `Counter` allocation
+reads it before taking the lock: the sequence is the highest of `floor` and of the last row plus 1, so a stale `floor`
+cannot give a sequence twice. A `Lease` holder reads it after taking the lane, since its `floor` is the sequence the
+previous holder consumed. A process that waits for a `Lease` lane reads the table every `pollInterval`, 1 second by
+default, and at once when the same process frees the lane. A unique index on the sequences of a `Counter` lane backs
+the lock. `Sequencer.prune` deletes the ended allocations older than a time, except the released one with the highest
+sequence of each `Counter` lane, so the next sequence of a lane never decreases.
 
 Two signals reach an execution from outside, with a token derived from the business `key`. They are stored, so they
 can be sent before the execution reads them.
@@ -324,7 +341,9 @@ outcome of what landed first, which can be the original attempt. `Workflow.inter
 runs none of this and leaves the sequence allocated, as `Sequencer.allocations` then shows.
 
 The execution succeeds with an outcome. A failure of the execution is a defect or a bad deploy: the workflow carries
-`Workflow.SuspendOnFailure`, and `workflow.resume` runs the failed activity again.
+`Workflow.SuspendOnFailure`, and `workflow.resume` runs the failed activity again. On `ClusterWorkflowEngine` this
+holds for an activity that fails outside a retry, as `observe` does. A hook whose `hookRetry` schedule ends has its
+last failure in the journal, and `workflow.resume` reads it back: keep the default schedule, which never ends.
 
 | outcome         | meaning                                                                                     |
 | --------------- | ------------------------------------------------------------------------------------------- |
@@ -351,13 +370,33 @@ or `Replaced` is emitted.
 | `observe`            | the activity fails and the execution suspends until `workflow.resume`                          |
 
 `TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
-`idempotencyKey`. A hook that fails is delivered again on the `hookRetry` schedule and the step it guards waits: the
+`idempotencyKey`. A hook that fails or dies is delivered again on the `hookRetry` schedule and the step it guards waits: the
 `Signed` event of an attempt is awaited before its broadcast. A handler answers `"Refuse"` to report a business
 refusal, which cancels the submission on `Prepared` and on `Signed`. `TransactionHooks.layerTransactional` sets
 `ClusterSchema.WithTransaction`, which makes a hook exactly-once in its effect on the database only on
 `ClusterWorkflowEngine` with `SqlMessageStorage`, when the hook writes through the same `SqlClient`. The final event
 (`TransactionHooks.isFinal`) is where an application records the outcome: the engine deduplicates a business `key`
 only as long as it keeps the journal of the execution.
+
+The engine keeps the journal of an execution for ever, and its `MessageRetention` also deletes the journal of
+suspended executions, which then sign again. [`Retention.layer`][retention] deletes the journal of the executions that
+completed longer ago than `after`. The `completed` activity writes one row per execution in `<prefix>_executions`,
+and a cluster `Singleton` reads the rows older than `after` every `interval`: when the engine answers that the
+execution is complete, it deletes the journal with `MessageStorage.clearAddress` and the row in one transaction, then
+calls `Sequencer.prune` for the same time. A suspended, running or interrupted execution keeps its journal.
+
+- After `after`, a second `execute` with the same business `key` starts a new execution, which signs a new
+  transaction. It has the execution id of the deleted one, and its events carry the same `idempotencyKey` values.
+- A runner keeps an idle execution in memory for 10 to 20 seconds (effect 4.2.0, `entityMaxIdleTime` in
+  `cluster/ClusterWorkflowEngine.ts`), and an execution started again from that memory reads results of the deleted
+  one. Count `after` in days.
+
+The production wiring (the engine and its storage, `Sequencer.layerSql`, `Retention.layer` and a transactional hook
+on one `SqlClient`) is the example of the [`Retention`][retention] module. It was run on PostgreSQL 17 with one runner
+(`SingleRunner`), stopped as SIGTERM stops it. Several runners, a runner killed without notice, and other SQL dialects
+were not run.
+
+[retention]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/Retention.ts
 
 [transaction-workflow]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/TransactionWorkflow.ts
 

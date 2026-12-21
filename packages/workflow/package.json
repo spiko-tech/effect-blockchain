@@ -47,6 +47,7 @@
     "@effect-blockchain/core": "workspace:*"
   },
   "devDependencies": {
+    "@effect/sql-pg": "4.2.0",
     "@effect/vitest": "4.2.0",
     "effect": "4.2.0"
   },

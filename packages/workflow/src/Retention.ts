@@ -1,0 +1,299 @@
+/**
+ * Deletes the journal of the executions of a `TransactionWorkflow` that completed longer ago than a configured
+ * duration, and the `Sequencer` rows that ended before. `effect/cluster` keeps the rows of a workflow for ever, and its
+ * `MessageRetention` also deletes the journal of suspended executions, which then sign again. The rules are in
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow).
+ *
+ * @example
+ * ```ts
+ * import type * as Submission from "@effect-blockchain/core/Submission"
+ * import * as Retention from "@effect-blockchain/workflow/Retention"
+ * import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+ * import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+ * import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+ * import * as ClusterWorkflowEngine from "effect/cluster/ClusterWorkflowEngine"
+ * import * as SingleRunner from "effect/cluster/SingleRunner"
+ * import * as Digest from "effect/crypto/Digest"
+ * import * as Effect from "effect/Effect"
+ * import * as Layer from "effect/Layer"
+ * import * as SqlClient from "effect/sql/SqlClient"
+ *
+ * interface Attempt extends Submission.Attempt<string, string> {}
+ *
+ * declare const submission: Submission.Submission<{ readonly to: string }, { readonly fee: bigint }, Attempt, string>
+ * declare const policy: Submission.Policy
+ * // the `SqlClient` of the application on PostgreSQL, as `PgClient.layer` of `@effect/sql-pg` builds it
+ * declare const SqlLive: Layer.Layer<SqlClient.SqlClient>
+ *
+ * const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
+ *
+ * // the engine: one runner, whose journal and shard locks are in the `cluster_*` tables
+ * const EngineLive = ClusterWorkflowEngine.layer.pipe(
+ *   Layer.provideMerge(SingleRunner.layer({ runnerStorage: "sql" })),
+ *   Layer.provide(Digest.layerWebCrypto)
+ * )
+ *
+ * // the sequencer and the retention job, which deletes a journal 30 days after its execution completed
+ * const StorageLive = Retention.layer({ workflows: [transfers], after: "30 days" }).pipe(
+ *   Layer.provideMerge(Sequencer.layerSql()),
+ *   Layer.provideMerge(EngineLive),
+ *   Layer.provideMerge(SqlLive)
+ * )
+ *
+ * // the hook writes through the `SqlClient` of the journal: its row commits with the journal entry of the event
+ * const HooksLive = TransactionHooks.layerTransactional((event) =>
+ *   Effect.gen(function*() {
+ *     const sql = yield* SqlClient.SqlClient
+ *     yield* sql`
+ *       INSERT INTO transfer_events (idempotency_key, transfer, status)
+ *       VALUES (${event.idempotencyKey}, ${event.key}, ${event._tag})
+ *     `
+ *   })
+ * )
+ *
+ * // every runner of the application builds this layer once
+ * const TransfersLive = transfers.layer.pipe(Layer.provide(HooksLive), Layer.provideMerge(StorageLive))
+ * ```
+ *
+ * @since 0.1.0
+ */
+import * as Cause from "effect/Cause"
+import * as Clock from "effect/Clock"
+import * as ClusterSchema from "effect/cluster/ClusterSchema"
+import * as EntityAddress from "effect/cluster/EntityAddress"
+import * as EntityId from "effect/cluster/EntityId"
+import * as EntityType from "effect/cluster/EntityType"
+import * as MessageStorage from "effect/cluster/MessageStorage"
+import * as Sharding from "effect/cluster/Sharding"
+import * as Singleton from "effect/cluster/Singleton"
+import * as Context from "effect/Context"
+import * as Duration from "effect/Duration"
+import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
+import * as SqlClient from "effect/sql/SqlClient"
+import type * as SqlError from "effect/sql/SqlError"
+import type * as Workflow from "effect/workflow/Workflow"
+import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+import * as SqlSchema from "./internal/sqlSchema.ts"
+import * as Sequencer from "./Sequencer.ts"
+
+/**
+ * The options of {@link layer}.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export interface Options {
+  /**
+   * The workflows whose executions are deleted: each value `TransactionWorkflow.make` returned. An execution of a
+   * workflow that is not listed stays in the index and keeps its journal.
+   */
+  readonly workflows: ReadonlyArray<{ readonly workflow: Workflow.Any }>
+  /**
+   * How long a completed execution keeps its journal, and an ended allocation its `Sequencer` row. It is far longer
+   * than the 20 seconds a runner keeps an idle execution in memory: see {@link layer}.
+   */
+  readonly after: Duration.Input
+  /** How often the job runs, 1 hour by default. It also runs when a runner starts. */
+  readonly interval?: Duration.Input | undefined
+  /** How many index rows one query of the job reads, 200 by default. */
+  readonly batchSize?: number | undefined
+  /** The prefix of the table names, `transaction_workflow` by default: the one `Sequencer.layerSql` takes. */
+  readonly prefix?: string | undefined
+  /** Whether the layer creates its tables, `true` by default. With `false`, `Migrations.layer` runs them first. */
+  readonly migrate?: boolean | undefined
+}
+
+/**
+ * What one run of the job did: `executions` journals deleted, `kept` executions left in the index because the engine
+ * does not answer `Complete` for them or their workflow is not listed, and `allocations` rows of the `Sequencer`
+ * deleted.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export interface Swept {
+  readonly executions: number
+  readonly kept: number
+  readonly allocations: number
+}
+
+/**
+ * The index of completed executions and the job that reads it. `TransactionWorkflow` calls `record` from the last
+ * activity of an execution when the service is in the context of its layer, and stores nothing otherwise.
+ *
+ * @since 0.1.0
+ * @category services
+ */
+export class Retention extends Context.Service<Retention, {
+  /**
+   * Stores that the execution `executionId` of `workflow` completed now. A second call moves the completion time
+   * forward.
+   */
+  readonly record: (execution: { readonly workflow: string; readonly executionId: string }) => Effect.Effect<void>
+  /** Runs the job once, now. */
+  readonly sweep: Effect.Effect<Swept>
+}>()("@effect-blockchain/workflow/Retention") {}
+
+// the entity types `ClusterWorkflowEngine` stores an execution under (effect 4.2.0, `cluster/ClusterWorkflowEngine.ts`)
+const workflowEntity = (workflow: Workflow.Any) => `Workflow/${workflow._tag}`
+const clockEntity = "Workflow/-/DurableClock"
+
+const transient = { schedule: Schedule.exponential("100 millis"), times: 5 }
+
+/**
+ * Provides {@link Retention} over PostgreSQL and runs its job on one runner of the cluster at a time, as a
+ * `Singleton` of `effect/cluster`: the job is a loop that keeps no row of its own, where a `ClusterCron` would add
+ * rows to the storage it cleans.
+ *
+ * **Index**
+ *
+ * The engine has no query for completed executions. The last activity of an execution, `completed`, therefore writes
+ * one row in `<prefix>_executions`: the workflow name, the execution id and the completion time. The activity is
+ * journaled like any other, so a process that stops before the row is written writes it when the execution resumes.
+ * An execution that is suspended, running, or ended by `Workflow.interrupt` has no row, and keeps its journal.
+ *
+ * **Job**
+ *
+ * For each row older than `after`, the job asks the engine for the result of the execution. When it is `Complete`,
+ * the job deletes the journal with `MessageStorage.clearAddress` and the index row, in one transaction when the
+ * storage is `SqlMessageStorage` on the same `SqlClient`. Otherwise it leaves both. It then calls `Sequencer.prune`
+ * for the allocations that ended before the same time. A failed run is logged and the next one starts `interval`
+ * later.
+ *
+ * **What the duration bounds**
+ *
+ * - A second `execute` with the same business key joins the first execution while its journal exists, and starts a
+ *   new execution afterwards, which signs a new transaction. An application that needs a longer deduplication stores
+ *   the outcome in its final hook.
+ * - A new execution of a business key has the execution id of the deleted one, and its events carry the same
+ *   `idempotencyKey` values. A hook that stores them deletes them with the same retention.
+ * - A runner keeps the state of an execution in memory for 10 to 20 seconds after its last message (effect 4.2.0,
+ *   `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`). An execution started again from that memory reads
+ *   results of the deleted one, and can end with their outcome. `after` is therefore counted in days.
+ *
+ * The layer is built once per application, and the layer of each workflow is provided with it.
+ *
+ * @since 0.1.0
+ * @category layers
+ */
+export const layer = (options: Options): Layer.Layer<
+  Retention,
+  never,
+  | SqlClient.SqlClient
+  | MessageStorage.MessageStorage
+  | Sharding.Sharding
+  | WorkflowEngine.WorkflowEngine
+  | Sequencer.Sequencer
+> => {
+  const after = Duration.toMillis(Duration.fromInputUnsafe(options.after))
+  const interval = Duration.fromInputUnsafe(options.interval ?? Duration.hours(1))
+  const batchSize = options.batchSize ?? 200
+  const workflows = new Map(options.workflows.map(({ workflow }) => [workflow._tag, workflow]))
+
+  const service = Layer.effect(
+    Retention,
+    Effect.gen(function*() {
+      yield* (options.migrate === false ? SqlSchema.requirePostgres : SqlSchema.migrate(options.prefix))
+      const sql = (yield* SqlClient.SqlClient).withoutTransforms()
+      const storage = yield* MessageStorage.MessageStorage
+      const sharding = yield* Sharding.Sharding
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      const sequencer = yield* Sequencer.Sequencer
+      const table = sql(SqlSchema.tables(options.prefix).executions)
+
+      const address = (entityType: string, workflow: Workflow.Any, executionId: string) => {
+        const entityId = EntityId.make(executionId)
+        return EntityAddress.make({
+          entityType: EntityType.make(entityType),
+          entityId,
+          shardId: sharding.getShardId(entityId, Context.get(workflow.annotations, ClusterSchema.ShardGroup)(entityId))
+        })
+      }
+
+      const record: Retention["Service"]["record"] = ({ executionId, workflow }) =>
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          sql`
+            INSERT INTO ${table} (workflow, execution_id, completed_at) VALUES (${workflow}, ${executionId}, ${now})
+            ON CONFLICT (workflow, execution_id) DO UPDATE SET completed_at = EXCLUDED.completed_at
+          `).pipe(
+            Effect.retry({ ...transient, while: (error: SqlError.SqlError) => error.isRetryable }),
+            Effect.orDie
+          )
+
+      // the engine takes any registered workflow: its typed signature only adds the services of the result schemas
+      const poll = engine.poll as unknown as (
+        workflow: Workflow.Any,
+        executionId: string
+      ) => Effect.Effect<Option.Option<Workflow.Result<unknown, unknown>>>
+
+      // answers whether the journal of the execution was deleted
+      const clear = Effect.fnUntraced(function*(name: string, executionId: string) {
+        const workflow = workflows.get(name)
+        if (workflow === undefined) return false
+        const result = yield* poll(workflow, executionId)
+        if (Option.isNone(result) || result.value._tag !== "Complete") return false
+        yield* sql.withTransaction(Effect.gen(function*() {
+          yield* storage.clearAddress(address(workflowEntity(workflow), workflow, executionId))
+          yield* storage.clearAddress(address(clockEntity, workflow, executionId))
+          yield* sql`DELETE FROM ${table} WHERE workflow = ${name} AND execution_id = ${executionId}`
+        }))
+        return true
+      })
+
+      const sweep: Effect.Effect<Swept> = Effect.gen(function*() {
+        const cutoff = (yield* Clock.currentTimeMillis) - after
+        let executions = 0
+        let kept = 0
+        let last = { completed_at: "-1", workflow: "", execution_id: "" }
+        while (true) {
+          const rows = yield* sql<typeof last>`
+            SELECT workflow, execution_id, CAST(completed_at AS TEXT) AS completed_at FROM ${table}
+            WHERE completed_at < ${cutoff}
+            AND (completed_at, workflow, execution_id) > (${last.completed_at}, ${last.workflow}, ${last.execution_id})
+            ORDER BY completed_at, workflow, execution_id
+            LIMIT ${batchSize}
+          `
+          const next = rows[rows.length - 1]
+          if (next === undefined) break
+          last = next
+          for (const row of rows) {
+            // one execution that cannot be read or deleted must not hold the others
+            const cleared = yield* clear(row.workflow, row.execution_id).pipe(
+              Effect.catchCause((cause) =>
+                Effect.as(
+                  Effect.logWarning("Retention: an execution was kept", cause).pipe(
+                    Effect.annotateLogs({ workflow: row.workflow, executionId: row.execution_id })
+                  ),
+                  false
+                )
+              )
+            )
+            if (cleared) executions += 1
+            else kept += 1
+          }
+        }
+        const allocations = yield* sequencer.prune({ endedBefore: cutoff })
+        return { executions, kept, allocations }
+      }).pipe(Effect.orDie)
+
+      return Retention.of({ record, sweep })
+    })
+  )
+
+  const job = Singleton.make(
+    "@effect-blockchain/workflow/Retention",
+    Effect.flatMap(Retention, (retention) =>
+      retention.sweep.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.logWarning("Retention: a run failed", cause)
+        ),
+        Effect.andThen(Effect.sleep(interval)),
+        Effect.forever
+      ))
+  )
+
+  return Layer.provideMerge(job, service)
+}

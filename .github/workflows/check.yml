@@ -136,3 +136,21 @@ jobs:
         run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts
         env:
           SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
+
+  postgres:
+    name: PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start PostgreSQL
+        run: |
+          # each scenario creates its own database and its runners hold a pool each: the default of 100 connections is short
+          docker run --detach --name postgres --publish 5432:5432 --env POSTGRES_PASSWORD=postgres postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 -c max_connections=300 # postgres:17-alpine
+          timeout 60 bash -c 'until docker exec postgres psql --username postgres --command "SELECT 1"; do sleep 1; done'
+      - name: Test
+        run: pnpm vitest run packages/workflow/test/Sequencer.postgres.test.ts packages/workflow/test/TransactionWorkflow.postgres.test.ts --no-file-parallelism
+        env:
+          WORKFLOW_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres

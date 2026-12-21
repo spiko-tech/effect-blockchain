@@ -1,0 +1,200 @@
+import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+import { describe, expect, it } from "@effect/vitest"
+import * as Context from "effect/Context"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
+import * as Layer from "effect/Layer"
+import * as Scope from "effect/Scope"
+import * as SqlClient from "effect/sql/SqlClient"
+import * as Postgres from "./utils/postgres.ts"
+import * as SequencerSuite from "./utils/sequencerSuite.ts"
+
+const counter = (floor: bigint | Effect.Effect<bigint, string>) => ({
+  _tag: "Counter" as const,
+  key: "evm:1:0xabc",
+  floor: typeof floor === "bigint" ? Effect.succeed(floor) : floor
+})
+
+const lease = (floor: Effect.Effect<bigint>) => ({ _tag: "Lease" as const, key: "stellar:GABC", floor })
+
+// one runner: its own connection pool and its own layer, over the tables of `prefix`
+const runner = (prefix: string) =>
+  Effect.map(
+    Layer.build(
+      Sequencer.layerSql({ prefix, pollInterval: "50 millis" }).pipe(
+        Layer.provideMerge(Postgres.client({ applicationName: prefix }))
+      )
+    ),
+    (context) => ({
+      sequencer: Context.get(context, Sequencer.Sequencer),
+      sql: Context.get(context, SqlClient.SqlClient)
+    })
+  )
+
+describe.skipIf(Postgres.url === "")("Sequencer.layerSql on PostgreSQL", () => {
+  SequencerSuite.suite(() =>
+    Sequencer.layerSql({ prefix: Postgres.prefix("suite"), pollInterval: "50 millis" }).pipe(
+      Layer.provide(Postgres.client()),
+      Layer.orDie
+    )
+  )
+
+  it.live(
+    "gives consecutive sequences to two runners that allocate on one Counter lane at once",
+    () =>
+      Effect.gen(function*() {
+        const prefix = Postgres.prefix("counter")
+        const runners = [yield* runner(prefix), yield* runner(prefix)]
+        const keys = Array.from({ length: 120 }, (_, index) => `key-${index}`)
+        const lane = counter(BigInt(7))
+        const sequences = yield* Effect.forEach(
+          keys,
+          (key, index) => runners[index % 2]!.sequencer.allocate({ lane, key }),
+          { concurrency: "unbounded" }
+        )
+        expect([...sequences].sort((a, b) => Number(a! - b!))).toStrictEqual(
+          keys.map((_, index) => BigInt(7 + index))
+        )
+        // each key reads its own sequence back from the other runner, without reading the floor
+        const again = yield* Effect.forEach(
+          keys,
+          (key, index) => runners[(index + 1) % 2]!.sequencer.allocate({ lane: counter(Effect.fail("unread")), key }),
+          { concurrency: "unbounded" }
+        )
+        expect(again).toStrictEqual(sequences)
+      }).pipe(Effect.scoped),
+    60_000
+  )
+
+  it.live("gives one sequence to one key that two runners allocate at once", () =>
+    Effect.gen(function*() {
+      const prefix = Postgres.prefix("samekey")
+      const runners = [yield* runner(prefix), yield* runner(prefix)]
+      const sequences = yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, index) => runners[index % 2]!),
+        ({ sequencer }) => sequencer.allocate({ lane: counter(BigInt(3)), key: "payment-1" }),
+        { concurrency: "unbounded" }
+      )
+      expect(new Set(sequences)).toStrictEqual(new Set([BigInt(3)]))
+      expect(yield* runners[0]!.sequencer.allocations("evm:1:0xabc")).toHaveLength(1)
+    }).pipe(Effect.scoped), 60_000)
+
+  it.live(
+    "keeps allocating and abandoning on one Counter lane without a gap or a duplicate",
+    () =>
+      Effect.gen(function*() {
+        const prefix = Postgres.prefix("abandon")
+        const runners = [yield* runner(prefix), yield* runner(prefix)]
+        const lane = counter(BigInt(0))
+        // every third key gives its sequence back when it is the last one, and keeps it otherwise
+        const results = yield* Effect.forEach(
+          Array.from({ length: 60 }, (_, index) => index),
+          Effect.fnUntraced(function*(index) {
+            const { sequencer } = runners[index % 2]!
+            const key = `key-${index}`
+            const sequence = yield* sequencer.allocate({ lane, key })
+            const reclaimed = index % 3 === 0 ? yield* sequencer.abandon({ lane, key }) : false
+            return { sequence, reclaimed }
+          }),
+          { concurrency: 12 }
+        )
+        const used = results.filter((result) => !result.reclaimed).map((result) => result.sequence)
+        expect(new Set(used).size).toBe(used.length)
+        // a sequence given back is allocated again, so the sequences in use have no gap
+        const held = (yield* runners[0]!.sequencer.allocations(lane.key)).map((allocation) => allocation.sequence)
+        expect(held).toStrictEqual(used.map((_, index) => BigInt(index)))
+      }).pipe(Effect.scoped),
+    60_000
+  )
+
+  it.live(
+    "gives a Lease lane to one holder among two runners, and each holder reads the floor of the previous one",
+    () =>
+      Effect.gen(function*() {
+        const prefix = Postgres.prefix("lease")
+        const runners = [yield* runner(prefix), yield* runner(prefix)]
+        // the account: its sequence number moves when a holder sends its transaction
+        let account = BigInt(10)
+        let holders = 0
+        let overlaps = 0
+        const lane = lease(Effect.sync(() => account))
+        const sequences = yield* Effect.forEach(
+          Array.from({ length: 16 }, (_, index) => index),
+          Effect.fnUntraced(function*(index) {
+            const { sequencer } = runners[index % 2]!
+            const key = `key-${index}`
+            const sequence = yield* sequencer.allocate({ lane, key })
+            holders += 1
+            if (holders > 1) overlaps += 1
+            yield* Postgres.pause(10)
+            account += BigInt(1)
+            holders -= 1
+            yield* sequencer.release({ lane, key })
+            return sequence
+          }),
+          { concurrency: "unbounded" }
+        )
+        expect(overlaps).toBe(0)
+        expect([...sequences].sort((a, b) => Number(a! - b!))).toStrictEqual(
+          sequences.map((_, index) => BigInt(10 + index))
+        )
+      }).pipe(Effect.scoped),
+    60_000
+  )
+
+  it.live(
+    "allocates on a Counter lane while the floor of another allocation on it stalls",
+    () =>
+      Effect.gen(function*() {
+        const prefix = Postgres.prefix("stall")
+        const { sequencer, sql } = yield* runner(prefix)
+        const stalled = yield* Effect.forkChild(sequencer.allocate({ lane: counter(Effect.never), key: "a" }))
+        yield* Postgres.pause(100)
+        expect(yield* sequencer.allocate({ lane: counter(BigInt(3)), key: "b" })).toBe(BigInt(3))
+        // the stalled read holds no transaction open
+        const open = yield* sql<{ readonly open: string }>`
+        SELECT COUNT(*) AS open FROM pg_stat_activity
+        WHERE state LIKE 'idle in transaction%' AND application_name = ${prefix}
+      `
+        expect(Number(open[0]?.open)).toBe(0)
+        yield* Fiber.interrupt(stalled)
+      }).pipe(Effect.scoped),
+    60_000
+  )
+
+  it.live(
+    "finds an allocation again after the runner stopped, a Lease taken before its floor was read included",
+    () =>
+      Effect.gen(function*() {
+        const prefix = Postgres.prefix("restart")
+        const first = yield* Scope.make()
+        const before = yield* Scope.provide(runner(prefix), first)
+        expect(yield* before.sequencer.allocate({ lane: counter(BigInt(5)), key: "a" })).toBe(BigInt(5))
+        // what a process leaves when it is killed between taking a Lease lane and reading its floor
+        yield* before.sql`
+        INSERT INTO ${before.sql(`${prefix}_allocations`)} (allocation_key, lane_key, lane_tag, sequence, state)
+        VALUES ('l', 'stellar:GABC', 'Lease', NULL, 'Held')
+      `
+        yield* Scope.close(first, Exit.void)
+
+        const after = yield* runner(prefix)
+        expect(yield* after.sequencer.allocate({ lane: counter(BigInt(9)), key: "a" })).toBe(BigInt(5))
+        expect(yield* after.sequencer.allocate({ lane: counter(BigInt(5)), key: "b" })).toBe(BigInt(6))
+        expect(yield* after.sequencer.allocations("stellar:GABC")).toStrictEqual([
+          { lane: "Lease", laneKey: "stellar:GABC", key: "l", sequence: undefined }
+        ])
+        // another key waits for the lane, and the key of the stopped process reads the floor and goes on
+        const other = yield* Effect.forkChild(
+          after.sequencer.allocate({ lane: lease(Effect.succeed(BigInt(13))), key: "m" }),
+          { startImmediately: true }
+        )
+        yield* Postgres.pause(150)
+        expect(other.pollUnsafe()).toBeUndefined()
+        expect(yield* after.sequencer.allocate({ lane: lease(Effect.succeed(BigInt(12))), key: "l" })).toBe(BigInt(12))
+        yield* after.sequencer.release({ lane: lease(Effect.succeed(BigInt(12))), key: "l" })
+        expect(yield* Fiber.join(other)).toBe(BigInt(13))
+      }).pipe(Effect.scoped),
+    60_000
+  )
+})
