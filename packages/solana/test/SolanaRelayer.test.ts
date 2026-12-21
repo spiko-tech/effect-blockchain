@@ -76,10 +76,12 @@ interface Node {
   // the slot the status is answered at, `head` by default
   readonly statusSlot?: number | undefined
   readonly status?: SolanaRpc.SolanaSignatureStatus | undefined
-  // what the endpoint proving an expiry answers: its slot (`statusSlot` by default), the lowest slot of its ledger
-  // (0 by default), the status it knows (`status` by default), or the reason it fails with
+  // what the endpoint proving an expiry answers: its slot (`statusSlot` by default), its finalized slot (its slot by
+  // default), the lowest slot of its ledger (0 by default), the status it knows (`status` by default), or the reason
+  // it fails with
   readonly proof?: {
     readonly slot?: number | undefined
+    readonly finalizedSlot?: number | undefined
     readonly lowestSlot?: number | undefined
     readonly status?: SolanaRpc.SolanaSignatureStatus | undefined
     readonly fails?: JsonRpc.Reason | undefined
@@ -142,6 +144,7 @@ const setup = (initial: Node, options?: Parameters<typeof SolanaRelayer.layer>[0
           const value = proof.status ?? status ?? null
           return Effect.succeed({
             slot: BigInt(proof.slot ?? statusSlot ?? head),
+            finalizedSlot: BigInt(proof.finalizedSlot ?? proof.slot ?? statusSlot ?? head),
             value,
             lowestSlot: value === null ? BigInt(proof.lowestSlot ?? 0) : undefined
           })
@@ -260,6 +263,9 @@ describe("SolanaRelayer", () => {
       expect(yield* guarded({ lowestSlot: 90 })).toStrictEqual(notFound)
       // the endpoint that holds the window is behind the block closing it
       expect(yield* guarded({ lowestSlot: 0, slot: 99 })).toStrictEqual(notFound)
+      // its processed slot is past the closing block, on a fork that may be dropped: only its finalized slot counts
+      expect(yield* guarded({ lowestSlot: 0, slot: 132, finalizedSlot: 99 })).toStrictEqual(notFound)
+      expect(yield* guarded({ lowestSlot: 0, slot: 132, finalizedSlot: 100 })).toStrictEqual(expired)
       // without blockhashSlot the ledger is not read
       expect(yield* statusOf({ head: 100, height: 51, proof: { lowestSlot: 90 } }, undefined, 50)).toStrictEqual(
         expired

@@ -187,6 +187,19 @@ export class SolanaAttemptNotExpired extends Schema.TaggedError<SolanaAttemptNot
 }) {}
 
 /**
+ * `sign` or `replace` read a blockhash that expires no later than an attempt signed before, so it signed nothing:
+ * `lastValidBlockHeight` is the expiry read, and `previous` the highest one of the earlier attempts. The endpoint
+ * answering it is behind the chain, and another read can succeed.
+ *
+ * @since 0.14.0
+ * @category errors
+ */
+export class SolanaStaleBlockhash extends Schema.TaggedError<SolanaStaleBlockhash>()("SolanaStaleBlockhash", {
+  lastValidBlockHeight: Schema.BigInt,
+  previous: Schema.BigInt
+}) {}
+
+/**
  * The errors of the steps of a {@link SolanaSubmission}, by `_tag`.
  *
  * @since 0.14.0
@@ -197,7 +210,8 @@ export const SolanaSubmissionError = Schema.Union([
   SolanaSignerError,
   SolanaRelayer.SolanaSimulationError,
   SolanaRelayer.SolanaBroadcastError,
-  SolanaAttemptNotExpired
+  SolanaAttemptNotExpired,
+  SolanaStaleBlockhash
 ])
 
 /**
@@ -227,14 +241,15 @@ export interface SolanaSubmission extends
 /**
  * Whether `error` proves that `step` can never succeed, for the `isFinal` of a `TransactionWorkflow`.
  *
- * - `prepare`: a `SolanaSimulationError` (the instructions fail) and a `SolanaSignerError` (they do not compile, or
- *   the fee strategy answered a value out of range).
+ * - `prepare`: a `SolanaSimulationError` (the instructions fail) and a `SolanaSignerError` (they do not compile, they
+ *   mark as signer an account that is neither the signer nor a cosigner, or the fee strategy answered a value out of
+ *   range).
  * - `sign`: a {@link SolanaAttemptNotExpired} whose `status` is `Confirmed` or `Failed`, as an earlier attempt is
  *   finalized.
  * - `broadcast` and `observe`: none. A refusal at the preflight depends on the state of the node, and does not prove
  *   that an earlier send of the same bytes reached no leader.
  *
- * A `SolanaRpcError` is never final.
+ * A `SolanaRpcError` and a {@link SolanaStaleBlockhash} are never final.
  *
  * @example
  * ```ts
@@ -261,15 +276,20 @@ export const isFinal = (
   return false
 }
 
+const MAX_COMPUTE_UNIT_PRICE = (BigInt(1) << BigInt(64)) - BigInt(1)
+
 /**
  * Builds the {@link SolanaSubmission} of `signer`, which pays and signs every transaction. `cosigners` are the other
  * accounts the instructions mark as signer.
  *
- * - `prepare` is `SolanaRelayer.estimateFees` from the address of `signer`: no signature and no blockhash.
+ * - `prepare` is `SolanaRelayer.estimateFees` from the address of `signer`: no signature and no blockhash. It first
+ *   fails with a `SolanaSignerError` when an instruction marks as signer an account that is neither `signer` nor one
+ *   of `cosigners`, which `sign` could never sign.
  * - `lane` is `None`: a transaction carries a recent blockhash, and no sequence.
  * - `sign` signs with the compute unit limit of `prepared` and the highest compute unit price of `prepared` and
  *   `previous`. Its only request is `getLatestBlockhash`, plus the status of each `previous` attempt: it fails with a
- *   {@link SolanaAttemptNotExpired} unless every one is `Expired`.
+ *   {@link SolanaAttemptNotExpired} unless every one is `Expired`, and with a {@link SolanaStaleBlockhash} when the
+ *   blockhash read expires no later than one of them.
  * - `broadcast` is `SolanaRelayer.broadcast`.
  * - `observe` reads `SolanaRelayer.fetchTransactionStatus` of every attempt, each with its own
  *   `lastValidBlockHeight` and `blockhashSlot`, and folds them with `Submission.observationOf`. `Expired` needs an
@@ -277,8 +297,9 @@ export const isFinal = (
  *   the header of `SolanaRelayer` for the limits of that proof.
  * - `replace` signs with a new blockhash and the price `Submission.bumpFee` gives from the last attempt, once every
  *   attempt is `Expired`. Before that it fails with `NotReplaceableYet`, and with `FeeCapReached` when that price is
- *   above `policy.feeCap`, in micro-lamports per compute unit. The cap does not bound the base fee of 5000 lamports
- *   per signature, nor the price `prepare` answered.
+ *   above `policy.feeCap`, in micro-lamports per compute unit, or above the highest price a transaction can carry
+ *   (2^64 - 1). The cap does not bound the base fee of 5000 lamports per signature, nor the price `prepare` answered.
+ *   It fails with a {@link SolanaStaleBlockhash} as `sign` does.
  * - There is no `fill`.
  *
  * @since 0.14.0
@@ -289,6 +310,7 @@ export const make = (options: {
   readonly cosigners?: ReadonlyArray<SolanaSigner> | undefined
 }): SolanaSubmission => {
   const { cosigners, signer } = options
+  const signers = new Set<string>([signer.address, ...(cosigners ?? []).map((cosigner) => cosigner.address)])
 
   const statusOf = (attempt: SolanaAttempt) =>
     Effect.flatMap(
@@ -310,7 +332,12 @@ export const make = (options: {
     return undefined
   })
 
-  const signWith = Effect.fnUntraced(function*(intent: SolanaIntent, computeUnitLimit: number, price: bigint) {
+  const signWith = Effect.fnUntraced(function*(
+    intent: SolanaIntent,
+    computeUnitLimit: number,
+    price: bigint,
+    previous: ReadonlyArray<SolanaAttempt>
+  ) {
     const relayer = yield* SolanaRelayer.SolanaRelayer
     const { blockhashSlot, hash, lastValidBlockHeight, signed } = yield* relayer.sign({
       signer,
@@ -321,6 +348,16 @@ export const make = (options: {
     })
     // `sign` reads the blockhash itself here, and answers its slot
     if (blockhashSlot === undefined) return yield* Effect.die("SolanaSubmission: the relayer answered no blockhashSlot")
+    // an endpoint behind the chain answers an old blockhash: one that expires no later than an expired attempt has
+    // expired too, and its transaction could never land
+    for (const attempt of previous) {
+      if (lastValidBlockHeight <= attempt.lastValidBlockHeight) {
+        return yield* new SolanaStaleBlockhash({
+          lastValidBlockHeight,
+          previous: previous.reduce((highest, each) => BigInt_.max(highest, each.lastValidBlockHeight), BigInt(0))
+        })
+      }
+    }
     return { hash, signed, lastValidBlockHeight, blockhashSlot, computeUnitPrice: price }
   })
 
@@ -334,11 +371,20 @@ export const make = (options: {
       observation: SolanaObservation,
       error: SolanaSubmissionError
     },
-    prepare: (intent) =>
-      Effect.flatMap(
-        SolanaRelayer.SolanaRelayer,
-        (relayer) => relayer.estimateFees({ address: signer.address, instructions: intent.instructions })
-      ),
+    prepare: Effect.fnUntraced(function*(intent) {
+      // the simulation verifies no signature: without this check the missing signer would only fail `sign`, forever
+      for (const instruction of intent.instructions) {
+        for (const account of instruction.accounts ?? []) {
+          if (account.signer === true && !signers.has(account.address)) {
+            return yield* new SolanaSignerError({
+              cause: new Error(`SolanaSubmission: no signer was given for ${account.address}`)
+            })
+          }
+        }
+      }
+      const relayer = yield* SolanaRelayer.SolanaRelayer
+      return yield* relayer.estimateFees({ address: signer.address, instructions: intent.instructions })
+    }),
     lane: () => ({ _tag: "None" }),
     sign: Effect.fnUntraced(function*({ intent, prepared, previous }) {
       // two transactions of the same instructions with different blockhashes can both land
@@ -348,7 +394,7 @@ export const make = (options: {
         (highest, attempt) => BigInt_.max(highest, attempt.computeUnitPrice),
         prepared.fees.computeUnitPrice
       )
-      return yield* signWith(intent, prepared.computeUnitLimit, price)
+      return yield* signWith(intent, prepared.computeUnitLimit, price, previous)
     }),
     broadcast: (attempt) =>
       Effect.flatMap(
@@ -369,8 +415,14 @@ export const make = (options: {
       if ((yield* unexpired(attempts)) !== undefined) {
         return yield* new Submission.Unreplaceable({ reason: new Submission.NotReplaceableYet() })
       }
-      const price = yield* Submission.bumpFee(Arr.lastNonEmpty(attempts).computeUnitPrice, policy)
-      return yield* signWith(intent, prepared.computeUnitLimit, price)
+      // `SetComputeUnitPrice` carries a u64: a price above it could never be signed
+      const price = yield* Submission.bumpFee(Arr.lastNonEmpty(attempts).computeUnitPrice, {
+        feeMultiplier: policy.feeMultiplier,
+        feeCap: policy.feeCap === undefined
+          ? MAX_COMPUTE_UNIT_PRICE
+          : BigInt_.min(policy.feeCap, MAX_COMPUTE_UNIT_PRICE)
+      })
+      return yield* signWith(intent, prepared.computeUnitLimit, price, attempts)
     })
   }
 }

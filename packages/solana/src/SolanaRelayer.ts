@@ -28,8 +28,8 @@
  *
  * `Expired` is a proof only on an endpoint that still holds the slots the transaction could land in: a node forgets a
  * transaction that landed once its ledger no longer holds that slot. With `blockhashSlot`, `fetchTransactionStatus`
- * answers `Expired` only when one endpoint both does not know the transaction and holds its own ledger from that slot
- * on (`SolanaRpc.getRetainedSignatureStatus`), and `NotFound` otherwise. Without it, an endpoint whose ledger starts
+ * answers `Expired` only when one endpoint has finalized the block closing the window, does not know the transaction
+ * and holds its own ledger from that slot on (`SolanaRpc.getRetainedSignatureStatus`), and `NotFound` otherwise. Without it, an endpoint whose ledger starts
  * later answers `Expired` for a transaction that landed. Three limits remain: a ledger with a gap, as after a restart
  * from a snapshot, reports the slot it starts at; a node that recorded no transaction history for a slot it holds
  * knows none of its transactions; and one URL in front of several nodes can answer each request from another node.
@@ -667,13 +667,14 @@ export const layer = (options: {
             if (closing === undefined || slot < closing) return { _tag: "NotFound" } as const
             if (blockhashSlot === undefined) return { _tag: "Expired" } as const
             // and only when that node still holds the window: read again, with its lowest slot, on one endpoint. An
-            // endpoint that cannot answer these reads proves nothing
+            // endpoint that cannot answer these reads proves nothing. Its finalized slot must have reached the closing
+            // block: a processed slot can be on a fork that is dropped, where the window is not closed
             const retained = yield* rpc.getRetainedSignatureStatus({ signature: hash }).pipe(
               Effect.catchIf((error) => !JsonRpc.isTransient(error.reason), () => Effect.succeed(undefined))
             )
             if (retained === undefined) return { _tag: "NotFound" } as const
             if (retained.value === null) {
-              return retained.slot >= closing && retained.lowestSlot !== undefined &&
+              return retained.finalizedSlot >= closing && retained.lowestSlot !== undefined &&
                   retained.lowestSlot <= blockhashSlot
                 ? { _tag: "Expired" } as const
                 : { _tag: "NotFound" } as const

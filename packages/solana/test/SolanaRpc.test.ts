@@ -233,23 +233,32 @@ describe("SolanaRpc", () => {
     const unknown = () => ({ result: { context: { slot: 500 }, value: [null] } })
     const { calls, run } = setup({
       // `a` cannot say where its ledger starts: none of its answers is used
-      a: { getSignatureStatuses: unknown, getFirstAvailableBlock: slot(0) },
+      a: { getSlot: slot(470), getSignatureStatuses: unknown, getFirstAvailableBlock: slot(0) },
       // the first available block is the one of a long-term storage, below the node's own ledger
-      b: { getSignatureStatuses: unknown, getFirstAvailableBlock: slot(0), minimumLedgerSlot: slot(320) }
+      b: {
+        getSlot: slot(468),
+        getSignatureStatuses: unknown,
+        getFirstAvailableBlock: slot(0),
+        minimumLedgerSlot: slot(320)
+      }
     })
     return run((rpc) =>
       Effect.gen(function*() {
         expect(yield* rpc.getRetainedSignatureStatus({ signature: SIGNATURE })).toStrictEqual({
           slot: BigInt(500),
+          // the finalized slot of the endpoint that answered, behind its processed slot
+          finalizedSlot: BigInt(468),
           value: null,
           lowestSlot: BigInt(320)
         })
         expect(calls.filter((call) => !call.endsWith("getGenesisHash")).sort()).toStrictEqual([
           "a:getFirstAvailableBlock",
           "a:getSignatureStatuses",
+          "a:getSlot",
           "a:minimumLedgerSlot",
           "b:getFirstAvailableBlock",
           "b:getSignatureStatuses",
+          "b:getSlot",
           "b:minimumLedgerSlot"
         ])
       })
@@ -259,6 +268,7 @@ describe("SolanaRpc", () => {
   it.effect("takes the highest of the first available block and the minimum ledger slot", () => {
     const { run } = setup({
       a: {
+        getSlot: slot(470),
         getSignatureStatuses: () => ({ result: { context: { slot: 500 }, value: [null] } }),
         getFirstAvailableBlock: slot(410),
         minimumLedgerSlot: slot(400)
@@ -275,6 +285,10 @@ describe("SolanaRpc", () => {
     const status = { slot: 90, confirmations: null, err: null, confirmationStatus: "finalized" }
     const { calls, run } = setup({
       a: {
+        getSlot: (params) => {
+          expect(params).toStrictEqual([{ commitment: "finalized" }])
+          return { result: 470 }
+        },
         getSignatureStatuses: (params) => {
           expect(params).toStrictEqual([[SIGNATURE], { searchTransactionHistory: true }])
           return { result: { context: { slot: 500 }, value: [status] } }
@@ -285,10 +299,12 @@ describe("SolanaRpc", () => {
       Effect.gen(function*() {
         expect(yield* rpc.getRetainedSignatureStatus({ signature: SIGNATURE })).toStrictEqual({
           slot: BigInt(500),
+          finalizedSlot: BigInt(470),
           value: { ...status, slot: BigInt(90) },
           lowestSlot: undefined
         })
-        expect(calls).toStrictEqual(["a:getGenesisHash", "a:getSignatureStatuses"])
+        // the finalized slot is read before the status
+        expect(calls).toStrictEqual(["a:getGenesisHash", "a:getSlot", "a:getSignatureStatuses"])
       })
     )
   })

@@ -164,6 +164,20 @@ describe("SolanaSubmission", () => {
         expect(calls).toStrictEqual([["estimateFees", { address: PAYER, instructions: intent.instructions }]])
       }))
 
+    it.effect("fails before the simulation when an instruction needs a signer that was not given", () =>
+      Effect.gen(function*() {
+        const needsCosigner: SolanaSubmission.SolanaIntent = {
+          instructions: [{ programAddress: SYSTEM_PROGRAM_ADDRESS, accounts: [{ address: COSIGNER, signer: true }] }]
+        }
+        const without = setup()
+        const error = yield* Effect.flip(without.run(without.submission.prepare(needsCosigner)))
+        expect(error._tag).toBe("SolanaSignerError")
+        expect(SolanaSubmission.isFinal(error, "prepare")).toBe(true)
+        expect(without.calls).toStrictEqual([])
+        const withCosigner = setup({}, { cosigners: [cosigner] })
+        expect(yield* withCosigner.run(withCosigner.submission.prepare(needsCosigner))).toStrictEqual(prepared)
+      }))
+
     it.effect("fails with the simulation error of instructions that would fail", () =>
       Effect.gen(function*() {
         const { run, submission } = setup({ estimateFees: () => Effect.fail(simulationError) })
@@ -246,6 +260,33 @@ describe("SolanaSubmission", () => {
         expect(error).toBe(rpcError)
         expect(methods()).not.toContain("sign")
       }))
+
+    it.effect.each([[420], [300]] as const)(
+      "signs nothing with a blockhash expiring at %s, no later than a previous attempt",
+      ([lastValidBlockHeight]) =>
+        Effect.gen(function*() {
+          const { run, submission } = setup({
+            statuses: { [HASH_1]: expired, [HASH_2]: expired },
+            sign: () =>
+              Effect.succeed({
+                hash: HASH_3,
+                signed: WIRE,
+                lastValidBlockHeight: BigInt(lastValidBlockHeight),
+                blockhashSlot: BigInt(700)
+              })
+          })
+          const error = yield* Effect.flip(
+            run(submission.sign({ intent, prepared, sequence: undefined, previous: [first, second] }))
+          )
+          expect(error).toStrictEqual(
+            new SolanaSubmission.SolanaStaleBlockhash({
+              lastValidBlockHeight: BigInt(lastValidBlockHeight),
+              previous: BigInt(420)
+            })
+          )
+          expect(SolanaSubmission.isFinal(error, "sign")).toBe(false)
+        })
+    )
 
     it.effect("fails with the error of the relayer", () =>
       Effect.gen(function*() {
@@ -414,6 +455,44 @@ describe("SolanaSubmission", () => {
       }))
   })
 
+  it.effect("replace signs nothing with a blockhash expiring no later than a previous attempt", () =>
+    Effect.gen(function*() {
+      const { run, submission } = setup({
+        statuses: { [HASH_1]: expired, [HASH_2]: expired },
+        sign: () =>
+          Effect.succeed({ hash: HASH_3, signed: WIRE, lastValidBlockHeight: BigInt(420), blockhashSlot: BigInt(700) })
+      })
+      const error = yield* Effect.flip(
+        run(submission.replace({ intent, prepared, attempts: [first, second], policy: yield* policy() }))
+      )
+      expect(error).toStrictEqual(
+        new SolanaSubmission.SolanaStaleBlockhash({ lastValidBlockHeight: BigInt(420), previous: BigInt(420) })
+      )
+    }))
+
+  it.effect("replace reaches the fee cap at the highest price a transaction can carry", () =>
+    Effect.gen(function*() {
+      const max = (BigInt(1) << BigInt(64)) - BigInt(1)
+      const priced = (price: bigint) => ({ ...first, computeUnitPrice: price })
+      const statuses = { [HASH_1]: expired }
+      const above = setup({ statuses })
+      const error = yield* Effect.flip(
+        above.run(above.submission.replace({ intent, prepared, attempts: [priced(max)], policy: yield* policy() }))
+      )
+      expect(error).toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } })
+      expect(above.methods()).not.toContain("sign")
+      const at = setup({ statuses })
+      const signed = yield* at.run(
+        at.submission.replace({
+          intent,
+          prepared,
+          attempts: [priced(max - BigInt(1))],
+          policy: yield* policy({ feeMultiplier: 1 })
+        })
+      )
+      expect(signed.computeUnitPrice).toBe(max)
+    }))
+
   it("isFinal accepts only the errors that prove a step can never succeed", () => {
     const steps = ["prepare", "sequence", "sign", "broadcast", "observe"] as const
     const finalSteps = (error: SolanaSubmission.SolanaSubmissionError) =>
@@ -430,6 +509,9 @@ describe("SolanaSubmission", () => {
     expect(finalSteps(notExpired("Included"))).toStrictEqual([])
     expect(finalSteps(notExpired("NotFound"))).toStrictEqual([])
     expect(finalSteps(notExpired("Pending"))).toStrictEqual([])
+    expect(
+      finalSteps(new SolanaSubmission.SolanaStaleBlockhash({ lastValidBlockHeight: BigInt(1), previous: BigInt(2) }))
+    ).toStrictEqual([])
   })
 
   describe("schemas", () => {
