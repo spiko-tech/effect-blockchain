@@ -157,5 +157,11 @@ describe("Submission", () => {
         expect(error).toBeInstanceOf(Submission.Unreplaceable)
         expect(error.reason._tag).toBe("FeeCapReached")
       }))
+
+    it.effect("fails with FeeCapReached for a multiplier that overflows in hundredths", () =>
+      Effect.gen(function*() {
+        const error = yield* Effect.flip(Submission.bumpFee(BigInt(100), { feeMultiplier: 1e307, feeCap: BigInt(125) }))
+        expect(error.reason._tag).toBe("FeeCapReached")
+      }))
   })
 })

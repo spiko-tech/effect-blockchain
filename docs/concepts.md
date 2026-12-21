@@ -231,9 +231,10 @@ takes no sequence.
 | `Lease`   | Stellar       | the account itself, for one submission at a time, at its next sequence number       |
 | `None`    | Solana        | nothing: a transaction carries a recent blockhash                                   |
 
-`key` names the account on its network, and `floor` reads the next sequence the chain accepts for it. An allocation
-starts from the highest of `floor` and the last sequence allocated plus 1. `fill` exists on a `Counter` lane only: a
-nonce that no transaction uses blocks every later nonce of the account.
+`key` names the account on its network, and `floor` reads the next sequence the chain accepts for it. A `Counter`
+allocation is the highest of `floor` and the last sequence allocated plus 1. A `Lease` allocation is `floor`: the
+account has no other submission in flight, and a submission abandoned before it landed used no sequence. `fill` exists
+on a `Counter` lane only: a nonce that no transaction uses blocks every later nonce of the account.
 
 `observe` answers one observation for all the attempts, built from the status of each with
 [`Submission.observationOf`][submission], and [`Submission.isFinal`][submission] is `true` for the final ones:

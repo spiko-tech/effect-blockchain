@@ -61,8 +61,8 @@ export interface Attempt<Hash, Signed> extends Confirmations.SignedTransaction<H
  * What a sequencer allocates before the first `sign` of a submission, by `_tag`: see the lane table in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission). `key` names the
  * sending account on its network and is the same for every submission of that account. `floor` reads the next
- * sequence the chain accepts for it, so that an allocation starts from the highest of `floor` and the last sequence
- * allocated plus 1.
+ * sequence the chain accepts for it: a `Counter` allocation is the highest of `floor` and the last sequence allocated
+ * plus 1, and a `Lease` allocation is `floor`.
  *
  * @example
  * import type * as Submission from "@effect-blockchain/core/Submission"
@@ -339,7 +339,8 @@ export const bumpFee = (
   fee: bigint,
   policy: Pick<Policy, "feeMultiplier" | "feeCap">
 ): Effect.Effect<bigint, Unreplaceable> => {
-  const percent = BigInt(Math.round(policy.feeMultiplier * 100))
+  // a multiplier near the largest finite number overflows once in hundredths: any such fee is above every cap
+  const percent = BigInt(Math.min(Math.round(policy.feeMultiplier * 100), Number.MAX_SAFE_INTEGER))
   const bumped = BigInt_.max((fee * percent + BigInt(99)) / BigInt(100), fee + BigInt(1))
   return policy.feeCap !== undefined && bumped > policy.feeCap
     ? Effect.fail(new Unreplaceable({ reason: new FeeCapReached() }))

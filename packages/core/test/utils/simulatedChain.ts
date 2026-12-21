@@ -295,10 +295,11 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
       replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
         const last = Arr.lastNonEmpty(attempts)
         const fee = yield* Submission.bumpFee(last.fee, policy)
-        // a `Lease` replacement wraps the last attempt and keeps its expiry, as a Stellar fee bump
-        if (options.lane === "Lease") return yield* sign(intent, last.sequence, fee, last.validUntil)
+        const live = attempts.some((attempt) => statusOf(attempt)._tag !== "Expired")
+        // a `Lease` replacement of a live attempt wraps it and keeps its expiry, as a Stellar fee bump
+        if (options.lane === "Lease" && live) return yield* sign(intent, last.sequence, fee, last.validUntil)
         // without a sequence, two attempts can both land: the earlier ones must have expired
-        if (options.lane === "None" && attempts.some((attempt) => statusOf(attempt)._tag !== "Expired")) {
+        if (options.lane === "None" && live) {
           return yield* new Submission.Unreplaceable({ reason: new Submission.NotReplaceableYet() })
         }
         return yield* sign(intent, last.sequence, fee, expiryOf())

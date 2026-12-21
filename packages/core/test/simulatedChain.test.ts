@@ -266,6 +266,10 @@ describe("simulatedChain", () => {
       yield* chain.mine({ only: [] })
       const attempts = [attempt, bumped] as const
       expect(yield* chain.submission.observe({ intent, attempts, sequence })).toStrictEqual({ _tag: "Expired" })
+      // a replacement of expired attempts gets a new expiry
+      const policy = yield* Submission.makePolicy()
+      const replaced = yield* chain.submission.replace({ intent, prepared, attempts, policy })
+      expect(replaced).toMatchObject({ sequence, validUntil: BigInt(4) })
       // the sequence is still the next one of the account
       const resigned = yield* chain.submission.sign({ intent, prepared, sequence, previous: attempts })
       expect(resigned).toMatchObject({ sequence, validUntil: BigInt(4) })
