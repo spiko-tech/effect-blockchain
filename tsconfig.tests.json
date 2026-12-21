@@ -40,7 +40,9 @@
       "@effect-blockchain/starknet": ["./packages/starknet/src/index.ts"],
       "@effect-blockchain/starknet/*": ["./packages/starknet/src/*.ts"],
       "@effect-blockchain/stellar": ["./packages/stellar/src/index.ts"],
-      "@effect-blockchain/stellar/*": ["./packages/stellar/src/*.ts"]
+      "@effect-blockchain/stellar/*": ["./packages/stellar/src/*.ts"],
+      "@effect-blockchain/workflow": ["./packages/workflow/src/index.ts"],
+      "@effect-blockchain/workflow/*": ["./packages/workflow/src/*.ts"]
     },
     "plugins": [{
       "name": "@effect/language-service",

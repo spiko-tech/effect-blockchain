@@ -366,13 +366,16 @@ export interface Submission<
   R = never
 > {
   /**
-   * The schemas of what a caller stores between two steps. `error` covers `E`: an {@link Unreplaceable} is its own
-   * schema.
+   * The schemas of what a caller stores between two steps. `hash` and `reason` are the ones `observation` is built
+   * from, for a caller that stores the outcome of the submission. `error` covers `E`: an {@link Unreplaceable} is its
+   * own schema.
    */
   readonly schemas: {
     readonly intent: Schema.Codec<Intent, unknown>
     readonly prepared: Schema.Codec<Prepared, unknown>
     readonly attempt: Schema.Codec<A, unknown>
+    readonly hash: Schema.Codec<Hash, unknown>
+    readonly reason: Schema.Codec<Reason, unknown>
     readonly observation: Schema.Codec<Observation<Hash, Reason>, unknown>
     readonly error: Schema.Codec<E, unknown>
   }

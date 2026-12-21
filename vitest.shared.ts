@@ -26,7 +26,8 @@ const config: ViteUserConfig = {
       ...alias("evm"),
       ...alias("solana"),
       ...alias("starknet"),
-      ...alias("stellar")
+      ...alias("stellar"),
+      ...alias("workflow")
     }
   }
 }

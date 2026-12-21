@@ -8,6 +8,7 @@ Effect toolkit for EVM, Starknet, Stellar and Solana.
 | [`@effect-blockchain/starknet`](./packages/starknet) | Starknet, starknet.js                           |
 | [`@effect-blockchain/stellar`](./packages/stellar)   | Stellar, `@stellar/stellar-sdk`                 |
 | [`@effect-blockchain/solana`](./packages/solana)     | Solana, `@solana/kit`                           |
+| [`@effect-blockchain/workflow`](./packages/workflow) | Durable transaction submission, effect/workflow |
 
 ## Installation
 
@@ -210,7 +211,11 @@ const main = program.pipe(
 )
 ```
 
-Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](./docs/concepts.md).
+## Durable submission
+
+[`@effect-blockchain/workflow`](./packages/workflow) runs the submission of one transaction as a durable execution of `effect/workflow`: it stores each hash before its broadcast, replaces or signs again the attempts that do not land, and resumes after a restart without signing twice. It works over the `Submission` interface of `@effect-blockchain/core`, which no chain package implements yet.
+
+Endpoint fallback, the error reasons, the transaction statuses, confirmations and the transaction workflow are described in [Concepts](./docs/concepts.md).
 
 ## License
 

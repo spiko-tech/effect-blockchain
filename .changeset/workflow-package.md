@@ -1,0 +1,5 @@
+---
+"@effect-blockchain/workflow": minor
+---
+
+Add the package `@effect-blockchain/workflow` 0.1.0: one on-chain transaction as a durable execution of `effect/workflow`, over the `Submission` of `@effect-blockchain/core` 0.6.0. `TransactionWorkflow.make({ name, submission, policy })` returns the workflow and the layer of its handler: it prepares, allocates a sequence, signs, awaits the `Signed` hook, broadcasts, observes every attempt, then rebroadcasts, replaces, signs again after an expiry, and ends with an `Outcome` (`Confirmed`, `Failed`, `SequenceTaken`, `Rejected`, `Cancelled` or `Abandoned`). `TransactionWorkflow.cancel` and `TransactionWorkflow.bump` send the `cancel` and `bump/n` signals from the business key. `Sequencer` allocates the sequence of a lane once per submission, with `Sequencer.layerMemory`. `TransactionHooks` delivers each event to the application as an activity, with `layer`, `layerTransactional` and `layerNoop`. The package needs `effect` 4.2.x, as `effect/workflow` is unstable. See https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow.

@@ -1,0 +1,11 @@
+{
+  "$schema": "../../tools/docgen/node_modules/@effect/docgen/schema.json",
+  "srcLink": "https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/",
+  "exclude": [
+    "src/internal/**/*.ts"
+  ],
+  "examplesCompilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true
+  }
+}

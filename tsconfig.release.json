@@ -6,6 +6,7 @@
     { "path": "packages/evm/tsconfig.release.json" },
     { "path": "packages/solana/tsconfig.release.json" },
     { "path": "packages/starknet/tsconfig.release.json" },
-    { "path": "packages/stellar/tsconfig.release.json" }
+    { "path": "packages/stellar/tsconfig.release.json" },
+    { "path": "packages/workflow/tsconfig.release.json" }
   ]
 }
