@@ -7,10 +7,11 @@
  * returns the `gas` and `fees` that `sign` takes, and `sign` given `nonce`, `gas` and `fees` sends no request.
  *
  * To replace a pending transaction, call `sign` with its `nonce` and `gas`, and with `maxFeePerGas` and
- * `maxPriorityFeePerGas` each at least 10% above its own, rounded up, and at least 1 wei above: a node refuses less
- * with `ReplacementUnderpriced` (geth's default `txpool.pricebump`, `core/txpool/legacypool/list.go`). Take the fees
- * of a new `estimateFees` where they are higher. Either transaction can land until one is `Confirmed` or `Failed`, so
- * keep following both hashes.
+ * `maxPriorityFeePerGas` each 10% above its own, rounded up, and at least 1 wei above. That is always enough for geth,
+ * which refuses with `ReplacementUnderpriced` a fee under 110% of the pending one, rounded down, or a fee that does
+ * not rise (its default `txpool.pricebump`, `core/txpool/legacypool/list.go`). Take the fees of a new `estimateFees`
+ * where they are higher. Either transaction can land until one is `Confirmed` or `Failed`, so keep following both
+ * hashes.
  *
  * | status | meaning | final |
  * |---|---|---|
