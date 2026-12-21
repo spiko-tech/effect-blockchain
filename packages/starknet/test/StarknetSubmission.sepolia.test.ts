@@ -31,19 +31,29 @@ const submissionOf = Effect.map(signer, (account) => ({
   intent: selfTransfer(account.address)
 }))
 
-// The sender of a recent `INVOKE`, for the reads that need a deployed account and no key
+// The sender of a recent `INVOKE`, for the reads that need a deployed account and no key. An account deployed after
+// the last block accepted on L1 has no nonce there: such a sender is passed over
 const recentSender = Effect.gen(function*() {
   const rpc = yield* StarknetRpc.StarknetRpc
   const head = yield* rpc.blockNumber
+  const seen = new Set<string>()
   for (let blockNumber = head; blockNumber > head - BigInt(20); blockNumber--) {
     const block = yield* rpc.getBlockWithTxs({ blockNumber })
     for (const transaction of block.transactions) {
       const sender = transaction.type === "INVOKE" ? transaction.raw.sender_address : undefined
-      if (typeof sender === "string") return Schema.decodeSync(StarknetAddress)(sender)
+      if (typeof sender !== "string" || seen.has(sender)) continue
+      seen.add(sender)
+      const address = Schema.decodeSync(StarknetAddress)(sender)
+      const accepted = yield* Effect.result(rpc.getNonce({ address, blockTag: "l1_accepted" }))
+      if (Result.isSuccess(accepted)) return address
     }
   }
-  return yield* Effect.die("no INVOKE in the last 20 blocks")
+  return yield* Effect.die("no INVOKE of an account that exists on L1 in the last 20 blocks")
 })
+
+// A tip above 0, in FRI per unit of L2 gas: the fee strategy of the layer offers none, and the sequencer asks no
+// raise of a tip of 0, so that the rule on the tip would not be exercised
+const TIP = BigInt(1000)
 
 // Parks an attempt in the mempool, to replace it there. The attempt is signed one nonce ahead of the account's: the
 // sequencer takes a nonce up to 200 above the account's and holds the transaction until the nonces before it are used
@@ -54,7 +64,8 @@ const recentSender = Effect.gen(function*() {
 //
 // `release` lands a transaction at the account's nonce, which lets the parked attempt or its replacement in, and
 // succeeds once the account is two nonces further. It also runs when the scenario ends, so that a failure leaves
-// nothing in the mempool.
+// nothing in the mempool. It is registered before the broadcast: a node can take the attempt and lose its answer,
+// and nothing tells a parked transaction from an unknown one by its hash.
 //
 // A node that takes no nonce ahead of the account's, as starknet-devnet 0.7.1, refuses the attempt with
 // `InvalidNonce`: nothing was sent, and the answer is a sentence saying that the scenario was not exercised.
@@ -62,15 +73,8 @@ const parked = Effect.gen(function*() {
   const relayer = yield* StarknetRelayer.StarknetRelayer
   const { account, intent, submission } = yield* submissionOf
   const nonce = yield* relayer.fetchNonce({ address: account.address })
-  const prepared = yield* submission.prepare(intent)
+  const prepared = { ...(yield* submission.prepare(intent)), tip: TIP }
   const first = yield* submission.sign({ intent, prepared, sequence: nonce + BigInt(1), previous: [] })
-  const sent = yield* Effect.result(submission.broadcast(first))
-  if (Result.isFailure(sent)) {
-    const error = sent.failure
-    return error._tag === "StarknetBroadcastError" && error.reason._tag === "InvalidNonce"
-      ? `not exercised: the node holds no transaction ahead of the nonce ${nonce} of the account (InvalidNonce)`
-      : yield* error
-  }
   const release = yield* Effect.cached(
     Effect.gen(function*() {
       const unblocking = yield* submission.sign({ intent, prepared, sequence: nonce, previous: [] })
@@ -81,7 +85,18 @@ const parked = Effect.gen(function*() {
       )
     }).pipe(Effect.timeout(LANDING))
   )
-  yield* Effect.addFinalizer(() => Effect.ignore(release))
+  // only a refusal for the nonce proves that the node holds nothing
+  let refused = false
+  yield* Effect.addFinalizer(() => refused ? Effect.void : Effect.ignore(release))
+  const sent = yield* Effect.result(submission.broadcast(first))
+  if (Result.isFailure(sent)) {
+    const error = sent.failure
+    if (error._tag === "StarknetBroadcastError" && error.reason._tag === "InvalidNonce") {
+      refused = true
+      return `not exercised: the node holds no transaction ahead of the nonce ${nonce} of the account (InvalidNonce)`
+    }
+    return yield* error
+  }
   return { relayer, account, submission, intent, prepared, nonce, first, release }
 })
 
@@ -167,8 +182,15 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
           block_id: "pre_confirmed"
         })
         const refusal = JSON.stringify(validated.error ?? "")
+        // 40 and 41 are `CONTRACT_ERROR` and `TRANSACTION_EXECUTION_ERROR` of the Starknet JSON-RPC spec: the account
+        // contract ran and failed. Anything else, as a rate limit, says nothing of the account
+        const code = typeof validated.error === "object" && validated.error !== null && "code" in validated.error
+          ? validated.error.code
+          : undefined
         const verdict = "result" in validated
           ? "__validate__ and __execute__ take an empty call list"
+          : code !== 40 && code !== 41
+          ? "inconclusive: the endpoint did not run the account contract"
           : /signature|sig/i.test(refusal)
           ? "__validate__ refused the signature of the estimate: only the scenario that sends a filler tells"
           : "__validate__ refuses an empty call list: a filler of this account is refused with ValidationFailure"
@@ -256,12 +278,11 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
         const { account, first, intent, nonce, relayer, release } = waiting
         const { resourceBounds, tip } = first.signed
         const price = resourceBounds.l2Gas.maxPricePerUnit
-        // each one passes the rule on one fee and misses it by one FRI on the other. A tip of 0 needs no raise
+        // each one passes the rule on one fee and misses it by one FRI on the other
+        expect(tip).toBe(TIP)
         const underpriced = [
           { name: "the L2 gas price", tip: lowestReplacement(tip), price: lowestReplacement(price) - BigInt(1) },
-          ...(tip > BigInt(0)
-            ? [{ name: "the tip", tip: lowestReplacement(tip) - BigInt(1), price: lowestReplacement(price) }]
-            : [])
+          { name: "the tip", tip: lowestReplacement(tip) - BigInt(1), price: lowestReplacement(price) }
         ]
         const refusals: Array<string> = []
         const hashes: Array<StarknetTransactionHash> = []

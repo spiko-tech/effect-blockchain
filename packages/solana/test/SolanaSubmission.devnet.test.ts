@@ -277,6 +277,10 @@ describe.skipIf(url === "")("SolanaSubmission on Solana devnet", { concurrent: f
           : `  ${explain(retained.failure)}`,
         provable
           ? `  Expired can be proven for an attempt whose window closes in the ${WINDOW_SLOTS} slots after its blockhash`
+          : Result.isSuccess(retained) && retained.success.lowestSlot !== undefined
+          // a shorter ledger still proves the expiry of an attempt whose blockhash slot it holds
+          ? `  inconclusive: the ledger holds fewer than ${WINDOW_SLOTS} slots, so Expired is proven only for an ` +
+            `attempt whose blockhash was read at the slot ${retained.success.lowestSlot} or later`
           : "  Expired cannot be proven here: the observation of a submission stays NotFound, and nothing is signed again"
       ].join("\n"))
       // a run where no raw request was answered, as under a rate limit, reports nothing
