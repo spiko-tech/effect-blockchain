@@ -206,6 +206,71 @@ These are the defaults of the presets: a custom network sets its own `confirmati
 
 On Solana, the `Confirmed` status means finalized. A block at the `confirmed` commitment is `Included`.
 
+## Submission
+
+[`Submission`][submission] is the shape of the submission of one transaction, in steps that a caller stores one by one:
+stopped after any step, the caller resumes from what it stored and never sends a second transaction. A chain adapter
+builds it over its `<Chain>Relayer`. No chain package ships its adapter yet.
+
+| step        | what it does                                                                                        |
+| ----------- | --------------------------------------------------------------------------------------------------- |
+| `prepare`   | simulates the intent and estimates its gas and fees: an intent that reverts fails here              |
+| `lane`      | names what a sequencer allocates before the first `sign`                                            |
+| `sign`      | signs an attempt at the allocated sequence without sending it, to store before `broadcast`          |
+| `broadcast` | sends an attempt, and is idempotent                                                                 |
+| `observe`   | reads where all the attempts of the submission stand, as one observation                            |
+| `replace`   | signs an attempt with a higher fee, which can only land when none of the earlier ones does          |
+| `fill`      | signs a transaction that only uses an allocated sequence, when its submission is abandoned          |
+
+A lane is what the submissions of one account share. `prepare` runs before the allocation, so an intent that reverts
+takes no sequence.
+
+| lane      | chains        | what a sequencer allocates                                                          |
+| --------- | ------------- | ----------------------------------------------------------------------------------- |
+| `Counter` | EVM, Starknet | the next nonce of the account, so that several submissions are in flight at once    |
+| `Lease`   | Stellar       | the account itself, for one submission at a time, at its next sequence number       |
+| `None`    | Solana        | nothing: a transaction carries a recent blockhash                                   |
+
+`key` names the account on its network, and `floor` reads the next sequence the chain accepts for it. A `Counter`
+allocation is the highest of `floor` and the last sequence allocated plus 1. A `Lease` allocation is `floor`: the
+account has no other submission in flight, and a submission abandoned before it landed used no sequence. `fill` exists
+on a `Counter` lane only: a nonce that no transaction uses blocks every later nonce of the account.
+
+`observe` answers one observation for all the attempts, built from the status of each with
+[`Submission.observationOf`][submission], and [`Submission.isFinal`][submission] is `true` for the final ones:
+
+| observation     | meaning                                                                                  | final |
+| --------------- | ---------------------------------------------------------------------------------------- | ----- |
+| `Pending`       | the node knows an attempt, and none is in a block                                        | no    |
+| `NotFound`      | the node knows no attempt: not propagated yet, dropped, or never sent                    | no    |
+| `Included`      | the attempt `hash` is in `block`, above the last confirmed block                         | no    |
+| `Confirmed`     | the attempt `hash` succeeded in `block`, at or below the last confirmed block            | yes   |
+| `Failed`        | the attempt `hash` failed in `block`, at or below the last confirmed block, for `reason` | yes   |
+| `Expired`       | every attempt is unknown to the node, and past the last block that could hold it         | no    |
+| `SequenceTaken` | at the confirmed `block`, a transaction that is none of the attempts used the sequence   | yes   |
+
+The attempt in a block can be any of them, an older one mined after its replacement included:
+[`Submission.landed`][submission] picks it from `hash`. After `Expired`, no attempt can land any more, so `sign` signs
+a new one at the same sequence, with the expired attempts as `previous`. `Expired` exists on Solana and Stellar, and
+`SequenceTaken` on the `Counter` and `Lease` lanes.
+
+`replace` signs the same nonce with higher fees on a `Counter` lane and wraps the transaction in a fee bump on Stellar.
+On Solana nothing ties two attempts together, so it only signs once every attempt is `Expired`. It fails with an
+`Unreplaceable`, whose `reason` is `FeeCapReached` or `NotReplaceableYet`, and the attempts already signed stay valid.
+
+A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks its options as in
+[Invalid options](#invalid-options) and fails with a `Schema.SchemaError`.
+
+| option             | default    | meaning                                                                          |
+| ------------------ | ---------- | -------------------------------------------------------------------------------- |
+| `rebroadcastAfter` | 30 seconds | how long the attempts may stay `NotFound` before the last one is broadcast again |
+| `replaceAfter`     | 2 minutes  | how long the attempts may stay out of a block before `replace`                   |
+| `feeMultiplier`    | 1.25       | what `replace` multiplies the fee of the last attempt by, at least 1             |
+| `feeCap`           | none       | the highest fee `replace` may offer, in the unit of the chain's attempt fee      |
+| `maxAttempts`      | 5          | the most attempts one submission may sign, an integer of at least 1              |
+
+[submission]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Submission.ts
+
 ## Signers
 
 A `<Chain>Signer` receives the whole transaction and returns its signature. `fromPrivateKey` signs with a key held in

@@ -18,3 +18,8 @@ export * as JsonRpc from "./JsonRpc.ts"
  * @since 0.4.0
  */
 export * as Options from "./Options.ts"
+
+/**
+ * @since 0.6.0
+ */
+export * as Submission from "./Submission.ts"
