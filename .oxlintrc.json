@@ -93,6 +93,18 @@
       }
     },
     {
+      // core and workflow are the same on every chain: a chain package imports them, never the other way round
+      "files": ["packages/core/**", "packages/workflow/**"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", {
+          "patterns": [{
+            "regex": "^@effect-blockchain/(evm|solana|starknet|stellar)(/|$)",
+            "message": "core and workflow import no chain package."
+          }]
+        }]
+      }
+    },
+    {
       "files": ["**/{test,dtslint,examples,scripts}/**"],
       "rules": {
         "effect/no-bigint-literals": "off",

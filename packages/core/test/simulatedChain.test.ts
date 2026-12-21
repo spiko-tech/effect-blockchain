@@ -366,6 +366,8 @@ describe("simulatedChain", () => {
       expect(roundTrip(schemas.attempt, attempt)).toStrictEqual(attempt)
       const observation = { _tag: "Included", hash: attempt.hash, block: BigInt(1) } as const
       expect(roundTrip(schemas.observation, observation)).toStrictEqual(observation)
+      expect(roundTrip(schemas.hash, attempt.hash)).toBe(attempt.hash)
+      expect(roundTrip(schemas.reason, "reverted")).toBe("reverted")
       const error = roundTrip(schemas.error, new SimulatedChain.SimulatedChainError({ reason: "Unavailable" }))
       expect(error).toBeInstanceOf(SimulatedChain.SimulatedChainError)
       expect(error.reason).toBe("Unavailable")

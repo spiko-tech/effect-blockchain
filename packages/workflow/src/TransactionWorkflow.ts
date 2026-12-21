@@ -1,0 +1,782 @@
+/**
+ * One on-chain transaction as a durable execution of `effect/workflow`, over the `Submission` of a chain: it signs,
+ * stores each hash before its broadcast, observes every attempt, replaces or signs again the ones that do not land,
+ * and ends with an {@link Outcome}. The steps and the rules of a `Submission` are in
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow).
+ *
+ * @example
+ * ```ts
+ * import type * as Submission from "@effect-blockchain/core/Submission"
+ * import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+ * import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+ * import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+ * import * as Effect from "effect/Effect"
+ * import * as Layer from "effect/Layer"
+ * import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+ *
+ * interface Transfer {
+ *   readonly to: string
+ *   readonly amount: bigint
+ * }
+ * interface Attempt extends Submission.Attempt<string, string> {}
+ *
+ * // a chain adapter provides the submission, and `Submission.makePolicy` the policy
+ * declare const submission: Submission.Submission<Transfer, { readonly fee: bigint }, Attempt, string>
+ * declare const policy: Submission.Policy
+ *
+ * const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
+ *
+ * // succeeds with the outcome once the transaction is final
+ * const send = transfers.workflow.execute({ key: "payment-42", intent: { to: "0xabc", amount: BigInt(1) } })
+ *
+ * // from anywhere that has the engine: stop the submission, or replace attempt 1 now
+ * const stop = TransactionWorkflow.cancel(transfers, { key: "payment-42" })
+ * const hurry = TransactionWorkflow.bump(transfers, { key: "payment-42", attempt: 1 })
+ *
+ * // production replaces the engine with `ClusterWorkflowEngine.layer` over SQL storage
+ * const TransfersLive = transfers.layer.pipe(
+ *   Layer.provideMerge(WorkflowEngine.layerMemory),
+ *   Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop])
+ * )
+ *
+ * const main = send.pipe(Effect.provide(TransfersLive))
+ * ```
+ *
+ * @since 0.1.0
+ */
+import * as Submission from "@effect-blockchain/core/Submission"
+import * as Arr from "effect/Array"
+import * as Clock from "effect/Clock"
+import * as ClusterSchema from "effect/cluster/ClusterSchema"
+import * as Context from "effect/Context"
+import * as Duration from "effect/Duration"
+import * as Effect from "effect/Effect"
+import * as Equal from "effect/Equal"
+import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
+import * as Activity from "effect/workflow/Activity"
+import * as DurableDeferred from "effect/workflow/DurableDeferred"
+import * as Workflow from "effect/workflow/Workflow"
+import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+import * as Sequencer from "./Sequencer.ts"
+import * as TransactionHooks from "./TransactionHooks.ts"
+
+/**
+ * The chain steps whose error `isFinal` is asked about. `replace` and `fill` sign, and count as `sign`.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export type Step = "prepare" | "sequence" | "sign" | "broadcast" | "observe"
+
+/**
+ * How an execution ended, by `_tag`. `attempts` holds every attempt signed for the intent, in order.
+ *
+ * - `Confirmed`: the attempt `hash` succeeded in `block`. It can be any of `attempts`, an older one mined after its
+ *   replacement or after a cancel included.
+ * - `Failed`: the attempt `hash` failed in `block` for `reason`.
+ * - `SequenceTaken`: at the confirmed `block`, a transaction that is none of the attempts used the sequence.
+ * - `Rejected`: `prepare` failed with `error`. Nothing was signed and no sequence was taken.
+ * - `Cancelled`: the `cancel` signal, or a hook's refusal, stopped the submission and no attempt landed. `sequence`
+ *   tells what became of its sequence, and `filler` is the `fill` transaction when one was signed.
+ * - `Abandoned`: the submission stopped for `cause` and no attempt landed.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export type Outcome<A, Hash, Reason = unknown, E = never> =
+  | { readonly _tag: "Confirmed"; readonly hash: Hash; readonly block: bigint; readonly attempts: ReadonlyArray<A> }
+  | {
+    readonly _tag: "Failed"
+    readonly hash: Hash
+    readonly block: bigint
+    readonly reason: Reason
+    readonly attempts: ReadonlyArray<A>
+  }
+  | { readonly _tag: "SequenceTaken"; readonly block: bigint; readonly attempts: ReadonlyArray<A> }
+  | { readonly _tag: "Rejected"; readonly error: E }
+  | {
+    readonly _tag: "Cancelled"
+    readonly attempts: ReadonlyArray<A>
+    readonly sequence: TransactionHooks.SequenceDisposition
+    readonly filler: A | undefined
+  }
+  | {
+    readonly _tag: "Abandoned"
+    readonly cause: TransactionHooks.AbandonCause<E>
+    readonly attempts: ReadonlyArray<A>
+    readonly sequence: TransactionHooks.SequenceDisposition
+    readonly filler: A | undefined
+  }
+
+const SequenceDisposition = Schema.Literals(["None", "Released", "Filled", "Taken", "Gap"])
+
+/**
+ * The schema of an {@link Outcome} over the schemas of a `Submission`: the success schema of the workflow.
+ *
+ * @since 0.1.0
+ * @category schemas
+ */
+export const Outcome = <A, Hash, Reason, E>(schemas: {
+  readonly attempt: Schema.Codec<A, unknown>
+  readonly hash: Schema.Codec<Hash, unknown>
+  readonly reason: Schema.Codec<Reason, unknown>
+  readonly error: Schema.Codec<E, unknown>
+}): Schema.Codec<Outcome<A, Hash, Reason, E>, unknown> => {
+  const attempts = Schema.Array(schemas.attempt)
+  const ended = { attempts, sequence: SequenceDisposition, filler: Schema.UndefinedOr(schemas.attempt) }
+  return Schema.Union([
+    Schema.TaggedStruct("Confirmed", { hash: schemas.hash, block: Schema.BigInt, attempts }),
+    Schema.TaggedStruct("Failed", { hash: schemas.hash, block: Schema.BigInt, reason: schemas.reason, attempts }),
+    Schema.TaggedStruct("SequenceTaken", { block: Schema.BigInt, attempts }),
+    Schema.TaggedStruct("Rejected", { error: schemas.error }),
+    Schema.TaggedStruct("Cancelled", ended),
+    Schema.TaggedStruct("Abandoned", {
+      ...ended,
+      cause: Schema.Union([
+        Schema.TaggedStruct("Expired", {}),
+        Schema.TaggedStruct("StepFailed", {
+          step: Schema.Literals(["sequence", "sign", "broadcast"]),
+          error: schemas.error
+        })
+      ])
+    })
+  ])
+}
+
+/**
+ * The options of {@link make}.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export interface Options<
+  Name extends string,
+  Intent,
+  Prepared,
+  A extends Submission.Attempt<Hash, unknown>,
+  Hash,
+  Reason,
+  E,
+  R
+> {
+  /**
+   * The tag of the workflow, which names its executions in the engine's storage. It never changes while executions
+   * are in flight: a breaking change of a `Submission` schema ships under a new name.
+   */
+  readonly name: Name
+  readonly submission: Submission.Submission<Intent, Prepared, A, Hash, Reason, E, R>
+  readonly policy: Submission.Policy
+  /** How often `observe` is read while nothing changes, 2 seconds by default. */
+  readonly pollInterval?: Duration.Input | undefined
+  /**
+   * The schedule a failed chain step is retried on, inside its activity. By default the delay doubles from 1 second
+   * up to 30 seconds and the step is retried for ever.
+   */
+  readonly retry?: Schedule.Schedule<unknown> | undefined
+  /**
+   * The schedule a failed hook is delivered again on, with `Activity.retry`. By default the delay doubles from 1
+   * second up to 1 minute, for ever. When the schedule ends, the execution fails and stays suspended.
+   */
+  readonly hookRetry?: Schedule.Schedule<unknown> | undefined
+  /**
+   * Whether `error` proves that `step` can never succeed, which ends its retries at once. For `broadcast` it must
+   * also prove that no node took the transaction. By default every error of `prepare` is final and no other is.
+   */
+  readonly isFinal?: ((error: E, step: Step) => boolean) | undefined
+}
+
+/**
+ * The payload of an execution: the business `key`, which is its idempotency key, and the `intent` to send. A second
+ * execution with the same `key` joins the first one and its `intent` is ignored.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export interface Payload<Intent> {
+  readonly key: string
+  readonly intent: Intent
+}
+
+/**
+ * What {@link make} returns.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export interface TransactionWorkflow<
+  Name extends string,
+  Intent,
+  A extends Submission.Attempt<Hash, unknown>,
+  Hash,
+  Reason,
+  E,
+  R
+> {
+  /**
+   * The workflow: `workflow.execute({ key, intent })` succeeds with the {@link Outcome}, and with
+   * `{ discard: true }` it returns the execution id at once. It carries `Workflow.SuspendOnFailure`, so a failure,
+   * which is a defect or a bad deploy, suspends the execution until `workflow.resume`.
+   */
+  readonly workflow: Workflow.Workflow<
+    Name,
+    Schema.Struct<{ readonly key: Schema.String; readonly intent: Schema.Codec<Intent, unknown> }>,
+    Schema.Codec<Outcome<A, Hash, Reason, E>, unknown>,
+    Schema.Never
+  >
+  /** Registers the handler of the workflow in the engine. */
+  readonly layer: Layer.Layer<
+    never,
+    never,
+    WorkflowEngine.WorkflowEngine | Sequencer.Sequencer | TransactionHooks.TransactionHooks | R
+  >
+  /** The execution id of the business `key`, the same as `workflow.executionId` gives for its payload. */
+  readonly executionId: (key: string) => Effect.Effect<string>
+  /** Whether `event` comes from this workflow, which gives it the chain's types. */
+  readonly isEvent: (
+    event: TransactionHooks.TransactionEvent
+  ) => event is TransactionHooks.TransactionEvent<A, Hash, Reason, E>
+}
+
+/**
+ * What the signals need of a {@link TransactionWorkflow}: its workflow and the execution id of a business key.
+ *
+ * @since 0.1.0
+ * @category models
+ */
+export interface Signalled {
+  readonly workflow: Workflow.Any
+  readonly executionId: (key: string) => Effect.Effect<string>
+}
+
+const CancelSignal = DurableDeferred.make("cancel")
+
+const bumpSignal = (attempt: number) => DurableDeferred.make(`bump/${attempt}`)
+
+const signal = (
+  self: Signalled,
+  key: string,
+  deferred: DurableDeferred.DurableDeferred<Schema.Void>
+): Effect.Effect<void, never, WorkflowEngine.WorkflowEngine> =>
+  Effect.flatMap(self.executionId(key), (executionId) =>
+    DurableDeferred.succeed(deferred, {
+      token: DurableDeferred.tokenFromExecutionId(deferred, { workflow: self.workflow, executionId }),
+      value: undefined
+    }))
+
+/**
+ * Sends the `cancel` signal to the execution of `key`. The signal is stored: it can be sent before the execution
+ * starts, and a second one changes nothing.
+ *
+ * Before any broadcast, the execution stops and gives its sequence back, or fills it when later sequences of its
+ * `Counter` lane are allocated. After a broadcast, the attempts can still land: the execution stops replacing them,
+ * sends the `fill` transaction when the lane is a `Counter` and the chain has `fill`, keeps observing, and ends with
+ * `Cancelled` or with the outcome of the attempt that landed first.
+ *
+ * @since 0.1.0
+ * @category signals
+ */
+export const cancel = (
+  self: Signalled,
+  options: { readonly key: string }
+): Effect.Effect<void, never, WorkflowEngine.WorkflowEngine> => signal(self, options.key, CancelSignal)
+
+/**
+ * Sends the `bump/<attempt>` signal to the execution of `key`: it replaces the attempt number `attempt` now, without
+ * waiting for `replaceAfter`, when that attempt is the current one and the policy still allows a replacement.
+ * `attempt` is the `attempt` of the last event the hooks received. The signal is stored and can be sent early.
+ *
+ * @since 0.1.0
+ * @category signals
+ */
+export const bump = (
+  self: Signalled,
+  options: { readonly key: string; readonly attempt: number }
+): Effect.Effect<void, never, WorkflowEngine.WorkflowEngine> => signal(self, options.key, bumpSignal(options.attempt))
+
+type StepResult<T, E> =
+  | { readonly _tag: "Done"; readonly value: T; readonly at: number }
+  | { readonly _tag: "StepFailed"; readonly error: E; readonly at: number }
+
+const sameObservation = (a: Submission.Observation<unknown>, b: Submission.Observation<unknown>): boolean =>
+  a._tag === b._tag &&
+  ("hash" in a && "hash" in b ? Equal.equals(a.hash, b.hash) : true) &&
+  ("block" in a && "block" in b ? a.block === b.block : true)
+
+const defaultRetry = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])
+
+const defaultHookRetry = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("1 minute")])
+
+type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase> : never
+
+/**
+ * Builds the workflow that submits one transaction over `submission`, and the layer of its handler. The layer needs
+ * a `Sequencer`, a `TransactionHooks`, the requirements of `submission` and a `WorkflowEngine`.
+ *
+ * **Steps**
+ *
+ * `prepare`, hook `Prepared`, `sequence`, then for each attempt `sign/n`, hook `Signed`, `broadcast/n` and hook
+ * `Broadcast`. The execution then repeats `observe/t`, raced with the `cancel` and `bump/n` signals, and decides:
+ *
+ * - a final observation ends the execution;
+ * - `NotFound` for `rebroadcastAfter` sends the last attempt again (`rebroadcast/r`);
+ * - no inclusion for `replaceAfter`, or a `bump`, calls `replace` (`replace/r`). `NotReplaceableYet` waits another
+ *   `replaceAfter`. `FeeCapReached` and `maxAttempts` emit `Stuck`: the attempts stay observed and are no longer
+ *   replaced;
+ * - `Expired` signs again with the expired attempts as `previous`, or ends with `Abandoned` at `maxAttempts`;
+ * - an attempt that leaves its block emits `Reorganized` and is observed again.
+ *
+ * **Errors of the chain**
+ *
+ * Each chain step retries its error on `retry` inside its activity, until `isFinal` accepts the error or the
+ * schedule ends. The last error is then handled per step:
+ *
+ * - `prepare`: the execution ends with `Rejected`;
+ * - `sequence` (the `floor` of the lane) and `sign`: it ends with `Abandoned` after giving its sequence back;
+ * - `broadcast`: an error that `isFinal` accepts, while no attempt is in flight, ends with `Abandoned`. Any other is
+ *   ignored: the node may hold the transaction, so the attempt is observed and broadcast again later;
+ * - `replace` and `fill`: nothing is signed and the attempts stay observed;
+ * - `observe`: the activity fails and the execution suspends until `workflow.resume`, as the state of the
+ *   transaction is unknown.
+ *
+ * **Persisted contract**
+ *
+ * Activity names and the schemas of `submission` are stored by the engine. The signed bytes of each attempt are
+ * stored in clear in the result of `sign/n`.
+ *
+ * @since 0.1.0
+ * @category constructors
+ */
+export const make = <
+  const Name extends string,
+  Intent,
+  Prepared,
+  A extends Submission.Attempt<Hash, unknown>,
+  Hash,
+  Reason = unknown,
+  E = never,
+  R = never
+>(
+  options: Options<Name, Intent, Prepared, A, Hash, Reason, E, R>
+): TransactionWorkflow<Name, Intent, A, Hash, Reason, E, R> => {
+  const { name, policy, submission } = options
+  const { schemas } = submission
+  const pollInterval = Duration.fromInputUnsafe(options.pollInterval ?? Duration.seconds(2))
+  const retry = options.retry ?? defaultRetry
+  const hookRetry = options.hookRetry ?? defaultHookRetry
+  const isFinal = options.isFinal ?? ((_: E, step: Step) => step === "prepare")
+  const rebroadcastAfter = Duration.toMillis(policy.rebroadcastAfter)
+  const replaceAfter = Duration.toMillis(policy.replaceAfter)
+
+  type Observation = Submission.Observation<Hash, Reason>
+  type Result = Outcome<A, Hash, Reason, E>
+  type Event = EventBody<TransactionHooks.TransactionEvent<A, Hash, Reason, E>>
+  type Running = R | WorkflowEngine.WorkflowEngine | WorkflowEngine.WorkflowInstance
+
+  const workflow = Workflow.make(name, {
+    payload: { key: Schema.String, intent: schemas.intent },
+    idempotencyKey: (payload) => payload.key,
+    success: Outcome(schemas),
+    annotations: Context.make(Workflow.SuspendOnFailure, true)
+  })
+
+  // the execution id only reads the tag and the key: a workflow of the same tag gives it without an intent
+  const keyed = Workflow.make(name, { payload: { key: Schema.String }, idempotencyKey: (payload) => payload.key })
+
+  const stepResult = <T>(value: Schema.Codec<T, unknown>): Schema.Codec<StepResult<T, E>, unknown> =>
+    Schema.Union([
+      Schema.TaggedStruct("Done", { value, at: Schema.Number }),
+      Schema.TaggedStruct("StepFailed", { error: schemas.error, at: Schema.Number })
+    ])
+
+  const stamp = <T extends object>(result: T) => Effect.map(Clock.currentTimeMillis, (at) => ({ ...result, at }))
+
+  // one chain step as an activity that never fails: its retries stay in memory and its last error is a value
+  const step = <T, R2>(name: string, kind: Step, success: Schema.Codec<T, unknown>, effect: Effect.Effect<T, E, R2>) =>
+    Activity.make({
+      name,
+      success: stepResult(success),
+      execute: effect.pipe(
+        Effect.retry({ schedule: retry, while: (error) => !isFinal(error, kind) }),
+        Effect.match({
+          onSuccess: (value) => ({ _tag: "Done" as const, value }),
+          onFailure: (error) => ({ _tag: "StepFailed" as const, error })
+        }),
+        Effect.flatMap(stamp)
+      )
+    })
+
+  const Replaced = Schema.Union([
+    stepResult(schemas.attempt),
+    Schema.TaggedStruct("Unreplaceable", {
+      reason: Schema.Literals(["FeeCapReached", "NotReplaceableYet"]),
+      at: Schema.Number
+    })
+  ])
+
+  const Observed = Schema.TaggedStruct("Observed", { observation: schemas.observation, at: Schema.Number })
+
+  const Waited = Schema.Union([Observed, Schema.TaggedStruct("Cancel", {}), Schema.TaggedStruct("Bump", {})])
+
+  const cancelArm = Effect.as(DurableDeferred.await(CancelSignal), { _tag: "Cancel" as const })
+
+  const execute = Effect.fnUntraced(function*({ intent, key }: Payload<Intent>) {
+    const sequencer = yield* Sequencer.Sequencer
+    const hooks = yield* TransactionHooks.TransactionHooks
+    const lane = submission.lane(intent)
+    const fill = lane._tag === "Counter" ? submission.fill : undefined
+
+    const attempts: Array<A> = []
+    let filler: A | undefined
+    // an attempt a hook refused: it is signed, and never sent
+    let withheld: A | undefined
+    let sequence: bigint | undefined
+    let ending: { readonly _tag: "Cancelled" } | Extract<Result, { _tag: "Abandoned" }>["cause"] | undefined
+    let replacing = true
+    // the attempt number whose `bump` signal was read
+    let bumped = 0
+    let observation: Observation = { _tag: "NotFound" }
+    let notFoundSince = 0
+    let unincludedSince = 0
+
+    // every name is used once per execution: a second use would silently read the first result back (effect 4.2.0,
+    // `workflow/WorkflowEngine.ts`, `activityExecute`)
+    const counters = new Map<string, number>()
+    const numbered = (prefix: string) => {
+      const count = (counters.get(prefix) ?? 0) + 1
+      counters.set(prefix, count)
+      return `${prefix}/${count}`
+    }
+
+    const emit = (event: Event) => {
+      const hook = numbered(`hook:${event._tag}`)
+      const attempt = attempts.length
+      const activity = Activity.make({
+        name: hook,
+        success: TransactionHooks.HookDecision,
+        error: TransactionHooks.HookError,
+        execute: Effect.flatMap(
+          Activity.idempotencyKey(hook),
+          (idempotencyKey) => hooks.handle({ ...event, workflow: name, key, attempt, idempotencyKey })
+        )
+      })
+      return (hooks.transactional ? activity.annotate(ClusterSchema.WithTransaction, true) : activity).pipe(
+        Activity.retry({ schedule: hookRetry }),
+        Effect.orDie
+      )
+    }
+
+    const end = (cause: NonNullable<typeof ending>) => {
+      ending = cause
+      replacing = false
+    }
+
+    const ended = Effect.fnUntraced(function*(disposition: TransactionHooks.SequenceDisposition) {
+      const cause = ending ?? { _tag: "Cancelled" as const }
+      if (cause._tag === "Cancelled") {
+        yield* emit({ _tag: "Cancelled", sequence: disposition })
+        return { _tag: "Cancelled", attempts, sequence: disposition, filler } satisfies Result
+      }
+      yield* emit({ _tag: "Abandoned", cause, sequence: disposition })
+      return { _tag: "Abandoned", cause, attempts, sequence: disposition, filler } satisfies Result
+    })
+
+    const preparing = yield* step("prepare", "prepare", schemas.prepared, submission.prepare(intent))
+    if (preparing._tag === "StepFailed") {
+      yield* emit({ _tag: "Rejected", error: preparing.error })
+      return { _tag: "Rejected", error: preparing.error } satisfies Result
+    }
+    const prepared = preparing.value
+    if ((yield* emit({ _tag: "Prepared" })) === "Refuse") {
+      end({ _tag: "Cancelled" })
+      return yield* ended("None")
+    }
+
+    const release = Activity.make({ name: "release", execute: sequencer.release({ lane, key }) })
+
+    const broadcast = (name: string, attempt: A) =>
+      step(name, "broadcast", Schema.Null, Effect.as(submission.broadcast(attempt), null))
+
+    // signs and sends the transaction that only uses the sequence, and answers whether it was signed
+    const startFiller = Effect.fnUntraced(function*() {
+      if (fill === undefined || sequence === undefined || filler !== undefined) return false
+      const signed = yield* step("fill", "sign", schemas.attempt, fill({ intent, sequence, attempts }))
+      if (signed._tag === "StepFailed") return false
+      filler = signed.value
+      yield* emit({ _tag: "Signed", signed: signed.value, filler: true })
+      const sent = yield* broadcast("broadcast-fill", signed.value)
+      notFoundSince = sent.at
+      return true
+    })
+
+    // Ends the allocation when no attempt can land any more. `Filling` means a filler now uses the sequence and is
+    // observed like an attempt.
+    const giveUp = Effect.fnUntraced(function*() {
+      if (lane._tag === "None") return "None" as const
+      const reclaimed = yield* Activity.make({
+        name: "abandon",
+        success: Schema.Boolean,
+        execute: sequencer.abandon({ lane, key })
+      })
+      if (reclaimed) return "Released" as const
+      if (yield* startFiller()) return "Filling" as const
+      yield* release
+      return "Gap" as const
+    })
+
+    const conclude = Effect.fnUntraced(function*(final: Observation) {
+      if (lane._tag !== "None") yield* release
+      if (final._tag === "SequenceTaken") {
+        if (ending !== undefined) return yield* ended("Taken")
+        yield* emit(final)
+        return { ...final, attempts } satisfies Result
+      }
+      if (
+        (final._tag === "Confirmed" || final._tag === "Failed") && Option.isSome(Submission.landed(final, attempts))
+      ) {
+        yield* emit(final)
+        return { ...final, attempts } satisfies Result
+      }
+      return yield* ended("Filled")
+    })
+
+    const cancelRequested = () =>
+      Activity.make({
+        name: numbered("cancel-check"),
+        success: Schema.Boolean,
+        execute: Effect.flatMap(
+          WorkflowEngine.WorkflowEngine,
+          (engine) => Effect.map(engine.deferredResult(CancelSignal), Option.isSome)
+        )
+      })
+
+    // Signs an attempt while none is in flight and sends it. It answers the outcome when the submission ended
+    // instead, and `undefined` when the attempt is to be observed.
+    const signAndBroadcast: () => Effect.Effect<Result | undefined, never, Running> = Effect.fnUntraced(function*() {
+      const number = attempts.length + 1
+      const signed = yield* step(
+        `sign/${number}`,
+        "sign",
+        schemas.attempt,
+        submission.sign({ intent, prepared, sequence, previous: [...attempts] })
+      )
+      if (signed._tag === "StepFailed") {
+        end({ _tag: "StepFailed", step: "sign", error: signed.error })
+        return yield* unsent()
+      }
+      attempts.push(signed.value)
+      const decision = yield* emit({ _tag: "Signed", signed: signed.value, filler: false })
+      if (decision === "Refuse" || (yield* cancelRequested())) {
+        end({ _tag: "Cancelled" })
+        return yield* unsent()
+      }
+      const sent = yield* broadcast(`broadcast/${number}`, signed.value)
+      if (sent._tag === "StepFailed" && isFinal(sent.error, "broadcast")) {
+        end({ _tag: "StepFailed", step: "broadcast", error: sent.error })
+        return yield* unsent()
+      }
+      observation = { _tag: "NotFound" }
+      notFoundSince = sent.at
+      unincludedSince = sent.at
+      if (sent._tag === "Done") yield* emit({ _tag: "Broadcast", hash: signed.value.hash })
+      return undefined
+    })
+
+    // stops after `cancel` while an attempt can still land: only a filler can make the end certain
+    const cancelInFlight = Effect.fnUntraced(function*() {
+      end({ _tag: "Cancelled" })
+      yield* startFiller()
+    })
+
+    const replace = Effect.fnUntraced(function*(current: Arr.NonEmptyReadonlyArray<A>) {
+      if (attempts.length >= policy.maxAttempts) {
+        replacing = false
+        yield* emit({ _tag: "Stuck", reason: "MaxAttempts" })
+        return
+      }
+      const result = yield* Activity.make({
+        name: numbered("replace"),
+        success: Replaced,
+        execute: submission.replace({ intent, prepared, attempts: current, policy }).pipe(
+          Effect.map((value) => ({ _tag: "Done" as const, value })),
+          Effect.catch((error) =>
+            error instanceof Submission.Unreplaceable
+              ? Effect.succeed({ _tag: "Unreplaceable" as const, reason: error.reason._tag })
+              : Effect.fail(error as E)
+          ),
+          Effect.retry({ schedule: retry, while: (error) => !isFinal(error, "sign") }),
+          Effect.catch((error) => Effect.succeed({ _tag: "StepFailed" as const, error })),
+          Effect.flatMap(stamp)
+        )
+      })
+      if (result._tag === "Unreplaceable" && result.reason === "FeeCapReached") {
+        replacing = false
+        yield* emit({ _tag: "Stuck", reason: "FeeCapReached" })
+        return
+      }
+      if (result._tag !== "Done") {
+        unincludedSince = result.at
+        return
+      }
+      const replaced = Arr.lastNonEmpty(current)
+      attempts.push(result.value)
+      if ((yield* emit({ _tag: "Signed", signed: result.value, filler: false })) === "Refuse") {
+        withheld = result.value
+        return yield* cancelInFlight()
+      }
+      const sent = yield* broadcast(`broadcast/${attempts.length}`, result.value)
+      unincludedSince = sent.at
+      if (observation._tag === "NotFound") notFoundSince = sent.at
+      if (sent._tag === "Done") yield* emit({ _tag: "Replaced", hash: result.value.hash, replaced: replaced.hash })
+    })
+
+    const observe = (
+      name: string,
+      all: Arr.NonEmptyReadonlyArray<A>,
+      from: Observation,
+      deadline: number | undefined
+    ) =>
+      Activity.make({
+        name,
+        success: Observed,
+        execute: Effect.gen(function*() {
+          while (true) {
+            // a defect suspends the execution, and `workflow.resume` runs this activity again
+            const next = yield* submission.observe({ intent, attempts: all, sequence }).pipe(
+              Effect.retry({ schedule: retry, while: (error) => !isFinal(error, "observe") }),
+              Effect.orDie
+            )
+            const at = yield* Clock.currentTimeMillis
+            if (!sameObservation(next, from) || (deadline !== undefined && at >= deadline)) {
+              return { _tag: "Observed" as const, observation: next, at }
+            }
+            yield* Effect.sleep(
+              deadline === undefined ? pollInterval : Duration.min(pollInterval, Duration.millis(deadline - at))
+            )
+          }
+        })
+      })
+
+    const observeUntilFinal: () => Effect.Effect<Result, never, Running> = Effect.fnUntraced(function*() {
+      while (true) {
+        const all = filler === undefined ? attempts : [...attempts, filler]
+        if (!Arr.isReadonlyArrayNonEmpty(all)) return yield* Effect.die("TransactionWorkflow: nothing to observe")
+        // a cancelled submission sends its filler again, and no longer its attempts
+        const resend = filler ??
+          (ending === undefined
+            ? Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt !== withheld))
+            : undefined)
+        const deadlines = [
+          ...(observation._tag === "NotFound" && resend !== undefined ? [notFoundSince + rebroadcastAfter] : []),
+          ...(replacing && observation._tag !== "Included" ? [unincludedSince + replaceAfter] : [])
+        ]
+        const waiting = numbered("observe")
+        const signals: Array<Effect.Effect<typeof Waited.Type, never, Running>> = [
+          ...(ending === undefined ? [cancelArm] : []),
+          ...(replacing && bumped < attempts.length
+            ? [Effect.as(DurableDeferred.await(bumpSignal(attempts.length)), { _tag: "Bump" as const })]
+            : [])
+        ]
+        const waited = yield* DurableDeferred.raceAll({
+          name: waiting,
+          success: Waited,
+          error: Schema.Never,
+          effects: [
+            observe(waiting, all, observation, deadlines.length === 0 ? undefined : Math.min(...deadlines)),
+            ...signals
+          ]
+        })
+        if (waited._tag === "Cancel") {
+          yield* cancelInFlight()
+          continue
+        }
+        if (waited._tag === "Bump") {
+          bumped = attempts.length
+          if (observation._tag !== "Included" && Arr.isReadonlyArrayNonEmpty(attempts)) yield* replace(attempts)
+          continue
+        }
+
+        const { at, observation: next } = waited
+        const previous = observation
+        observation = next
+        if (!sameObservation(previous, next)) {
+          if (previous._tag === "Included" && !("hash" in next && Equal.equals(next.hash, previous.hash))) {
+            yield* emit({ _tag: "Reorganized", hash: previous.hash })
+            unincludedSince = at
+          }
+          if (next._tag === "Included") yield* emit(next)
+          if (next._tag === "NotFound") notFoundSince = at
+          if (next._tag === "Expired") yield* emit(next)
+        }
+        if (Submission.isFinal(next)) return yield* conclude(next)
+
+        if (next._tag === "Expired") {
+          if (ending === undefined && attempts.length < policy.maxAttempts) {
+            const outcome = yield* signAndBroadcast()
+            if (outcome !== undefined) return outcome
+            continue
+          }
+          if (ending === undefined) end({ _tag: "Expired" })
+          const disposition = yield* giveUp()
+          if (disposition !== "Filling") return yield* ended(disposition)
+          observation = { _tag: "NotFound" }
+          continue
+        }
+        if (next._tag === "NotFound" && resend !== undefined && at >= notFoundSince + rebroadcastAfter) {
+          const sent = yield* broadcast(numbered("rebroadcast"), resend)
+          notFoundSince = sent.at
+        }
+        if (
+          replacing && next._tag !== "Included" && at >= unincludedSince + replaceAfter &&
+          Arr.isReadonlyArrayNonEmpty(attempts)
+        ) {
+          yield* replace(attempts)
+        }
+      }
+    })
+
+    // ends a submission none of whose attempts was sent
+    const unsent: () => Effect.Effect<Result, never, Running> = Effect.fnUntraced(function*() {
+      const disposition = yield* giveUp()
+      return disposition === "Filling" ? yield* observeUntilFinal() : yield* ended(disposition)
+    })
+
+    const allocation = step(
+      "sequence",
+      "sequence",
+      Schema.UndefinedOr(Schema.BigInt),
+      sequencer.allocate({ lane, key }).pipe(
+        Effect.catch((error) =>
+          error instanceof Sequencer.AllocationEnded ? Effect.die(error) : Effect.fail(error as E)
+        )
+      )
+    )
+    // a `Lease` allocation can wait for another submission: `cancel` ends the wait
+    const allocated = lane._tag !== "Lease" ? yield* allocation : yield* DurableDeferred.raceAll({
+      name: "sequence",
+      success: Schema.Union([stepResult(Schema.UndefinedOr(Schema.BigInt)), Schema.TaggedStruct("Cancel", {})]),
+      error: Schema.Never,
+      effects: [allocation, cancelArm]
+    })
+    if (allocated._tag === "Cancel") {
+      end({ _tag: "Cancelled" })
+      return yield* unsent()
+    }
+    if (allocated._tag === "StepFailed") {
+      end({ _tag: "StepFailed", step: "sequence", error: allocated.error })
+      return yield* ended("None")
+    }
+    sequence = allocated.value
+
+    return (yield* signAndBroadcast()) ?? (yield* observeUntilFinal())
+  })
+
+  return {
+    workflow,
+    layer: workflow.toLayer(execute),
+    executionId: (key) => keyed.executionId({ key }),
+    isEvent: (event): event is TransactionHooks.TransactionEvent<A, Hash, Reason, E> => event.workflow === name
+  }
+}

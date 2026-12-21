@@ -210,7 +210,8 @@ On Solana, the `Confirmed` status means finalized. A block at the `confirmed` co
 
 [`Submission`][submission] is the shape of the submission of one transaction, in steps that a caller stores one by one:
 stopped after any step, the caller resumes from what it stored and never sends a second transaction. A chain adapter
-builds it over its `<Chain>Relayer`. No chain package ships its adapter yet.
+builds it over its `<Chain>Relayer`, and a [transaction workflow](#transaction-workflow) runs it. No chain package ships
+its adapter yet.
 
 | step        | what it does                                                                                        |
 | ----------- | --------------------------------------------------------------------------------------------------- |
@@ -270,6 +271,92 @@ A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks
 | `maxAttempts`      | 5          | the most attempts one submission may sign, an integer of at least 1              |
 
 [submission]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Submission.ts
+
+## Transaction workflow
+
+[`TransactionWorkflow.make`][transaction-workflow] of `@effect-blockchain/workflow` runs a [Submission](#submission) as
+one durable execution of `effect/workflow`: each step is an activity whose result the engine stores, so an execution
+stopped at any point resumes from its journal and signs nothing twice. One execution exists per business `key`, which
+is the idempotency key of the workflow. The design and what was measured on the engine are in
+[ADR 0001](./adr/0001-transaction-workflow.md).
+
+| activity                        | what it does                                                                        |
+| ------------------------------- | ----------------------------------------------------------------------------------- |
+| `prepare`                       | calls `prepare`, before any sequence is taken                                       |
+| `sequence`                      | allocates the sequence of the lane with the `Sequencer`                             |
+| `sign/n`                        | signs attempt `n` and stores its signed bytes and its hash                          |
+| `cancel-check/c`                | reads the `cancel` signal before an attempt is sent while none is in flight         |
+| `broadcast/n`                   | sends attempt `n` for the first time                                                |
+| `observe/t`                     | polls `observe` over every attempt until the observation changes or a timer is due  |
+| `rebroadcast/r`                 | sends the last attempt again after `rebroadcastAfter` of `NotFound`                 |
+| `replace/r`                     | calls `replace` after `replaceAfter` without inclusion, or on a `bump` signal       |
+| `fill`, `broadcast-fill`        | signs and sends the `fill` transaction of a cancelled submission                    |
+| `abandon`, `release`            | gives the sequence back unused, or ends its allocation                              |
+| `hook:<Event>/i`                | delivers the `i`-th event of that tag to the `TransactionHooks`                     |
+
+A name is used for one step only, since the engine reads a result back by name. `observe/t` is raced against the
+signals, and the winner is stored, so a replay does not race again. The body reads the time only from the results of
+its activities.
+
+After each observation the execution decides. A final observation ends it. `Expired` signs again with the expired
+attempts as `previous`, or ends with `Abandoned` at `maxAttempts`. `FeeCapReached` and `maxAttempts` emit `Stuck`: the
+attempts are no longer replaced and stay observed, because one of them can still land. An attempt that leaves its
+block emits `Reorganized` and is observed again.
+
+The `Sequencer` allocates what the lane asks for, once per `key`: calling `allocate` again answers the same sequence.
+`release` ends an allocation, and `abandon` gives back a sequence no transaction can use any more, answering `false`
+when later sequences of a `Counter` lane are allocated, so that the caller fills the gap. `Sequencer.layerMemory` is the
+only layer for now.
+
+Two signals reach an execution from outside, with a token derived from the business `key`. They are stored, so they
+can be sent before the execution reads them.
+
+| signal    | sent by                       | effect                                                                    |
+| --------- | ----------------------------- | ------------------------------------------------------------------------- |
+| `cancel`  | `TransactionWorkflow.cancel`  | stops the submission: see below                                           |
+| `bump/n`  | `TransactionWorkflow.bump`    | replaces attempt `n` now, when it is the current one                      |
+
+Before any broadcast, `cancel` ends the execution with `Cancelled` after `abandon`, or after a `fill` transaction when
+`abandon` answers `false`. After a broadcast an attempt can still land: the execution stops replacing and sending its
+attempts, sends the `fill` transaction on a `Counter` lane whose chain has `fill`, keeps observing, and ends with the
+outcome of what landed first, which can be the original attempt. `Workflow.interrupt` is an operator kill switch: it
+runs none of this and leaves the sequence allocated, as `Sequencer.allocations` then shows.
+
+The execution succeeds with an outcome. A failure of the execution is a defect or a bad deploy: the workflow carries
+`Workflow.SuspendOnFailure`, and `workflow.resume` runs the failed activity again.
+
+| outcome         | meaning                                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------- |
+| `Confirmed`     | the attempt `hash` succeeded in `block`                                                     |
+| `Failed`        | the attempt `hash` failed in `block` for `reason`                                           |
+| `SequenceTaken` | a transaction that is none of the attempts used the sequence                                |
+| `Rejected`      | `prepare` failed with `error`: nothing was signed and no sequence was taken                 |
+| `Cancelled`     | `cancel` or a hook's refusal stopped the submission, and no attempt landed                  |
+| `Abandoned`     | every attempt expired at `maxAttempts`, or a step failed with a final error                 |
+
+`Cancelled` and `Abandoned` hold what became of the sequence: `None`, `Released`, `Filled`, `Taken` or `Gap`.
+
+A chain step retries its error on the `retry` schedule inside its activity, until `isFinal` accepts the error or the
+schedule ends. By default every error of `prepare` is final, and no other is.
+
+| step                 | when its last error is reached                                                                 |
+| -------------------- | ---------------------------------------------------------------------------------------------- |
+| `prepare`            | the execution ends with `Rejected`                                                             |
+| `sequence`, `sign`   | the execution ends with `Abandoned`, after `abandon`                                           |
+| `broadcast`          | `Abandoned` when `isFinal` accepts it and no attempt is in flight, else the attempt is observed |
+| `replace`, `fill`    | nothing is signed and the attempts stay observed                                               |
+| `observe`            | the activity fails and the execution suspends until `workflow.resume`                          |
+
+`TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
+`idempotencyKey`. A hook that fails is delivered again on the `hookRetry` schedule and the step it guards waits: the
+`Signed` event of an attempt is awaited before its broadcast. A handler answers `"Refuse"` to report a business
+refusal, which cancels the submission on `Prepared` and on `Signed`. `TransactionHooks.layerTransactional` sets
+`ClusterSchema.WithTransaction`, which makes a hook exactly-once in its effect on the database only on
+`ClusterWorkflowEngine` with `SqlMessageStorage`, when the hook writes through the same `SqlClient`. The final event
+(`TransactionHooks.isFinal`) is where an application records the outcome: the engine deduplicates a business `key`
+only as long as it keeps the journal of the execution.
+
+[transaction-workflow]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/TransactionWorkflow.ts
 
 ## Signers
 

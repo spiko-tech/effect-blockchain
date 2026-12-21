@@ -17,5 +17,8 @@ Effect toolkit for EVM, Starknet, Solana and Stellar. Each chain package has the
 | `<Chain>Relayer` | signs and broadcasts a transaction, then follows it until it is final         |
 | `<Chain>Signer`  | signs with a key in memory, or adapts a custody API that signs a hash         |
 
+`@effect-blockchain/workflow` runs the submission of one transaction as a durable execution of `effect/workflow`, over
+the `Submission` interface of `@effect-blockchain/core`.
+
 Read [Concepts](./concepts.md) for the rules the four chains share, then the modules of each package in the
 navigation.

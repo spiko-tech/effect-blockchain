@@ -1,0 +1,74 @@
+{
+  "name": "@effect-blockchain/workflow",
+  "version": "0.0.0",
+  "description": "Durable transaction submission for the effect-blockchain chain packages, on effect/workflow",
+  "keywords": [
+    "typescript",
+    "effect",
+    "blockchain",
+    "workflow"
+  ],
+  "homepage": "https://github.com/spiko-tech/effect-blockchain",
+  "bugs": {
+    "url": "https://github.com/spiko-tech/effect-blockchain/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/spiko-tech/effect-blockchain.git",
+    "directory": "packages/workflow"
+  },
+  "license": "MIT",
+  "sideEffects": [],
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./internal/*": null,
+    "./index": null,
+    "./*/index": null
+  },
+  "files": [
+    "src/**/*.ts",
+    "dist/**/*.js",
+    "dist/**/*.js.map",
+    "dist/**/*.d.ts",
+    "dist/**/*.d.ts.map"
+  ],
+  "scripts": {
+    "codegen": "node ../../scripts/codegen.mjs . 'src/**/index.ts'",
+    "build": "tsc -b tsconfig.json tsconfig.release.json && pnpm babel",
+    "babel": "babel dist --plugins annotate-pure-calls --out-dir dist --source-maps",
+    "check": "tsc -b tsconfig.json",
+    "test": "vitest",
+    "coverage": "vitest --coverage"
+  },
+  "dependencies": {
+    "@effect-blockchain/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.2.0",
+    "effect": "4.2.0"
+  },
+  "peerDependencies": {
+    "effect": "~4.2.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      "./package.json": "./package.json",
+      ".": "./dist/index.js",
+      "./*": "./dist/*.js",
+      "./internal/*": null,
+      "./index": null,
+      "./*/index": null
+    }
+  },
+  "tags": [
+    "typescript",
+    "effect",
+    "blockchain",
+    "workflow"
+  ]
+}

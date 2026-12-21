@@ -32,7 +32,7 @@ describe("clean", () => {
         "tsconfig.packages.tsbuildinfo",
         "tsconfig.tests.tsbuildinfo",
         ".tsbuildinfo/build.tsbuildinfo",
-        ...["evm", "solana", "starknet", "stellar"].flatMap((name) => [
+        ...["evm", "solana", "starknet", "stellar", "workflow"].flatMap((name) => [
           `packages/${name}/tsconfig.tsbuildinfo`,
           `packages/${name}/.tsbuildinfo/src.tsbuildinfo`
         ])

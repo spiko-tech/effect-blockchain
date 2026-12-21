@@ -268,6 +268,8 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
         intent: SimulatedIntent,
         prepared: SimulatedPrepared,
         attempt: SimulatedAttempt,
+        hash: Schema.String,
+        reason: Schema.String,
         observation: SimulatedObservation,
         error: SimulatedChainError
       },

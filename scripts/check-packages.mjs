@@ -14,7 +14,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-const allPackages = ["core", "evm", "solana", "starknet", "stellar"]
+const allPackages = ["core", "evm", "solana", "starknet", "stellar", "workflow"]
 const packages = process.argv.length > 2 ? process.argv.slice(2) : allPackages
 // The selected packages plus their `@effect-blockchain/*` dependencies, filled while packing.
 const packedPackages = [...packages]
