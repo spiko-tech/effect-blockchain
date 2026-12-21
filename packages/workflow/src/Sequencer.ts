@@ -296,8 +296,9 @@ interface SqlRow {
 
 const isUniqueViolation = (error: SqlError.SqlError): boolean => error.reason._tag === "UniqueViolation"
 
-// a statement that failed for a reason the database calls transient runs again: every statement here is idempotent
-const transient = { schedule: Schedule.exponential("100 millis"), times: 5 }
+// A transient failure runs the statement again until it succeeds: every statement here is idempotent. A defect of an
+// activity is journaled as its result, so giving up during an outage of the database would end the execution for good
+const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), Schedule.spaced("30 seconds")]) }
 
 /**
  * A {@link Sequencer} that keeps its allocations in one table of a PostgreSQL database, through the `SqlClient` of
@@ -314,8 +315,9 @@ const transient = { schedule: Schedule.exponential("100 millis"), times: 5 }
  * - A waiting `allocate` reads a held `Lease` lane again every `pollInterval`, and at once when the holder releases
  *   the lane through the same layer.
  *
- * A statement that fails is run again five times when the error is transient, then is a defect. The layer is a
- * defect on any other dialect than PostgreSQL.
+ * A statement that fails with a transient error is run again until it succeeds, the delay doubling from 100
+ * milliseconds up to 30 seconds: a call waits for the database through an outage. Any other error is a defect. The
+ * layer is a defect on any other dialect than PostgreSQL.
  *
  * @example
  * ```ts

@@ -141,7 +141,8 @@ export class Retention extends Context.Service<Retention, {
 const workflowEntity = (workflow: Workflow.Any) => `Workflow/${workflow._tag}`
 const clockEntity = "Workflow/-/DurableClock"
 
-const transient = { schedule: Schedule.exponential("100 millis"), times: 5 }
+// as in `Sequencer.layerSql`: `record` runs in an activity, whose defect would end the execution for good
+const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), Schedule.spaced("30 seconds")]) }
 
 /**
  * Provides {@link Retention} over PostgreSQL and runs its job on one runner of the cluster at a time, as a
