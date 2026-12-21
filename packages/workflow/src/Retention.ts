@@ -189,6 +189,10 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  *   deletes a journal only once the last message of its execution was answered more than 1 minute ago, and a signal
  *   sent meanwhile postpones the deletion to a later run. The time of an answer is the clock of the runner that
  *   wrote it: the clocks of the runners must agree within 40 seconds.
+ * - A signal stored while the transaction that deletes a journal runs, a few milliseconds, is not deleted with it:
+ *   nothing here blocks the storage of a message. It stays for the next execution of the business key, as a signal
+ *   sent before an execution starts does. Do not send a signal to an execution whose final event was stored longer
+ *   ago than `after`.
  *
  * The layer is built once per application, and the layer of each workflow is provided with it.
  *

@@ -137,7 +137,7 @@ const TransfersLive = transfers.layer.pipe(Layer.provide(HooksLive), Layer.provi
 - The executions of a killed runner wait for `shardLockExpiration` of `ShardingConfig`, 35 seconds by default, before another runner takes them.
 - A runner killed while it signs makes the next runner sign the same payload again: `sign` must give the same transaction for the same input, or the chain must accept only one transaction per sequence.
 - A `cancel` sent while `prepare`, `sequence` or `sign` keeps failing is read before the next retry, at most 30 seconds later with the default `retry` schedule.
-- `Retention` deletes a journal only once the last message of its execution was answered more than 1 minute ago, by the clocks of the runners, which must agree within 40 seconds.
+- `Retention` deletes a journal only once the last message of its execution was answered more than 1 minute ago, by the clocks of the runners, which must agree within 40 seconds. A signal stored during the few milliseconds of that deletion stays for the next execution of the business key: do not send a signal to an execution that completed longer ago than `after`.
 - A hook whose `hookRetry` schedule ends suspends its execution for good on `ClusterWorkflowEngine`: keep the default schedule, which never ends.
 - The signed bytes of each attempt are stored in clear in the journal.
 - `Workflow.interrupt` is an operator kill switch: it sends no `fill` transaction and leaves the sequence allocated.

@@ -58,11 +58,12 @@ const killAt = Effect.fnUntraced(function*(
 
 describe.skipIf(Postgres.url === "")("TransactionWorkflow on several runner processes", { concurrent: false }, () => {
   scenario(
-    "confirms a transaction on two runners started at once on an empty database",
+    "confirms a transaction on two runners started at once, which both create the tables of the sequencer",
     { lane: "Counter" },
     (fleet) =>
       Effect.gen(function*() {
-        // both create the tables of the cluster and of the sequencer
+        // the client of the fixture created the tables of the cluster before: only those of the sequencer are
+        // created by both runners at once
         yield* Effect.all([fleet.start, fleet.start], { concurrency: 2 })
         const fiber = yield* Effect.forkChild(fleet.execute("payment-1"))
         yield* sent(fleet, 1)
@@ -228,11 +229,11 @@ describe.skipIf(Postgres.url === "")("TransactionWorkflow on several runner proc
       })
   )
 
-  scenario("ends the wait for a Lease lane on the other runner when the waiting runner is killed", { lane: "Lease" }, (
+  scenario("ends the wait for a Lease lane on a new runner when the waiting runner is killed", { lane: "Lease" }, (
     fleet
   ) =>
     Effect.gen(function*() {
-      yield* fleet.start
+      // one runner only: it owns every execution, so the runner killed below is the one that waits
       yield* fleet.start
       yield* fleet.submit("payment-1")
       yield* sent(fleet, 1)
@@ -246,13 +247,19 @@ describe.skipIf(Postgres.url === "")("TransactionWorkflow on several runner proc
       const [waiting] = yield* fleet.hookRows("payment-2")
       yield* Postgres.pause(500)
       expect(fleet.calls("floor", "payment-2")).toStrictEqual([])
+      expect(waiting).toBeDefined()
       yield* fleet.kill(waiting?.runner ?? 0)
+      yield* fleet.start
       yield* fleet.chain.mine()
       expect((yield* fleet.execute("payment-1"))._tag).toBe("Confirmed")
-      // the lane is free: the other runner takes it for `payment-2`
+      // the lane is free: the new runner takes it for `payment-2`
       yield* sent(fleet, 1)
       yield* fleet.chain.mine()
       expect((yield* fleet.execute("payment-2"))._tag).toBe("Confirmed")
+      // the allocation was resumed by the runner that survived
+      const floors = fleet.calls("floor", "payment-2")
+      expect(floors.length).toBeGreaterThan(0)
+      expect(floors.every((call) => call.runner !== waiting?.runner)).toBe(true)
       expect(fleet.calls("sign").map((each) => [each.key, each.sequence])).toStrictEqual([
         ["payment-1", BigInt(0)],
         ["payment-2", BigInt(1)]
