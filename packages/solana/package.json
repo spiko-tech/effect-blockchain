@@ -49,9 +49,9 @@
   },
   "devDependencies": {
     "@effect-blockchain/workflow": "workspace:*",
-    "@effect/vitest": "4.2.0",
-    "@solana/kit": "^8.6.0",
-    "effect": "4.2.0"
+    "@effect/vitest": "4.2.1",
+    "@solana/kit": "^8.7.0",
+    "effect": "4.2.1"
   },
   "peerDependencies": {
     "@solana/kit": "^8.5.0",
