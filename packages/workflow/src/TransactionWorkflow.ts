@@ -176,7 +176,8 @@ export interface Options<
   /**
    * The schedule a failed chain step is retried on, inside its activity. By default the delay doubles from 1 second
    * up to 30 seconds and the step is retried for ever, except `broadcast`, `replace` and `fill`, which are retried
-   * twice.
+   * twice. `prepare`, `sequence` and `sign` read the `cancel` signal before each retry, so the longest delay of the
+   * schedule is also how long a cancel can wait while one of them keeps failing.
    */
   readonly retry?: Schedule.Schedule<unknown> | undefined
   /**
@@ -276,7 +277,8 @@ const signal = (
  * starts, and a second one changes nothing.
  *
  * Before any broadcast, the execution stops and gives its sequence back, or fills it when later sequences of its
- * `Counter` lane are allocated. After a broadcast, the attempts can still land: the execution stops replacing them,
+ * `Counter` lane are allocated. A `prepare`, a `sequence` or a `sign` that keeps failing stops before its next retry,
+ * and a wait for a `Lease` lane stops at once. After a broadcast, the attempts can still land: the execution stops replacing them,
  * sends the `fill` transaction when the lane is a `Counter` and the chain has `fill`, keeps observing, and ends with
  * `Cancelled` or with the outcome of the attempt that landed first.
  *
@@ -304,6 +306,8 @@ export const bump = (
 type StepResult<T, E> =
   | { readonly _tag: "Done"; readonly value: T; readonly at: number }
   | { readonly _tag: "StepFailed"; readonly error: E; readonly at: number }
+  // the `cancel` signal was read between two tries of a step that kept failing
+  | { readonly _tag: "Cancelled"; readonly at: number }
 
 const sameObservation = (a: Submission.Observation<unknown>, b: Submission.Observation<unknown>): boolean =>
   a._tag === b._tag &&
@@ -342,7 +346,9 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  * **Errors of the chain**
  *
  * Each chain step retries its error on `retry` inside its activity, until `isFinal` accepts the error or the
- * schedule ends. The last error is then handled per step:
+ * schedule ends. `prepare`, `sequence` and `sign` also read the `cancel` signal before each retry, and a cancel ends
+ * the execution with `Cancelled` as it does before any broadcast. Without a cancel they wait through an outage of
+ * any length. The last error is then handled per step:
  *
  * - `prepare`: the execution ends with `Rejected`;
  * - `sequence` (the `floor` of the lane) and `sign`: it ends with `Abandoned` after giving its sequence back;
@@ -409,29 +415,50 @@ export const make = <
   const stepResult = <T>(value: Schema.Codec<T, unknown>): Schema.Codec<StepResult<T, E>, unknown> =>
     Schema.Union([
       Schema.TaggedStruct("Done", { value, at: Schema.Number }),
-      Schema.TaggedStruct("StepFailed", { error: schemas.error, at: Schema.Number })
+      Schema.TaggedStruct("StepFailed", { error: schemas.error, at: Schema.Number }),
+      Schema.TaggedStruct("Cancelled", { at: Schema.Number })
     ])
 
   const stamp = <T extends object>(result: T) => Effect.map(Clock.currentTimeMillis, (at) => ({ ...result, at }))
 
-  // one chain step as an activity that never fails: its retries stay in memory and its last error is a value
+  // Read inside an activity, so that a signal sent from another process is seen: `deferredResult` asks the storage
+  const cancelRequested = Effect.flatMap(
+    WorkflowEngine.WorkflowEngine,
+    (engine) => Effect.map(engine.deferredResult(CancelSignal), Option.isSome)
+  )
+
+  // One chain step as an activity that never fails: its retries stay in memory and its last error is a value. A step
+  // that signs nothing yet for the chain (`prepare`, `sequence`, `sign`) is retried for as long as `retry` says, and
+  // reads the `cancel` signal before each retry: racing the activity with the signal would let a replay of a journal
+  // of 0.1.0, which holds no result of that race, end an execution whose attempt is already sent
   const step = <T, R2>(name: string, kind: Step, success: Schema.Codec<T, unknown>, effect: Effect.Effect<T, E, R2>) =>
     Activity.make({
       name,
       success: stepResult(success),
-      execute: effect.pipe(
-        // a broadcast that keeps failing must not hold the execution: the attempt is observed, and sent again later
-        Effect.retry({
-          schedule: retry,
-          while: (error) => !isFinal(error, kind),
-          ...(kind === "broadcast" ? { times: BOUNDED_RETRIES } : {})
-        }),
-        Effect.match({
-          onSuccess: (value) => ({ _tag: "Done" as const, value }),
-          onFailure: (error) => ({ _tag: "StepFailed" as const, error })
-        }),
-        Effect.flatMap(stamp)
-      )
+      execute: Effect.suspend(() => {
+        let cancelled = false
+        return effect.pipe(
+          Effect.retry({
+            schedule: retry,
+            while: (error) => {
+              if (isFinal(error, kind)) return false
+              // a broadcast that keeps failing must not hold the execution: the attempt is observed, and sent
+              // again later, and the observation is raced with the signal
+              if (kind === "broadcast") return true
+              return Effect.map(cancelRequested, (requested) => {
+                cancelled = requested
+                return !requested
+              })
+            },
+            ...(kind === "broadcast" ? { times: BOUNDED_RETRIES } : {})
+          }),
+          Effect.match({
+            onSuccess: (value) => ({ _tag: "Done" as const, value }),
+            onFailure: (error) => cancelled ? { _tag: "Cancelled" as const } : { _tag: "StepFailed" as const, error }
+          }),
+          Effect.flatMap(stamp)
+        )
+      })
     })
 
   const Replaced = Schema.Union([
@@ -542,6 +569,10 @@ export const make = <
     })
 
     const preparing = yield* step("prepare", "prepare", schemas.prepared, submission.prepare(intent))
+    if (preparing._tag === "Cancelled") {
+      end({ _tag: "Cancelled" })
+      return yield* ended("None")
+    }
     if (preparing._tag === "StepFailed") {
       yield* emit({ _tag: "Rejected", error: preparing.error })
       return { _tag: "Rejected", error: preparing.error } satisfies Result
@@ -626,15 +657,8 @@ export const make = <
       return yield* ended("Filled")
     })
 
-    const cancelRequested = () =>
-      Activity.make({
-        name: numbered("cancel-check"),
-        success: Schema.Boolean,
-        execute: Effect.flatMap(
-          WorkflowEngine.WorkflowEngine,
-          (engine) => Effect.map(engine.deferredResult(CancelSignal), Option.isSome)
-        )
-      })
+    const cancelCheck = () =>
+      Activity.make({ name: numbered("cancel-check"), success: Schema.Boolean, execute: cancelRequested })
 
     // Signs an attempt while none is in flight and sends it. It answers the outcome when the submission ended
     // instead, and `undefined` when the attempt is to be observed.
@@ -646,13 +670,17 @@ export const make = <
         schemas.attempt,
         submission.sign({ intent, prepared, sequence, previous: [...attempts] })
       )
+      if (signed._tag === "Cancelled") {
+        end({ _tag: "Cancelled" })
+        return yield* unsent()
+      }
       if (signed._tag === "StepFailed") {
         end({ _tag: "StepFailed", step: "sign", error: signed.error })
         return yield* unsent()
       }
       attempts.push(signed.value)
       const decision = yield* emit({ _tag: "Signed", signed: signed.value, filler: false })
-      if (decision === "Refuse" || (yield* cancelRequested())) {
+      if (decision === "Refuse" || (yield* cancelCheck())) {
         end({ _tag: "Cancelled" })
         return yield* unsent()
       }
@@ -857,7 +885,7 @@ export const make = <
       error: Schema.Never,
       effects: [sequencing, cancelArm]
     })
-    if (allocated._tag === "Cancel") {
+    if (allocated._tag === "Cancel" || allocated._tag === "Cancelled") {
       end({ _tag: "Cancelled" })
       return yield* unsent()
     }

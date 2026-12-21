@@ -66,6 +66,7 @@ import * as EntityType from "effect/cluster/EntityType"
 import * as MessageStorage from "effect/cluster/MessageStorage"
 import * as Sharding from "effect/cluster/Sharding"
 import * as Singleton from "effect/cluster/Singleton"
+import * as Snowflake from "effect/cluster/Snowflake"
 import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -92,8 +93,8 @@ export interface Options {
    */
   readonly workflows: ReadonlyArray<{ readonly workflow: Workflow.Any }>
   /**
-   * How long a completed execution keeps its journal, and an ended allocation its `Sequencer` row. It is far longer
-   * than the 20 seconds a runner keeps an idle execution in memory: see {@link layer}.
+   * How long a completed execution keeps its journal, and an ended allocation its `Sequencer` row. A journal is
+   * kept at least 1 minute after the last message of its execution, whatever the duration: see {@link layer}.
    */
   readonly after: Duration.Input
   /** How often the job runs, 1 hour by default. It also runs when a runner starts. */
@@ -141,6 +142,15 @@ export class Retention extends Context.Service<Retention, {
 const workflowEntity = (workflow: Workflow.Any) => `Workflow/${workflow._tag}`
 const clockEntity = "Workflow/-/DurableClock"
 
+// the requests a workflow entity receives (effect 4.2.0, `makeWorkflowEntity` in `cluster/ClusterWorkflowEngine.ts`)
+const workflowRequests = ["run", "deferred", "activity", "resume", "parent"]
+
+// How long the journal of an execution must have been settled before it is deleted. A runner keeps a workflow entity
+// in memory, with the results of its signals and of its races, for 10 to 20 seconds after the reply to its last
+// request (effect 4.2.0, `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts` and `cluster/internal/
+// entityReaper.ts`). The rest is the margin for the clocks of the runners, which stamp the replies
+const settleTime = Duration.toMillis(Duration.minutes(1))
+
 // as in `Sequencer.layerSql`: `record` runs in an activity, whose defect would end the execution for good
 const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), Schedule.spaced("30 seconds")]) }
 
@@ -159,9 +169,10 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  * **Job**
  *
  * The job first calls `Sequencer.prune` for the allocations that ended before `after` ago. Then, for each row older
- * than `after`, it asks the engine for the result of the execution. When it is `Complete`, the job deletes the index
- * row and the journal with `MessageStorage.clearAddress`, in one transaction when the storage is `SqlMessageStorage`
- * on the same `SqlClient`. Otherwise it leaves both. Two runs at once delete a journal once: the second finds no
+ * than `after`, it asks the engine for the result of the execution. When it is `Complete` and every message of the
+ * execution was answered more than 1 minute ago, the job deletes the index row and the journal with
+ * `MessageStorage.clearAddress`, in one `REPEATABLE READ` transaction when the storage is `SqlMessageStorage` on the
+ * same `SqlClient`. Otherwise it leaves both for the next run. Two runs at once delete a journal once: the second finds no
  * index row and leaves the journal. A failed run is logged and the next one starts `interval` later.
  *
  * **What the duration bounds**
@@ -171,11 +182,17 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  *   the outcome in its final hook.
  * - A new execution of a business key has the execution id of the deleted one, and its events carry the same
  *   `idempotencyKey` values. A hook that stores them deletes them with the same retention.
- * - A runner keeps the state of an execution in memory for 10 to 20 seconds after its last message (effect 4.2.0,
- *   `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`), and an `execute` or a `poll` of a completed execution
- *   is such a message. An execution started again from that memory reads results of the deleted one, and can end
- *   with their outcome. Nothing here evicts that memory: an application that sends a business key again after
- *   `after` must leave 20 seconds between its last read of the old execution and the new `execute`.
+ * - A runner keeps the state of an execution in memory for 10 to 20 seconds after the answer to its last message
+ *   (effect 4.2.0, `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`). A signal sent to a completed
+ *   execution is such a message. An `execute` or a `poll` of a completed execution is answered from the storage and
+ *   is none. An execution started again from that memory would read results of the deleted one. The job therefore
+ *   deletes a journal only once the last message of its execution was answered more than 1 minute ago, and a signal
+ *   sent meanwhile postpones the deletion to a later run. The time of an answer is the clock of the runner that
+ *   wrote it: the clocks of the runners must agree within 40 seconds.
+ * - A signal stored while the transaction that deletes a journal runs, a few milliseconds, is not deleted with it:
+ *   nothing here blocks the storage of a message. It stays for the next execution of the business key, as a signal
+ *   sent before an execution starts does. Do not send a signal to an execution whose final event was stored longer
+ *   ago than `after`.
  *
  * The layer is built once per application, and the layer of each workflow is provided with it.
  *
@@ -232,22 +249,47 @@ export const layer = (options: Options): Layer.Layer<
         executionId: string
       ) => Effect.Effect<Option.Option<Workflow.Result<unknown, unknown>>>
 
+      // When the last request of the entity was answered, in Unix milliseconds, from the time in the id of its reply.
+      // `undefined` while a request has no final reply: the entity may be processing it
+      const settledAt = Effect.fnUntraced(function*(entity: EntityAddress.EntityAddress) {
+        let last = 0
+        for (const tag of workflowRequests) {
+          const requests = yield* storage.requestsForAddress({ address: entity, tag })
+          if (requests.length === 0) continue
+          const ids = requests.map((request) => Snowflake.Snowflake(request.requestId))
+          const answered = new Set<string>()
+          for (const reply of yield* storage.repliesForUnfiltered(ids)) {
+            if (reply._tag !== "WithExit") continue
+            answered.add(reply.requestId)
+            last = Math.max(last, Snowflake.timestamp(Snowflake.Snowflake(reply.id)))
+          }
+          if (requests.some((request) => !answered.has(request.requestId))) return undefined
+        }
+        return last
+      })
+
       // answers whether the journal of the execution was deleted
       const clear = Effect.fnUntraced(function*(name: string, executionId: string, completedAt: string) {
         const workflow = workflows.get(name)
         if (workflow === undefined) return false
         const result = yield* poll(workflow, executionId)
         if (Option.isNone(result) || result.value._tag !== "Complete") return false
+        const entity = address(workflowEntity(workflow), workflow, executionId)
         return yield* sql.withTransaction(Effect.gen(function*() {
-          // The index row first, which locks it: another run that read the same row waits, then finds it gone and
-          // leaves the journal, which may by then be the one of a new execution of the same key
+          // The deletes below then only see the rows `settledAt` read. A signal stored meanwhile, which the runner
+          // may already hold in memory, keeps its row: memory and storage agree for the next execution of the key
+          yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`
+          const settled = yield* settledAt(entity)
+          if (settled === undefined || settled > (yield* Clock.currentTimeMillis) - settleTime) return false
+          // Another run that deletes the same row fails here, on the snapshot, and leaves the journal, which may by
+          // then be the one of a new execution of the same key
           const indexed = yield* sql`
             DELETE FROM ${table}
             WHERE workflow = ${name} AND execution_id = ${executionId} AND completed_at = ${completedAt}
             RETURNING execution_id
           `
           if (indexed.length === 0) return false
-          yield* storage.clearAddress(address(workflowEntity(workflow), workflow, executionId))
+          yield* storage.clearAddress(entity)
           yield* storage.clearAddress(address(clockEntity, workflow, executionId))
           return true
         }))

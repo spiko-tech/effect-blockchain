@@ -1024,4 +1024,150 @@ describe("TransactionWorkflow", () => {
         expect(h.activities.reused()).toStrictEqual([])
       }).pipe(Effect.provide(Harness.layer(h)))
     }))
+
+  // a node outage: the step fails with an error that is not final, for as long as `down` holds
+  const outage = (step: "prepare" | "sequence" | "sign", laneTag: "Counter" | "Lease" = "Counter") => {
+    const state = { down: true, calls: 0 }
+    const failing = <A>(effect: Effect.Effect<A, SimulatedChain.SimulatedChainError>) =>
+      Effect.suspend(() => {
+        state.calls += 1
+        return state.down ? Effect.fail(unavailable) : effect
+      })
+    const options: Harness.HarnessOptions = {
+      lane: laneTag,
+      // by default every error of `prepare` is final: here only a revert is
+      isFinal: (error) => error.reason === "SimulationFailed",
+      submission: (submission) => ({
+        ...submission,
+        prepare: (intent) => step === "prepare" ? failing(submission.prepare(intent)) : submission.prepare(intent),
+        lane: (intent) => {
+          const lane = submission.lane(intent)
+          return step === "sequence" && lane._tag !== "None" ? { ...lane, floor: failing(lane.floor) } : lane
+        },
+        sign: (options) => step === "sign" ? failing(submission.sign(options)) : submission.sign(options)
+      })
+    }
+    return { state, options }
+  }
+
+  for (
+    const { step, laneTag, tags, sequence } of [
+      { step: "prepare", laneTag: "Counter", tags: ["Cancelled"], sequence: "None" },
+      { step: "sequence", laneTag: "Counter", tags: ["Prepared", "Cancelled"], sequence: "Released" },
+      { step: "sequence", laneTag: "Lease", tags: ["Prepared", "Cancelled"], sequence: "Released" },
+      { step: "sign", laneTag: "Counter", tags: ["Prepared", "Cancelled"], sequence: "Released" },
+      { step: "sign", laneTag: "Lease", tags: ["Prepared", "Cancelled"], sequence: "Released" }
+    ] as const
+  ) {
+    it.effect(`honours a cancel while ${step} keeps failing on a ${laneTag} lane`, () => {
+      const { options, state } = outage(step, laneTag)
+      return Effect.gen(function*() {
+        const h = yield* Harness.make(options)
+        yield* Effect.gen(function*() {
+          const fiber = yield* h.start("payment-1")
+          yield* h.pass(90)
+          const before = state.calls
+          expect(before).toBeGreaterThan(3)
+          expect(fiber.pollUnsafe()).toBeUndefined()
+          yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+          // the step is still failing: the cancel is read before its next retry
+          expect(yield* h.finish(fiber)).toStrictEqual({
+            _tag: "Cancelled",
+            attempts: [],
+            sequence,
+            filler: undefined
+          })
+          expect(state.down).toBe(true)
+          expect(state.calls).toBeLessThanOrEqual(before + 1)
+          expect(h.tags("payment-1")).toStrictEqual(tags)
+          expect(yield* h.chain.mempool).toStrictEqual([])
+          expect(yield* (yield* Sequencer.Sequencer).allocations(lane)).toStrictEqual([])
+          expect(h.activities.reused()).toStrictEqual([])
+          // nothing is left behind: the next submission of the account takes the first sequence
+          state.down = false
+          const next = yield* h.start("payment-2")
+          yield* h.until(() => h.signed("payment-2").length === 1)
+          expect(h.signed("payment-2").map((attempt) => attempt.sequence)).toStrictEqual([BigInt(0)])
+          yield* h.chain.mine()
+          expect((yield* h.finish(next))._tag).toBe("Confirmed")
+        }).pipe(Effect.provide(Harness.layer(h)))
+      })
+    })
+  }
+
+  it.effect("fills the sequence on a cancel while sign keeps failing and a later sequence is allocated", () => {
+    const { options, state } = outage("sign")
+    return Effect.gen(function*() {
+      const h = yield* Harness.make(options)
+      yield* Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.pass(10)
+        // a later sequence of the lane is allocated outside the workflow: sequence 0 can no longer be given back
+        const sequencer = yield* Sequencer.Sequencer
+        expect(
+          yield* sequencer.allocate({
+            lane: { _tag: "Counter", key: lane, floor: Effect.succeed(BigInt(0)) },
+            key: "x"
+          })
+        ).toBe(BigInt(1))
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        yield* h.until(() => h.signed("payment-1").length === 1)
+        const [filler] = h.signed("payment-1")
+        expect(filler?.sequence).toBe(BigInt(0))
+        expect(yield* h.chain.mempool).toStrictEqual([filler?.hash])
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toStrictEqual({ _tag: "Cancelled", attempts: [], sequence: "Filled", filler })
+        expect(state.down).toBe(true)
+      }).pipe(Effect.provide(Harness.layer(h)))
+    })
+  })
+
+  it.effect("honours a cancel while the sign after an expiry keeps failing", () => {
+    const { options, state } = outage("sign")
+    return Effect.gen(function*() {
+      const h = yield* Harness.make({ ...options, validity: 3 })
+      state.down = false
+      yield* Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.until(() => h.tags("payment-1").includes("Broadcast"))
+        const [first] = h.signed("payment-1")
+        yield* h.chain.drop(first?.hash ?? "")
+        state.down = true
+        for (let block = 0; block < 4; block++) yield* h.chain.mine({ only: [] })
+        yield* h.until(() => h.tags("payment-1").includes("Expired"))
+        yield* h.pass(30)
+        expect(fiber.pollUnsafe()).toBeUndefined()
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        expect(yield* h.finish(fiber)).toStrictEqual({
+          _tag: "Cancelled",
+          attempts: [first],
+          sequence: "Released",
+          filler: undefined
+        })
+        expect(h.signed("payment-1")).toHaveLength(1)
+      }).pipe(Effect.provide(Harness.layer(h)))
+    })
+  })
+
+  for (const step of ["prepare", "sequence", "sign"] as const) {
+    it.effect(`waits through an outage of ${step} and then confirms`, () => {
+      const { options, state } = outage(step)
+      return Effect.gen(function*() {
+        const h = yield* Harness.make(options)
+        yield* Effect.gen(function*() {
+          const fiber = yield* h.start("payment-1")
+          // longer than any bound on the retries of a step
+          yield* h.pass(300)
+          expect(fiber.pollUnsafe()).toBeUndefined()
+          expect(state.calls).toBeGreaterThan(10)
+          state.down = false
+          yield* h.until(() => h.signed("payment-1").length === 1)
+          yield* h.chain.mine()
+          expect((yield* h.finish(fiber))._tag).toBe("Confirmed")
+          // one activity ran the step through the outage
+          expect(h.activities.names().filter((name) => name.startsWith(step))).toHaveLength(1)
+        }).pipe(Effect.provide(Harness.layer(h)))
+      })
+    })
+  }
 })

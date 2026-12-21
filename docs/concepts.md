@@ -424,7 +424,9 @@ can be sent before the execution reads them.
 | `bump/n`  | `TransactionWorkflow.bump`    | replaces attempt `n` now, when it is the current one                      |
 
 Before any broadcast, `cancel` ends the execution with `Cancelled` after `abandon`, or after a `fill` transaction when
-`abandon` answers `false`. After a broadcast an attempt can still land: the execution stops replacing and sending its
+`abandon` answers `false`. A `prepare`, a `sequence` or a `sign` that keeps failing reads the signal before each retry,
+so the cancel is honoured at most one delay of the `retry` schedule later, 30 seconds by default, and a wait for a
+`Lease` lane ends at once. After a broadcast an attempt can still land: the execution stops replacing and sending its
 attempts, sends the `fill` transaction on a `Counter` lane whose chain has `fill`, keeps observing, and ends with the
 outcome of what landed first, which can be the original attempt. `Workflow.interrupt` is an operator kill switch: it
 runs none of this and leaves the sequence allocated, as `Sequencer.allocations` then shows.
@@ -448,7 +450,8 @@ is a sequence of a `Counter` lane that stays unused while later ones are allocat
 or the broadcast of its transaction kept failing once no attempt could land. The caller fills it.
 
 A chain step retries its error on the `retry` schedule inside its activity, until `isFinal` accepts the error or the
-schedule ends. By default every error of `prepare` is final, and no other is. `broadcast`, `replace` and `fill` are
+schedule ends. `prepare`, `sequence` and `sign` wait through an outage of any length, unless a `cancel` is sent. By
+default every error of `prepare` is final, and no other is. `broadcast`, `replace` and `fill` are
 retried twice only, so that a node that keeps failing holds neither the observation nor a `cancel`. The attempt of a
 failed `broadcast` is then observed, and sent again every `rebroadcastAfter` until a broadcast succeeds, which is when
 `Broadcast` or `Replaced` is emitted.
@@ -497,15 +500,33 @@ that time. Then, when the engine answers that an execution is complete, it delet
 
 - After `after`, a second `execute` with the same business `key` starts a new execution, which signs a new
   transaction. It has the execution id of the deleted one, and its events carry the same `idempotencyKey` values.
-- A runner keeps an execution in memory for 10 to 20 seconds after its last message, an `execute` or a `poll` of a
-  completed one included (effect 4.2.0, `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`). An execution
-  started again from that memory reads results of the deleted one. Count `after` in days, and leave 20 seconds
-  between the last read of an old execution and a new `execute` of its key.
+- A runner keeps an execution in memory for 10 to 20 seconds after the answer to its last message (effect 4.2.0,
+  `entityMaxIdleTime` in `cluster/ClusterWorkflowEngine.ts`), and an execution started again from that memory would
+  read results of the deleted one. The job therefore deletes a journal only once the last message of its execution
+  was answered more than 1 minute ago. A signal sent to a completed execution is such a message and postpones the
+  deletion. An `execute` or a `poll` of a completed execution is answered from the storage and postpones nothing.
+  The time of an answer is the clock of the runner that wrote it: the clocks of the runners must agree within 40
+  seconds.
 
 The production wiring (the engine and its storage, `Sequencer.layerSql`, `Retention.layer` and a transactional hook
 on one `SqlClient`) is the example of the [`Retention`][retention] module. It was run on PostgreSQL 17 with one runner
-(`SingleRunner`), stopped as SIGTERM stops it. Several runners, a runner killed without notice, and other SQL dialects
-were not run.
+(`SingleRunner`) stopped as SIGTERM stops it, and with two runner processes (`NodeClusterSocket` of
+`@effect/platform-node` 4.2.0, SQL runner storage) of which one is stopped by `kill -9`: while it signs, around the
+`Signed` hook, during `broadcast` and `replace`, while it observes, while it waits for a `Lease` lane or for a durable
+clock, and between the claim of a `Lease` lane and its `floor`. In each case the other runner, or a runner started
+afterwards, ends the execution, and these hold:
+
+- an attempt reaches the node only after its `Signed` hook is committed;
+- a business key signs one transaction, and a second one only as a replacement or after an observed expiry. A runner
+  killed between `sign` and the end of its activity signs the same payload again, so `sign` must give the same
+  transaction for the same input, or the chain must accept one of the two only, as a shared sequence does;
+- no sequence is given to two submissions;
+- a transactional hook writes its row once per event.
+
+A killed runner is replaced after `shardLockExpiration` of `ShardingConfig`, 35 seconds by default: its executions
+neither observe nor replace during that time, and a `cancel` or a `bump` waits. Signals were sent from a process that
+runs no execution. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL
+dialects were not run.
 
 [retention]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/Retention.ts
 
