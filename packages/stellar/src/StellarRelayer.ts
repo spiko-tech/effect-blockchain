@@ -637,7 +637,7 @@ export const layer = (options: {
               cause: new Error(`no signer covers the authorization entry of ${address ?? entry.credentials.type}`)
             })
           )
-          : Effect.succeed({ signer: authorizer, signAuthEntry: authorizer.signAuthEntry })
+          : Effect.succeed({ signer: authorizer, signAuthEntry: authorizer.signAuthEntry.bind(authorizer) })
       }
       const estimateFees = Effect.fn("StellarRelayer.estimateFees")(
         function*(options: Parameters<StellarRelayer["Service"]["estimateFees"]>[0]) {

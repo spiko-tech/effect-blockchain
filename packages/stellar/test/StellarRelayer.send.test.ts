@@ -516,6 +516,29 @@ describe("StellarRelayer sign of a Soroban invocation", () => {
       ])
     }))
 
+  it.effect("calls signAuthEntry on its signer, so that a method reading `this` signs", () =>
+    Effect.gen(function*() {
+      const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2))
+      const inner = StellarSigner.fromHashSigner({
+        address: StellarAccountAddress.make(owner.publicKey()),
+        signHash: (hash) => Effect.succeed(new Uint8Array(owner.sign(Buffer.from(hash.slice(2), "hex"))))
+      })
+      const cosigner: StellarSigner.StellarSigner & { readonly inner: StellarSigner.StellarSigner } = {
+        inner,
+        address: inner.address,
+        signTransaction: inner.signTransaction,
+        signAuthEntry(options) {
+          return this.inner.signAuthEntry?.(options) ?? Effect.die("no signAuthEntry")
+        }
+      }
+      const { run } = setup({ sequence: 41, simulation: simulation(ADDRESS_AUTH) })
+      const signed = yield* run((relayer) =>
+        relayer.sign({ signer, cosigners: [cosigner], operations, maxLedger: BigInt(160) })
+      )
+      const expected = yield* Effect.promise(() => authorizeEntry(ADDRESS_AUTH, owner, 160, Networks.TESTNET))
+      expect(authOf(signed.signed)).toStrictEqual([expected.toXdr("base64")])
+    }))
+
   it.effect("applies resourceFeeMultiplier to the resource fee of the simulation after signing address entries", () =>
     Effect.gen(function*() {
       const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2))
