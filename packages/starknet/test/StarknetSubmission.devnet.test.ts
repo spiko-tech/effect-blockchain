@@ -5,18 +5,13 @@ import * as StarknetRelayer from "@effect-blockchain/starknet/StarknetRelayer"
 import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
 import * as StarknetSigner from "@effect-blockchain/starknet/StarknetSigner"
 import * as StarknetSubmission from "@effect-blockchain/starknet/StarknetSubmission"
-import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
-import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
-import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
 import { describe, expect, it } from "@effect/vitest"
-import type * as Arr from "effect/Array"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
-import * as Schedule from "effect/Schedule"
-import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
 import { layer, poll, STRK, TO, transfer, url } from "./utils/devnet.ts"
+import * as Workflow from "./utils/workflow.ts"
+import { intentOf } from "./utils/workflow.ts"
 
 // the sixth and seventh accounts of `--seed 0`: no other test sends from them
 const SENDER_KEY = "0x836203aceb0e9b0066138c321dda5ae6"
@@ -26,56 +21,13 @@ const HOLDER = StarknetAddress.make("0x0557ba9ef60b52dad611d79b60563901458f2476a
 
 const felt = (value: bigint) => `0x${value.toString(16)}`
 
-const intentOf = (...calls: Arr.NonEmptyArray<StarknetRelayer.StarknetCall>) => ({ calls })
-
-type Event = TransactionHooks.TransactionEvent<
-  StarknetSubmission.StarknetSubmissionAttempt,
-  StarknetSubmission.StarknetSubmissionAttempt["hash"],
-  StarknetSubmission.StarknetSubmissionFailure,
-  StarknetSubmission.StarknetSubmissionError
->
-
-// The real `TransactionWorkflow` over `StarknetSubmission`, on the memory engine and the memory sequencer, with hooks
-// that record every event after `onEvent` handled it. Each test gets its own engine and its own sequencer
-const workflowOf = Effect.fnUntraced(function*(
-  onEvent: (event: Event) => Effect.Effect<TransactionHooks.HookDecision | void, unknown> = () => Effect.void
-) {
-  const relayer = yield* StarknetRelayer.StarknetRelayer
-  const signer = yield* StarknetSigner.fromPrivateKey({ address: SENDER, key: Redacted.make(SENDER_KEY) })
-  const submission = StarknetSubmission.make({ network: "StarknetSepolia", signer })
-  const transactions = TransactionWorkflow.make({
-    name: "StarknetDevnet",
-    submission,
-    // devnet refuses a nonce that is not the next one: it is sent again soon
-    policy: yield* Submission.makePolicy({ rebroadcastAfter: "500 millis" }),
-    pollInterval: "50 millis",
-    retry: Schedule.spaced("50 millis"),
-    isFinal: StarknetSubmission.isFinal
-  })
-  const events: Array<Event> = []
-  const hooks = TransactionHooks.layer((event) => {
-    if (!transactions.isEvent(event)) return Effect.die("an event of another workflow")
-    return Effect.tap(onEvent(event), () => Effect.sync(() => void events.push(event)))
-  })
-  const dependencies = yield* Layer.build(
-    transactions.layer.pipe(
-      Layer.provideMerge(WorkflowEngine.layerMemory),
-      Layer.provideMerge(Layer.merge(Sequencer.layerMemory, hooks))
-    )
+// the workflow of `SENDER`. devnet refuses a nonce that is not the next one: it is sent again soon
+const workflowOf = (onEvent?: Parameters<typeof Workflow.workflowOf>[0]["onEvent"]) =>
+  Effect.flatMap(
+    StarknetSigner.fromPrivateKey({ address: SENDER, key: Redacted.make(SENDER_KEY) }),
+    (signer) =>
+      Workflow.workflowOf({ signer, onEvent, policy: { rebroadcastAfter: "500 millis" }, pollInterval: "50 millis" })
   )
-  const lane = submission.lane(intentOf(transfer(TO, BigInt(1))))
-  return {
-    relayer,
-    execute: (key: string, intent: StarknetSubmission.StarknetSubmissionIntent) =>
-      transactions.workflow.execute({ key, intent }).pipe(Effect.provide(dependencies)),
-    tags: (key: string) => events.filter((event) => event.key === key).map((event) => event._tag),
-    nonce: relayer.fetchNonce({ address: SENDER }),
-    allocations: Effect.flatMap(
-      Sequencer.Sequencer,
-      (sequencer) => sequencer.allocations(lane._tag === "None" ? "" : lane.key)
-    ).pipe(Effect.provide(dependencies))
-  }
-})
 
 // Orders two executions: `payment-2` starts once `payment-1` is signed, so `payment-1` holds the lower nonce, and the
 // `Signed` hook of `payment-1` returns once `payment-2` is signed
