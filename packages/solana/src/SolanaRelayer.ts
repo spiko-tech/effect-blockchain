@@ -24,7 +24,9 @@
  *
  * A transaction has no sequence number, so two transactions signed from the same instructions with different
  * blockhashes can both land. Sign the instructions again only once `fetchTransactionStatus` has answered `Expired` for
- * every transaction signed before, each read with its own `lastValidBlockHeight`.
+ * every transaction signed before, each read with its own `lastValidBlockHeight`. `Expired` is a proof only on an
+ * endpoint that still holds the blocks of the transaction's window: one without the transaction history forgets a
+ * transaction that landed once it leaves its cache of recent slots, and then answers `Expired` for it.
  *
  * @example
  * ```ts
