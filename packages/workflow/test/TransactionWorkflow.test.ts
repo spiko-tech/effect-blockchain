@@ -6,6 +6,7 @@ import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import type * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
@@ -27,6 +28,13 @@ const scenario = <A, E>(
     }))
 
 const lane = "simulated:alice"
+
+type Outcome = TransactionWorkflow.Outcome<
+  SimulatedChain.SimulatedAttempt,
+  string,
+  string,
+  SimulatedChain.SimulatedChainError
+>
 
 const unavailable = new SimulatedChain.SimulatedChainError({ reason: "Unavailable" })
 
@@ -562,6 +570,232 @@ describe("TransactionWorkflow", () => {
         yield* h.pass(40)
         expect(h.signed("payment-1")).toHaveLength(2)
         expect(yield* h.chain.mempool).toStrictEqual([original?.hash])
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash: original?.hash })
+      })
+  )
+
+  it.effect("keeps observing while replace keeps failing, and calls it again after replaceAfter", () =>
+    Effect.gen(function*() {
+      let replaces = 0
+      const h = yield* Harness.make({
+        lane: "Counter",
+        submission: (submission) => ({
+          ...submission,
+          replace: () =>
+            Effect.suspend(() => {
+              replaces += 1
+              return Effect.fail(unavailable)
+            })
+        })
+      })
+      yield* Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [hash] = yield* h.chain.mempool
+        yield* h.chain.setMinFee(BigInt(120))
+        yield* h.pass(400)
+        // each activity calls `replace` once and retries it twice, then the next one waits for `replaceAfter`
+        const activities = h.activities.names().filter((name) => name.startsWith("replace/"))
+        expect(activities).toStrictEqual(["replace/1/1", "replace/2/1", "replace/3/1"])
+        expect(replaces).toBe(9)
+        expect(h.signed("payment-1")).toHaveLength(1)
+        // the attempt is still observed
+        yield* h.chain.setMinFee(BigInt(100))
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash })
+        expect(h.activities.reused()).toStrictEqual([])
+      }).pipe(Effect.provide(Harness.layer(h)))
+    }))
+
+  // a submission cancelled before its broadcast, while a later sequence of its lane is allocated: only a filler can
+  // use its sequence, and no attempt can land
+  const cancelledBeforeBroadcast = <A, E>(
+    wrap: NonNullable<Harness.HarnessOptions["submission"]>,
+    body: (harness: Harness.Harness, first: Fiber.Fiber<Outcome>) => Effect.Effect<A, E, Harness.Requirements>
+  ) =>
+    Effect.gen(function*() {
+      const signed = yield* Deferred.make<void>()
+      const h = yield* Harness.make({
+        lane: "Counter",
+        submission: wrap,
+        onEvent: (event) =>
+          event._tag === "Signed" && event.key === "payment-1" && !event.filler ? Deferred.await(signed) : Effect.void
+      })
+      yield* Effect.gen(function*() {
+        const first = yield* h.start("payment-1")
+        yield* h.settle
+        yield* h.start("payment-2")
+        yield* h.settle
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        yield* Deferred.succeed(signed, undefined)
+        yield* body(h, first)
+        expect(h.activities.reused()).toStrictEqual([])
+      }).pipe(Effect.provide(Harness.layer(h)))
+    })
+
+  it.effect("ends with a Gap when fill keeps failing and no attempt can land", () => {
+    let fills = 0
+    return cancelledBeforeBroadcast(
+      (submission) => ({
+        ...submission,
+        fill: () =>
+          Effect.suspend(() => {
+            fills += 1
+            return Effect.fail(unavailable)
+          })
+      }),
+      (h, first) =>
+        Effect.gen(function*() {
+          expect(yield* h.finish(first)).toStrictEqual({
+            _tag: "Cancelled",
+            attempts: h.signed("payment-1"),
+            sequence: "Gap",
+            filler: undefined
+          })
+          // `fill` and its two retries
+          expect(fills).toBe(3)
+          expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Cancelled"])
+          // the allocation is ended: the lane only holds the later sequence
+          const allocations = yield* (yield* Sequencer.Sequencer).allocations(lane)
+          expect(allocations.map((allocation) => allocation.sequence)).toStrictEqual([BigInt(1)])
+        })
+    )
+  })
+
+  it.effect("keeps observing a filler whose broadcasts fail after the node took it", () => {
+    let sends = 0
+    return cancelledBeforeBroadcast(
+      (submission) => ({
+        ...submission,
+        // the node takes the filler, and its answer is lost
+        broadcast: (attempt) =>
+          Effect.suspend(() => {
+            if (!attempt.signed.endsWith(":fill")) return submission.broadcast(attempt)
+            sends += 1
+            return Effect.andThen(submission.broadcast(attempt), Effect.fail(unavailable))
+          })
+      }),
+      (h, first) =>
+        Effect.gen(function*() {
+          yield* h.settle
+          yield* h.pass(600)
+          const filler = h.events.flatMap((event) => event._tag === "Signed" && event.filler ? [event.signed] : [])[0]
+          expect(sends).toBeGreaterThanOrEqual(9)
+          expect(first.pollUnsafe()).toBeUndefined()
+          expect(yield* h.chain.mempool).toContain(filler?.hash)
+          yield* h.chain.mine()
+          expect(yield* h.finish(first)).toMatchObject({ _tag: "Cancelled", sequence: "Filled", filler })
+        })
+    )
+  })
+
+  it.effect("ends with a Gap when the broadcast of the filler keeps failing and no attempt can land", () => {
+    let sends = 0
+    return cancelledBeforeBroadcast(
+      (submission) => ({
+        ...submission,
+        broadcast: (attempt) =>
+          Effect.suspend(() => {
+            if (!attempt.signed.endsWith(":fill")) return submission.broadcast(attempt)
+            sends += 1
+            return Effect.fail(unavailable)
+          })
+      }),
+      (h, first) =>
+        Effect.gen(function*() {
+          const outcome = yield* h.finish(first)
+          const filler = h.events.flatMap((event) => event._tag === "Signed" && event.filler ? [event.signed] : [])[0]
+          expect(filler).toBeDefined()
+          expect(outcome).toStrictEqual({
+            _tag: "Cancelled",
+            attempts: h.signed("payment-1").filter((attempt) => attempt.hash !== filler?.hash),
+            sequence: "Gap",
+            filler
+          })
+          // three broadcasts, each retried twice
+          const names = h.activities.names()
+          expect(names.filter((name) => name.includes("fill") || name.startsWith("rebroadcast"))).toStrictEqual([
+            "fill/1/1",
+            "broadcast-fill/1",
+            "rebroadcast/1/1",
+            "rebroadcast/2/1"
+          ])
+          expect(sends).toBe(9)
+        })
+    )
+  })
+
+  it.effect("calls fill again after rebroadcastAfter while the original can still land", () =>
+    Effect.gen(function*() {
+      let failures = 4
+      const h = yield* Harness.make({
+        lane: "Counter",
+        submission: (submission) => ({
+          ...submission,
+          fill: (options) =>
+            Effect.suspend(() => {
+              failures -= 1
+              return failures >= 0 ? Effect.fail(unavailable) : submission.fill!(options)
+            })
+        })
+      })
+      yield* Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [original] = h.signed("payment-1")
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        // `fill` and its two retries failed: the original is observed
+        yield* h.pass(10)
+        expect(h.signed("payment-1")).toHaveLength(1)
+        expect(yield* h.chain.mempool).toStrictEqual([original?.hash])
+        yield* h.pass(30)
+        const [, filler] = h.signed("payment-1")
+        expect(yield* h.chain.mempool).toStrictEqual([filler?.hash])
+        expect(h.activities.names().filter((name) => name.startsWith("fill/"))).toStrictEqual(["fill/1/1", "fill/2/1"])
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toStrictEqual({
+          _tag: "Cancelled",
+          attempts: [original],
+          sequence: "Filled",
+          filler
+        })
+        expect(h.activities.reused()).toStrictEqual([])
+      }).pipe(Effect.provide(Harness.layer(h)))
+    }))
+
+  scenario(
+    "reports the original when it lands while fill keeps failing",
+    {
+      lane: "Counter",
+      submission: (submission) => ({ ...submission, fill: () => Effect.fail(unavailable) })
+    },
+    (h) =>
+      Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [original] = h.signed("payment-1")
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        yield* h.pass(70)
+        expect(h.signed("payment-1")).toHaveLength(1)
+        expect(h.activities.names().filter((name) => name.startsWith("fill/")).length).toBeGreaterThan(1)
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash: original?.hash })
+      })
+  )
+
+  scenario(
+    "calls fill once when the fee of the filler is above the cap",
+    { lane: "Counter", policy: { feeCap: BigInt(105) } },
+    (h) =>
+      Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [original] = h.signed("payment-1")
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        yield* h.pass(100)
+        expect(h.signed("payment-1")).toHaveLength(1)
+        expect(h.activities.names().filter((name) => name.startsWith("fill/"))).toStrictEqual(["fill/1/1"])
         yield* h.chain.mine()
         expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash: original?.hash })
       })

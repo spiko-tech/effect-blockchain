@@ -75,7 +75,7 @@ jobs:
           anvil --silent &
           timeout 30 bash -c 'until cast block-number --rpc-url http://127.0.0.1:8545; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/evm/test/EvmRelayer.anvil.test.ts packages/evm/test/EvmIndexer.anvil.test.ts packages/evm/test/EvmContract.anvil.test.ts --no-file-parallelism
+        run: pnpm vitest run packages/evm/test/EvmRelayer.anvil.test.ts packages/evm/test/EvmSubmission.anvil.test.ts packages/evm/test/EvmIndexer.anvil.test.ts packages/evm/test/EvmContract.anvil.test.ts --no-file-parallelism
         env:
           ANVIL_RPC_URL: http://127.0.0.1:8545
 
@@ -92,7 +92,7 @@ jobs:
           docker run --detach --publish 5050:5050 shardlabs/starknet-devnet-rs@sha256:837a1286939a98cfadd0804a98397df4f1de5b773d3ebb94bcb9cc5fe8e8f004 --seed 0 --state-archive-capacity full # shardlabs/starknet-devnet-rs:0.7.1
           timeout 60 bash -c 'until curl --silent --fail http://127.0.0.1:5050/is_alive; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/starknet/test/StarknetRelayer.devnet.test.ts packages/starknet/test/StarknetIndexer.devnet.test.ts
+        run: pnpm vitest run packages/starknet/test/StarknetRelayer.devnet.test.ts packages/starknet/test/StarknetSubmission.devnet.test.ts packages/starknet/test/StarknetIndexer.devnet.test.ts --no-file-parallelism
         env:
           STARKNET_DEVNET_RPC_URL: http://127.0.0.1:5050
 
@@ -112,7 +112,10 @@ jobs:
           # friendbot starts after the RPC: fund an account nobody holds the key of
           timeout 60 bash -c 'until curl -sf "http://127.0.0.1:8000/friendbot?addr=GD7777777777777777777777777777777777777777777777777773DB"; do sleep 2; done'
       - name: Test
-        run: pnpm vitest run packages/stellar/test/StellarRelayer.quickstart.test.ts
+        # the submission scenarios run after the relayer's tests: their fee bumps raise the recent fees of the node
+        run: |
+          pnpm vitest run packages/stellar/test/StellarRelayer.quickstart.test.ts
+          pnpm vitest run packages/stellar/test/StellarSubmission.quickstart.test.ts
         env:
           QUICKSTART_RPC_URL: http://127.0.0.1:8000/rpc
 
@@ -133,7 +136,7 @@ jobs:
           solana-test-validator --reset --quiet --ledger "$RUNNER_TEMP/ledger" &
           timeout 60 bash -c 'until solana cluster-version --url http://127.0.0.1:8899; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts
+        run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts packages/solana/test/SolanaSubmission.validator.test.ts --no-file-parallelism
         env:
           SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
 

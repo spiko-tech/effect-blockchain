@@ -200,18 +200,34 @@ const MINIMUM_REPLACEMENT_PERCENT = BigInt(110)
 const raise = (fee: bigint, percent: bigint): bigint =>
   BigInt_.max((fee * percent + BigInt(99)) / BigInt(100), fee + BigInt(1))
 
-// Both fees of `last` times `percent`, and at least `market` where it is higher: a fee under the market's would be
-// accepted by the pool and still not mined
-const replacementFees = (
+// The fees of a transaction that replaces one signed with `last`. Both fees are multiplied by the higher of
+// `policy.feeMultiplier` and the node's minimum, and are at least those of `market` where it is higher: a fee under
+// the market's would be accepted by the pool and still not mined. `market` is read only under the cap.
+const replacementFees = Effect.fnUntraced(function*<E, R>(
   last: EvmRelayer.EvmFees,
-  percent: bigint,
-  market: EvmRelayer.EvmFees | undefined
-): EvmRelayer.EvmFees => ({
-  maxFeePerGas: BigInt_.max(raise(last.maxFeePerGas, percent), market?.maxFeePerGas ?? BigInt(0)),
-  maxPriorityFeePerGas: BigInt_.max(
-    raise(last.maxPriorityFeePerGas, percent),
-    market?.maxPriorityFeePerGas ?? BigInt(0)
+  policy: Submission.Policy,
+  market: Effect.Effect<EvmRelayer.EvmFees | undefined, E, R>
+) {
+  const percent = BigInt_.max(
+    // a multiplier near the largest finite number overflows once in hundredths: any such fee is above every cap
+    BigInt(Math.min(Math.round(policy.feeMultiplier * 100), Number.MAX_SAFE_INTEGER)),
+    MINIMUM_REPLACEMENT_PERCENT
   )
+  const { feeCap } = policy
+  if (feeCap !== undefined && raise(last.maxFeePerGas, percent) > feeCap) {
+    return yield* new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
+  }
+  const current = yield* market
+  const raised = BigInt_.max(raise(last.maxFeePerGas, percent), current?.maxFeePerGas ?? BigInt(0))
+  const maxFeePerGas = feeCap === undefined ? raised : BigInt_.min(raised, feeCap)
+  return {
+    maxFeePerGas,
+    // EIP-1559: a priority fee above the max fee is invalid
+    maxPriorityFeePerGas: BigInt_.min(
+      BigInt_.max(raise(last.maxPriorityFeePerGas, percent), current?.maxPriorityFeePerGas ?? BigInt(0)),
+      maxFeePerGas
+    )
+  } satisfies EvmRelayer.EvmFees
 })
 
 /**
@@ -238,7 +254,8 @@ const replacementFees = (
  *   bounds `maxFeePerGas`: a multiplied fee above it fails with `FeeCapReached`, and the fee of the new estimate is
  *   lowered to it. It never fails with `NotReplaceableYet`.
  * - `fill`: signs a transfer of 0 to the zero address at `sequence`, which runs no code, with the gas and fees of
- *   `EvmRelayer.estimateFees`, and fees that replace the last attempt when there is one.
+ *   `EvmRelayer.estimateFees`. With attempts, its fees are those `replace` would offer from the last one, the new
+ *   estimate being the market's, and it fails with `FeeCapReached` as `replace` does. `prepared` is not read.
  *
  * @since 0.14.0
  * @category constructors
@@ -334,24 +351,10 @@ export const make = (options: {
     replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
       const relayer = yield* EvmRelayer.EvmRelayer
       const last = Arr.lastNonEmpty(attempts)
-      const percent = BigInt_.max(
-        // a multiplier near the largest finite number overflows once in hundredths: any such fee is above every cap
-        BigInt(Math.min(Math.round(policy.feeMultiplier * 100), Number.MAX_SAFE_INTEGER)),
-        MINIMUM_REPLACEMENT_PERCENT
-      )
-      const { feeCap } = policy
-      if (feeCap !== undefined && raise(last.fees.maxFeePerGas, percent) > feeCap) {
-        return yield* new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
-      }
-      const fees = replacementFees(last.fees, percent, yield* marketFees(relayer, intent))
-      const maxFeePerGas = feeCap === undefined ? fees.maxFeePerGas : BigInt_.min(fees.maxFeePerGas, feeCap)
-      return yield* signAttempt(intent, last.nonce, last.gas, {
-        maxFeePerGas,
-        // EIP-1559: a priority fee above the max fee is invalid
-        maxPriorityFeePerGas: BigInt_.min(fees.maxPriorityFeePerGas, maxFeePerGas)
-      })
+      const fees = yield* replacementFees(last.fees, policy, marketFees(relayer, intent))
+      return yield* signAttempt(intent, last.nonce, last.gas, fees)
     }),
-    fill: Effect.fnUntraced(function*({ attempts, sequence }) {
+    fill: Effect.fnUntraced(function*({ attempts, policy, sequence }) {
       const relayer = yield* EvmRelayer.EvmRelayer
       // EIP-7702 (https://eips.ethereum.org/EIPS/eip-7702): a transfer to the signer itself would run the code its
       // account delegates to. The zero address has no code and no key to delegate with.
@@ -362,7 +365,7 @@ export const make = (options: {
         transfer,
         sequence,
         gas,
-        last === undefined ? fees : replacementFees(last.fees, MINIMUM_REPLACEMENT_PERCENT, fees)
+        last === undefined ? fees : yield* replacementFees(last.fees, policy, Effect.succeed(fees))
       )
     })
   }
@@ -379,15 +382,16 @@ export const make = (options: {
  * node. An application that knows more, such as one sending through a single node, adds its own cases.
  *
  * @example
+ * import type * as Submission from "@effect-blockchain/core/Submission"
  * import * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
  *
  * // an account that is never funded again: a refusal for its balance also ends the broadcast
- * const isFinal = (error: EvmSubmission.EvmSubmissionError, step: string): boolean =>
+ * const isFinal = (error: EvmSubmission.EvmSubmissionError, step: Submission.Step): boolean =>
  *   EvmSubmission.isFinal(error, step) ||
  *   (step === "broadcast" && error._tag === "EvmBroadcastError" && error.reason._tag === "InsufficientFunds")
  *
  * @since 0.14.0
  * @category errors
  */
-export const isFinal = (error: EvmSubmissionError, step: string): boolean =>
+export const isFinal = (error: EvmSubmissionError, step: Submission.Step): boolean =>
   step === "prepare" && error._tag === "EvmSimulationError"

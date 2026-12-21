@@ -440,7 +440,8 @@ describe("EvmSubmission", () => {
         const { calls, run } = setup({
           estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) })
         })
-        const filler = yield* run(fill({ intent, sequence: BigInt(5), attempts: [] }))
+        const policy = yield* Submission.makePolicy()
+        const filler = yield* run(fill({ intent, prepared, sequence: BigInt(5), attempts: [], policy }))
         // a transfer to the signer itself would run the code an EIP-7702 account delegates to
         const transfer = { to: NULL_ADDRESS, value: BigInt(0) }
         expect(calls).toStrictEqual([
@@ -450,17 +451,34 @@ describe("EvmSubmission", () => {
         expect(filler).toMatchObject({ nonce: BigInt(5), gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) })
       }))
 
-    it.effect("replaces the last attempt: 10% above its fees, or the estimate when higher", () =>
+    it.effect("replaces the last attempt as replace does, or with the estimate when higher", () =>
       Effect.gen(function*() {
         const cheap = setup({ estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) }) })
         const attempts = [attempt(1, fees(gwei(8), gwei(1))), attempt(2)]
-        expect((yield* cheap.run(fill({ intent, sequence: BigInt(5), attempts }))).fees).toStrictEqual(
-          fees(gwei(22), BigInt(2_200_000_000))
-        )
+        const filling = (policy: Submission.Policy) => fill({ intent, prepared, sequence: BigInt(5), attempts, policy })
+        const policy = yield* Submission.makePolicy()
+        expect((yield* cheap.run(filling(policy))).fees).toStrictEqual(fees(gwei(25), BigInt(2_500_000_000)))
+        // a multiplier under the 10% a node asks for still replaces the attempt
+        const low = yield* Submission.makePolicy({ feeMultiplier: 1 })
+        expect((yield* cheap.run(filling(low))).fees).toStrictEqual(fees(gwei(22), BigInt(2_200_000_000)))
         const dear = setup({ estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(50), gwei(1)) }) })
-        expect((yield* dear.run(fill({ intent, sequence: BigInt(5), attempts }))).fees).toStrictEqual(
-          fees(gwei(50), BigInt(2_200_000_000))
-        )
+        expect((yield* dear.run(filling(policy))).fees).toStrictEqual(fees(gwei(50), BigInt(2_500_000_000)))
+      }))
+
+    it.effect("fails with FeeCapReached when the fees that replace the last attempt are above the cap", () =>
+      Effect.gen(function*() {
+        const { run } = setup({ estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(90), gwei(1)) }) })
+        const filling = (feeCap: bigint) =>
+          Effect.flatMap(
+            Submission.makePolicy({ feeCap }),
+            (policy) => run(fill({ intent, prepared, sequence: BigInt(5), attempts: [attempt(1)], policy }))
+          )
+        expect(yield* Effect.flip(filling(gwei(25) - BigInt(1)))).toMatchObject({
+          _tag: "Unreplaceable",
+          reason: { _tag: "FeeCapReached" }
+        })
+        // the estimate is lowered to the cap
+        expect((yield* filling(gwei(30))).fees).toStrictEqual(fees(gwei(30), BigInt(2_500_000_000)))
       }))
   })
 

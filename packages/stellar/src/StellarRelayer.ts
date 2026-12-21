@@ -4,9 +4,11 @@
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#stateless-relayer).
  *
  * The fee per operation is a maximum: a ledger charges what its inclusion needed, at least the network minimum of 100
- * stroops per operation. A signed transaction can only enter a ledger up to its `maxLedger`: past it, signing again
- * with the same sequence number is safe. A node holds the transactions of the ledgers it retains, about 7 days by
- * default: past that, a transaction that succeeded reads `NotFound`, so store its final status.
+ * stroops per operation. A signed transaction can only enter a ledger below its `maxLedger`, an exclusive bound
+ * (`isTooLate` in https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp): once
+ * the latest ledger is above it, signing again with the same sequence number is safe. A node holds the transactions of
+ * the ledgers it retains, about 7 days by default: past that, a transaction that succeeded reads `NotFound`, so store
+ * its final status.
  *
  * A validator queues one transaction per source account. While it holds one, it answers `TRY_AGAIN_LATER` to another
  * transaction of that account, and takes a fee bump of the same sequence number only when its inclusion fee per
@@ -133,7 +135,8 @@ export type StellarTransactionStatus =
 /**
  * A transaction signed by {@link StellarRelayer.sign} or wrapped by `feeBump`: `signed` is the base64
  * `TransactionEnvelope` XDR `broadcast` takes, `hash` its transaction hash, `sequence` the sequence number it uses and
- * `maxLedger` the last ledger that can hold it, which `fetchTransactionStatus` and `awaitConfirmation` take.
+ * `maxLedger` the exclusive upper bound of the ledgers that can hold it, which `fetchTransactionStatus` and
+ * `awaitConfirmation` take.
  *
  * @since 0.2.0
  * @category models
@@ -253,6 +256,7 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * Signs a transaction of `operations` (each a base64 `Operation` XDR, at most 100) from the account
    * `signer.address` without sending it. A missing `sequence` is the account's sequence number plus 1, missing `fees`
    * come from the layer's fee strategy, and a missing `maxLedger` is the latest ledger plus the layer's `validity`.
+   * `maxLedger` is an exclusive bound: the transaction can enter the ledgers below it.
    * With `sequence` and `maxLedger`, the account is not read.
    *
    * A single `invokeHostFunction` operation is simulated. The transaction gets its footprint and resources from the
@@ -380,9 +384,9 @@ export class StellarRelayer extends Context.Service<StellarRelayer, {
    * The status of the transaction as the answering endpoint sees it. An endpoint behind the head, or one that no
    * longer retains the transaction's ledger, answers `NotFound` for a transaction another one has in a ledger.
    *
-   * `maxLedger` is the upper bound of the transaction's `ledgerBounds`: with it, an unknown transaction is `Expired`
-   * once the endpoint's latest ledger is above it, as no later ledger can hold it. It stays `NotFound` when the
-   * endpoint retains no ledger up to `maxLedger`, and so cannot tell.
+   * `maxLedger` is the upper bound of the transaction's `ledgerBounds`, which is exclusive: with it, an unknown
+   * transaction is `Expired` once the endpoint's latest ledger is above it, as neither that ledger nor a later one can
+   * hold it. It stays `NotFound` when the endpoint retains no ledger up to `maxLedger`, and so cannot tell.
    */
   readonly fetchTransactionStatus: (
     options: StellarTransactionStatusOptions
@@ -494,8 +498,10 @@ const LayerOptions = Schema.Struct({
  * Builds a {@link StellarRelayer} over the provided {@link StellarRpc.StellarRpc}. `confirmations` overrides the
  * network's default (0), as in `StellarIndexer.layer`: both agree on the last confirmed ledger. `fees` (default
  * {@link defaultFees}) prices the transactions signed without `fees` from the inclusion fees of `getFeeStats`,
- * classic or Soroban, and `validity` (default 60, about 5 minutes, at least 1) is the number of ledgers after the
- * latest one that a transaction signed without `maxLedger` can enter. `resourceFeeMultiplier` (default 1, at least 1,
+ * classic or Soroban, and `validity` (default 60, about 5 minutes, at least 1) is what `sign` adds to the latest
+ * ledger for the `maxLedger` of a transaction signed without one. As `maxLedger` is exclusive, a transaction signed
+ * with `validity` N can enter the N - 1 ledgers after the latest one, and none with a `validity` of 1.
+ * `resourceFeeMultiplier` (default 1, at least 1,
  * to the hundredth) scales the simulated resource fee of a Soroban invocation, as a margin against
  * `invokeHostFunctionInsufficientRefundableFee`. Fails with a `Config.ConfigError` naming the option when an option
  * is out of its range.

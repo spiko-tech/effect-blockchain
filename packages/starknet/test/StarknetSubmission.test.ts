@@ -504,7 +504,7 @@ describe("StarknetSubmission", () => {
 
   describe("fill", () => {
     scenario(
-      "signs nothing when the fees that replace the last attempt cannot be encoded",
+      "signs nothing when the fees that replace the last attempt cannot be encoded or are above the cap",
       (h) =>
         Effect.gen(function*() {
           const last = yield* h.submission.sign({
@@ -513,8 +513,16 @@ describe("StarknetSubmission", () => {
             sequence: BigInt(7),
             previous: []
           })
-          const error = yield* Effect.flip(h.signFiller({ intent, sequence: BigInt(7), attempts: [last] }))
-          expect(error._tag).toBe("StarknetSignerError")
+          const filling = (policy: Submission.Policy, attempts: ReadonlyArray<typeof last>) =>
+            h.signFiller({ intent, prepared, sequence: BigInt(7), attempts, policy })
+          const capReached = { _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } }
+          expect(yield* Effect.flip(filling(yield* policyOf(), [last]))).toMatchObject(capReached)
+          // 3750 + 1: the cap bounds the L2 gas price plus the tip, as for `replace`
+          const first = yield* h.first
+          expect(yield* Effect.flip(filling(yield* policyOf({ feeCap: BigInt(3_750) }), [first]))).toMatchObject(
+            capReached
+          )
+          expect((yield* filling(yield* policyOf({ feeCap: BigInt(3_751) }), [first])).signed.tip).toBe(BigInt(1))
         })
     )
 
@@ -535,7 +543,25 @@ describe("StarknetSubmission", () => {
             policy: yield* policyOf({ feeMultiplier: 2 })
           })
           h.calls.length = 0
-          const filler = yield* h.signFiller({ intent, sequence: BigInt(7), attempts: [first, second] })
+          // a multiplier of 1 gives the 10% the sequencer asks for
+          const filler = yield* h.signFiller({
+            intent,
+            prepared,
+            sequence: BigInt(7),
+            attempts: [first, second],
+            policy: yield* policyOf({ feeMultiplier: 1 })
+          })
+          const raised = yield* h.signFiller({
+            intent,
+            prepared,
+            sequence: BigInt(7),
+            attempts: [first, second],
+            policy: yield* policyOf({ feeMultiplier: 2 })
+          })
+          expect(raised.signed).toMatchObject({
+            tip: BigInt(2),
+            resourceBounds: { l2Gas: { maxPricePerUnit: BigInt(12_004) } }
+          })
           expect(h.calls).toStrictEqual([])
           const { l1DataGas, l1Gas, l2Gas } = second.signed.resourceBounds
           expect(filler).toStrictEqual({
@@ -564,7 +590,13 @@ describe("StarknetSubmission", () => {
     scenario("prices the empty INVOKE at the account's nonce when nothing was signed", (h) =>
       Effect.gen(function*() {
         // the sequence is ahead of the account's nonce: the estimate would refuse it
-        const filler = yield* h.signFiller({ intent, sequence: BigInt(9), attempts: [] })
+        const filler = yield* h.signFiller({
+          intent,
+          prepared,
+          sequence: BigInt(9),
+          attempts: [],
+          policy: yield* policyOf()
+        })
         expect(h.calls).toStrictEqual([`fetchNonce ${ADDRESS}`, "estimateFee at nonce 7 with 0 signature felts"])
         expect(filler).toMatchObject({
           nonce: BigInt(9),
@@ -631,7 +663,13 @@ describe("StarknetSubmission", () => {
       Effect.gen(function*() {
         const { schemas } = h.submission
         const attempt = yield* h.first
-        const filler = yield* h.signFiller({ intent, sequence: BigInt(7), attempts: [attempt] })
+        const filler = yield* h.signFiller({
+          intent,
+          prepared,
+          sequence: BigInt(7),
+          attempts: [attempt],
+          policy: yield* policyOf()
+        })
         expect(roundTrip(schemas.intent, intent)).toStrictEqual(intent)
         expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
         expect(roundTrip(schemas.attempt, attempt)).toStrictEqual(attempt)
@@ -688,7 +726,13 @@ describe("StarknetSubmission", () => {
       Effect.gen(function*() {
         const { schemas } = h.submission
         const attempt = yield* h.first
-        const filler = yield* h.signFiller({ intent, sequence: BigInt(7), attempts: [attempt] })
+        const filler = yield* h.signFiller({
+          intent,
+          prepared,
+          sequence: BigInt(7),
+          attempts: [attempt],
+          policy: yield* policyOf()
+        })
         const outcome = TransactionWorkflow.Outcome(schemas)
         const attempts = [attempt]
         const outcomes: ReadonlyArray<typeof outcome.Type> = [

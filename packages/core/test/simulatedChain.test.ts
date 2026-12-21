@@ -337,15 +337,28 @@ describe("simulatedChain", () => {
       if (fill === undefined) return expect.unreachable("a Counter lane has a fill")
       // the submission is abandoned with one attempt in the mempool, at the sequence 0
       const { attempt } = yield* start(chain)
-      const filler = yield* fill({ intent, sequence: BigInt(0), attempts: [attempt] })
+      const prepared = yield* chain.submission.prepare(intent)
+      const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
+      // a multiplier under the node's minimum still replaces the attempt
+      const filler = yield* fill({ intent, prepared, sequence: BigInt(0), attempts: [attempt], policy })
       expect(filler).toMatchObject({ sequence: BigInt(0), fee: BigInt(110) })
+      const capped = yield* Effect.flip(
+        fill({ intent, prepared, sequence: BigInt(0), attempts: [attempt], policy: { ...policy, feeCap: BigInt(109) } })
+      )
+      expect(capped).toBeInstanceOf(Submission.Unreplaceable)
       yield* chain.submission.broadcast(filler)
       yield* chain.mine()
       expect(yield* chain.submission.observe({ intent, attempts: [attempt, filler], sequence: BigInt(0) }))
         .toStrictEqual({ _tag: "Confirmed", hash: filler.hash, block: BigInt(1) })
 
       // a sequence allocated and never signed
-      const empty = yield* fill({ intent: { ...intent, id: "transfer-2" }, sequence: BigInt(1), attempts: [] })
+      const empty = yield* fill({
+        intent: { ...intent, id: "transfer-2" },
+        prepared,
+        sequence: BigInt(1),
+        attempts: [],
+        policy
+      })
       expect(empty).toMatchObject({ sequence: BigInt(1), fee: BigInt(100) })
 
       expect((yield* SimulatedChain.make({ lane: "Lease" })).submission.fill).toBeUndefined()

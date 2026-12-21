@@ -222,9 +222,15 @@ export interface Policy {
   readonly rebroadcastAfter: Duration.Duration
   /** How long the attempts may stay out of a block before `replace` is called. */
   readonly replaceAfter: Duration.Duration
-  /** What `replace` multiplies the fee of the last attempt by, at least 1. */
+  /**
+   * What `replace` multiplies the fee of the last attempt by, at least 1. A chain adapter raises the fee to the
+   * minimum its nodes take for a replacement when the multiplier gives less.
+   */
   readonly feeMultiplier: number
-  /** The highest fee `replace` may offer, in the unit of the chain's attempt fee, or `undefined` for no cap. */
+  /**
+   * The highest fee `replace` and `fill` may offer to replace an attempt, in the unit of the chain's attempt fee, or
+   * `undefined` for no cap.
+   */
   readonly feeCap: bigint | undefined
   /** The most attempts one submission may sign, replacements and attempts signed after an expiry included. */
   readonly maxAttempts: number
@@ -348,6 +354,15 @@ export const bumpFee = (
 }
 
 /**
+ * The steps of a {@link Submission} whose error a caller asks an adapter's `isFinal` about. `replace` and `fill` sign,
+ * and count as `sign`. `sequence` is the read of the `floor` of the lane.
+ *
+ * @since 0.6.0
+ * @category models
+ */
+export type Step = "prepare" | "sequence" | "sign" | "broadcast" | "observe"
+
+/**
  * The submission of one transaction on a chain, in steps a caller stores one by one: see the steps in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission). `Intent` is what
  * to send, `Prepared` its simulated gas and fees, `A` the chain's {@link Attempt}, `Reason` why a transaction failed
@@ -413,9 +428,10 @@ export interface Submission<
     readonly sequence: bigint | undefined
   }) => Effect.Effect<Observation<Hash, Reason>, E, R>
   /**
-   * Signs an attempt that can only land when none of `attempts` does, without sending it, with the fee
-   * {@link bumpFee} gives from the last attempt and `policy`. Fails with an {@link Unreplaceable} when that fee is
-   * above the cap or the chain cannot replace the attempts now.
+   * Signs an attempt that can only land when none of `attempts` does, without sending it. Its fee is at least the
+   * one {@link bumpFee} gives from the last attempt and `policy`: an adapter raises it to the minimum its nodes take
+   * for a replacement. Fails with an {@link Unreplaceable} when that fee is above the cap or the chain cannot replace
+   * the attempts now.
    */
   readonly replace: (options: {
     readonly intent: Intent
@@ -425,14 +441,18 @@ export interface Submission<
   }) => Effect.Effect<A, Unreplaceable | E, R>
   /**
    * Signs a transaction that does nothing but use `sequence`, without sending it, replacing `attempts` when there are
-   * some: it closes the gap a submission abandoned after its allocation would leave on a `Counter` lane. A chain whose
-   * lanes leave no gap has no `fill`.
+   * some: it closes the gap a submission abandoned after its allocation would leave on a `Counter` lane. `prepared` is
+   * the one of the abandoned submission, which took its sequence after `prepare`. With `attempts`, the fee is the one
+   * `replace` would offer from the last attempt and `policy`, and it fails with an {@link Unreplaceable} of reason
+   * `FeeCapReached` when that fee is above the cap. A chain whose lanes leave no gap has no `fill`.
    */
   readonly fill?:
     | ((options: {
       readonly intent: Intent
+      readonly prepared: Prepared
       readonly sequence: bigint
       readonly attempts: ReadonlyArray<A>
-    }) => Effect.Effect<A, E, R>)
+      readonly policy: Policy
+    }) => Effect.Effect<A, Unreplaceable | E, R>)
     | undefined
 }

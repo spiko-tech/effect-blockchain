@@ -92,7 +92,8 @@ describe("TransactionWorkflow", () => {
       policy,
       isFinal: (error, step) => {
         expect(error).type.toBe<RpcError>()
-        expect(step).type.toBe<TransactionWorkflow.Step>()
+        expect(step).type.toBe<Submission.Step>()
+        expect<TransactionWorkflow.Step>().type.toBe<Submission.Step>()
         return false
       }
     })

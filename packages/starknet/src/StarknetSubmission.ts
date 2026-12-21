@@ -252,19 +252,17 @@ const raise = (value: bigint, feeMultiplier: number) =>
 
 type Fees = Pick<StarknetSubmissionAttempt["signed"], "resourceBounds" | "tip">
 
-// the fees of a transaction that replaces `last` at its nonce: only the tip and the L2 gas price count
-const raisedFees = Effect.fnUntraced(function*(last: Fees, feeMultiplier: number) {
+// The fees of a transaction that replaces `last` at its nonce: only the tip and the L2 gas price count. Fees above
+// the cap, or clamped to their encoding, would not replace it: nothing is signed
+const raisedFees = Effect.fnUntraced(function*(last: Fees, policy: Submission.Policy) {
   const { l2Gas } = last.resourceBounds
-  return {
-    resourceBounds: {
-      ...last.resourceBounds,
-      l2Gas: { ...l2Gas, maxPricePerUnit: yield* raise(l2Gas.maxPricePerUnit, feeMultiplier) }
-    },
-    tip: yield* raise(last.tip, feeMultiplier)
+  const price = yield* raise(l2Gas.maxPricePerUnit, policy.feeMultiplier)
+  const tip = yield* raise(last.tip, policy.feeMultiplier)
+  if (tip > MAX_TIP || price > MAX_PRICE || (policy.feeCap !== undefined && price + tip > policy.feeCap)) {
+    return yield* new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
   }
+  return { resourceBounds: { ...last.resourceBounds, l2Gas: { ...l2Gas, maxPricePerUnit: price } }, tip }
 })
-
-const feeCapReached = new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
 
 // the `__execute__` calldata of an empty `Array<Call>` (SNIP-6): the account runs nothing and its nonce is used
 const NO_CALLS = ["0x0"]
@@ -299,10 +297,7 @@ const TXN_HASH_NOT_FOUND = 29
  * @since 0.12.0
  * @category errors
  */
-export const isFinal = (
-  error: StarknetSubmissionError,
-  step: "prepare" | "sequence" | "sign" | "broadcast" | "observe"
-): boolean => {
+export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): boolean => {
   if (step === "prepare") return error._tag === "StarknetSimulationError"
   if (step === "broadcast") {
     return error._tag === "StarknetBroadcastError" && error.reason._tag === "ValidationFailure"
@@ -323,10 +318,10 @@ export const isFinal = (
  * - `sign` signs the prepared fees at the allocated nonce and sends no request. Without a sequence it reads the
  *   account's nonce, as `StarknetRelayer.sign` does.
  * - `broadcast` is the relayer's: a node that already knows the hash is a success.
- * - `fill` signs an `INVOKE` with an empty call list, which only uses the nonce. With attempts it takes the fees of
- *   the last one, raised by {@link REPLACEMENT_PERCENT} so that it replaces them, and sends no request. Without one
- *   it prices the empty `INVOKE` with `starknet_estimateFee` and `StarknetRelayer.defaultFees`. OpenZeppelin and
- *   Argent accounts run an empty call list.
+ * - `fill` signs an `INVOKE` with an empty call list, which only uses the nonce. With attempts it takes the fees
+ *   `replace` would offer from the last one, sends no request, and fails with `FeeCapReached` as `replace` does.
+ *   Without one it prices the empty `INVOKE` with `starknet_estimateFee` and `StarknetRelayer.defaultFees`, and
+ *   `prepared` is not read. OpenZeppelin and Argent accounts run an empty call list.
  *
  * **Observations**
  *
@@ -435,17 +430,11 @@ export const make = (options: {
     }),
     replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
       const last = Arr.lastNonEmpty(attempts)
-      const fees = yield* raisedFees(last.signed, policy.feeMultiplier)
-      const price = fees.resourceBounds.l2Gas.maxPricePerUnit
-      if (
-        fees.tip > MAX_TIP || price > MAX_PRICE || (policy.feeCap !== undefined && price + fees.tip > policy.feeCap)
-      ) {
-        return yield* feeCapReached
-      }
+      const fees = yield* raisedFees(last.signed, policy)
       const relayer = yield* StarknetRelayer.StarknetRelayer
       return yield* toAttempt(yield* relayer.sign({ signer, calls: intent.calls, nonce: last.nonce, fees }))
     }),
-    fill: Effect.fnUntraced(function*({ attempts, sequence }) {
+    fill: Effect.fnUntraced(function*({ attempts, policy, sequence }) {
       const rpc = yield* StarknetRpc.StarknetRpc
       const draft = {
         type: "INVOKE" as const,
@@ -468,15 +457,7 @@ export const make = (options: {
         fees = StarknetRelayer.defaultFees(estimate)
       } else {
         // the bounds of an attempt cover an `INVOKE` that runs no call
-        fees = yield* Effect.orDie(raisedFees(last.signed, 1))
-        // fees clamped to their encoding would not replace the attempt: nothing is signed
-        if (fees.tip > MAX_TIP || fees.resourceBounds.l2Gas.maxPricePerUnit > MAX_PRICE) {
-          return yield* new StarknetSignerError({
-            cause: new Error(
-              "StarknetSubmission: the fees that replace the last attempt are above what a transaction encodes"
-            )
-          })
-        }
+        fees = yield* raisedFees(last.signed, policy)
       }
       const unsigned = { ...draft, resourceBounds: fees.resourceBounds, tip: fees.tip }
       const hash = yield* Effect.try({
