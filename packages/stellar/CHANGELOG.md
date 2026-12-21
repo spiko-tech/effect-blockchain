@@ -1,5 +1,18 @@
 # @effect-blockchain/stellar
 
+## 0.15.0
+
+### Minor Changes
+
+- [#176](https://github.com/spiko-tech/effect-blockchain/pull/176) [`0fb1b00`](https://github.com/spiko-tech/effect-blockchain/commit/0fb1b00cb2d8f5f5467d70afe4800dcaa8b448b9) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `StellarRelayer` in `@effect-blockchain/stellar` 0.15.0 estimates before it signs. `estimateFees` returns the `fees` that `sign` takes, from an address or a signer: the inclusion fee of the layer's fee strategy and, for a Soroban invocation, `fees.soroban`, the `transactionData`, resource fee (with `resourceFeeMultiplier`) and unsigned authorization entries of one simulation. `sign` with those `fees` simulates nothing and signs the entries up to `maxLedger`, and with `sequence` and `maxLedger` too it sends no request: it no longer reads the account when both are given. `fetchSequence` reads the sequence number of an account with the ledger it was read at. `feeBump` takes `replaces`, the envelope a validator may still hold in its queue, and then offers at least `REPLACEMENT_FEE_MULTIPLIER` (10) times its inclusion fee per operation, the lowest fee stellar-core v30.0.0 accepts for a replacement. `StellarFees` gains the optional `soroban` field, of the new type `StellarSorobanFees`.
+
+- [#182](https://github.com/spiko-tech/effect-blockchain/pull/182) [`2ec9f2e`](https://github.com/spiko-tech/effect-blockchain/commit/2ec9f2e81fec8b13b2cfe6f90d5e3dd0586f7cb0) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Add `StellarSubmission` in `@effect-blockchain/stellar` 0.15.0: the `Submission` of `@effect-blockchain/core` 0.6.0 over `StellarRelayer`, for the `TransactionWorkflow` of `@effect-blockchain/workflow` 0.1.0. `StellarSubmission.make({ network, signer, channel, cosigners, validity })` serves one signing account: its intent is the operations as XDR, its lane a `Lease` on the account whose sequence number is used, `prepare` calls `estimateFees`, `sign` reuses the prepared fees and reads only the latest ledger, and an expired attempt is signed again at the same sequence number. `validity` is at least 2, as `maxLedger` is an exclusive bound, which the documentation of `StellarRelayer` now states: a transaction signed with `validity` N can enter the N - 1 ledgers after the latest one. `StellarRelayer` behaves as in 0.14.0. `prepare` refuses more than 100 operations. `replace` wraps the transaction in a fee bump of at least 10 times its inclusion fee per operation (`REPLACEMENT_FEE_MULTIPLIER`) and compares its total fee in stroops with `policy.feeCap`. `observe` answers `SequenceTaken` once the sequence number is used and every attempt is unknown at that ledger or later. `StellarSubmission.isFinal` is the `isFinal` of `TransactionWorkflow.make`, and `StellarSubmission.laneKey` names the lane of an account.
+
+### Patch Changes
+
+- Updated dependencies [[`851e30c`](https://github.com/spiko-tech/effect-blockchain/commit/851e30ceea9742eea6ed0440f933b5072255a51f), [`41dc470`](https://github.com/spiko-tech/effect-blockchain/commit/41dc47060f9bd2a06b388b4e9ae934db55d31a48)]:
+  - @effect-blockchain/core@0.6.0
+
 ## 0.14.0
 
 ### Minor Changes

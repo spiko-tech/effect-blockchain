@@ -1,5 +1,15 @@
 # @effect-blockchain/core
 
+## 0.6.0
+
+### Minor Changes
+
+- [#170](https://github.com/spiko-tech/effect-blockchain/pull/170) [`41dc470`](https://github.com/spiko-tech/effect-blockchain/commit/41dc47060f9bd2a06b388b4e9ae934db55d31a48) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Add the `Submission` module to `@effect-blockchain/core` 0.6.0: the shape of the submission of one transaction in steps a caller stores one by one (`prepare`, `lane`, `sign`, `broadcast`, `observe`, `replace` and the optional `fill`), with a schema for each value stored between two steps. `fill` takes the `prepared` values and the `policy` of the abandoned submission, and fails with `FeeCapReached` when the fee that replaces its attempts is above `feeCap`. It exports the `Attempt`, `Lane`, `Observation`, `AttemptStatus`, `Policy` and `Step` types, the `Observation` schema, the `Unreplaceable` error with its `FeeCapReached` and `NotReplaceableYet` reasons, and the helpers `observationOf`, `isFinal`, `landed`, `makePolicy` and `bumpFee`. `Step` names the steps an adapter's `isFinal` is asked about. `@effect-blockchain/evm` 0.14.0, `@effect-blockchain/starknet` 0.12.0, `@effect-blockchain/solana` 0.14.0 and `@effect-blockchain/stellar` 0.15.0 each build a `Submission`. See https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission.
+
+### Patch Changes
+
+- [#177](https://github.com/spiko-tech/effect-blockchain/pull/177) [`851e30c`](https://github.com/spiko-tech/effect-blockchain/commit/851e30ceea9742eea6ed0440f933b5072255a51f) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Add the `hash` and `reason` schemas to `Submission.schemas` in `@effect-blockchain/core` 0.6.0, next to the `observation` schema built from them, so that a caller can store the outcome of a submission: `@effect-blockchain/workflow` 0.1.0 builds the success schema of its workflow from them.
+
 ## 0.5.0
 
 ### Minor Changes

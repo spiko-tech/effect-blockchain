@@ -1,0 +1,12 @@
+# @effect-blockchain/workflow
+
+## 0.1.0
+
+### Minor Changes
+
+- [#177](https://github.com/spiko-tech/effect-blockchain/pull/177) [`851e30c`](https://github.com/spiko-tech/effect-blockchain/commit/851e30ceea9742eea6ed0440f933b5072255a51f) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Add the package `@effect-blockchain/workflow` 0.1.0: one on-chain transaction as a durable execution of `effect/workflow`, over the `Submission` of `@effect-blockchain/core` 0.6.0. `TransactionWorkflow.make({ name, submission, policy })` returns the workflow and the layer of its handler: it prepares, allocates a sequence, signs, awaits the `Signed` hook, broadcasts, observes every attempt, then rebroadcasts, replaces, signs again after an expiry, and ends with an `Outcome` (`Confirmed`, `Failed`, `SequenceTaken`, `Rejected`, `Cancelled` or `Abandoned`). `replace` and `fill` are retried twice inside their activity, as `broadcast` is: the attempts stay observed, `replace` is called again `replaceAfter` later and `fill` every `rebroadcastAfter`. Once no attempt can land, a `fill` that fails, or a `fill` transaction whose broadcast failed 3 times in a row, ends the execution with the sequence as a `Gap`. `TransactionWorkflow.Step` is `Submission.Step` of `@effect-blockchain/core` 0.6.0. `TransactionWorkflow.cancel` and `TransactionWorkflow.bump` send the `cancel` and `bump/n` signals from the business key. `Sequencer` allocates the sequence of a lane once per submission, with `Sequencer.layerMemory` and, on PostgreSQL through `effect/sql`, `Sequencer.layerSql`, which holds across processes. `Retention.layer` deletes the journal of the executions completed longer ago than a duration, and `Sequencer.prune` the allocations that ended before. `Migrations` runs the migrations of both from a deploy step. `TransactionHooks` delivers each event to the application as an activity, with `layer`, `layerTransactional` and `layerNoop`. A handler that fails or dies is delivered again. The package needs `effect` 4.2.x, as `effect/workflow` is unstable. See https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow.
+
+### Patch Changes
+
+- Updated dependencies [[`851e30c`](https://github.com/spiko-tech/effect-blockchain/commit/851e30ceea9742eea6ed0440f933b5072255a51f), [`41dc470`](https://github.com/spiko-tech/effect-blockchain/commit/41dc47060f9bd2a06b388b4e9ae934db55d31a48)]:
+  - @effect-blockchain/core@0.6.0
