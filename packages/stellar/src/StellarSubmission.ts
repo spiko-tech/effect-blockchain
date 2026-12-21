@@ -1,0 +1,549 @@
+/**
+ * The `Submission` of Stellar over {@link StellarRelayer.StellarRelayer}: the operations of one transaction, signed by
+ * one account at a sequence number of its `Lease` lane, replaced by fee bumps and signed again after an expiry. The
+ * steps and the observations are in
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission).
+ *
+ * @example
+ * ```ts
+ * import * as Submission from "@effect-blockchain/core/Submission"
+ * import type { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
+ * import type * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
+ * import type * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
+ * import type { StellarSigner } from "@effect-blockchain/stellar/StellarSigner"
+ * import * as StellarSubmission from "@effect-blockchain/stellar/StellarSubmission"
+ * import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
+ * import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+ * import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+ * import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+ * import { Asset, Operation } from "@stellar/stellar-sdk"
+ * import * as Effect from "effect/Effect"
+ * import * as Layer from "effect/Layer"
+ * import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+ *
+ * declare const signer: StellarSigner
+ * declare const destination: StellarAccountAddress
+ * // `StellarRelayer.layer()` provided with `Layer.provideMerge` over `StellarRpc.layer(...)`
+ * declare const ChainLive: Layer.Layer<StellarRelayer.StellarRelayer | StellarRpc.StellarRpc>
+ *
+ * const program = Effect.gen(function*() {
+ *   // a replacement pays at most 0.1 XLM in total
+ *   const policy = yield* Submission.makePolicy({ feeCap: BigInt(1_000_000) })
+ *   const payments = TransactionWorkflow.make({
+ *     name: "StellarPayments",
+ *     submission: StellarSubmission.make({ network: "Stellar", signer }),
+ *     policy,
+ *     isFinal: StellarSubmission.isFinal
+ *   })
+ *   const payment = StellarXdr.fromOperation(Operation.payment({ destination, asset: Asset.native(), amount: "1" }))
+ *   // production replaces the engine with `ClusterWorkflowEngine.layer` over SQL storage
+ *   const PaymentsLive = payments.layer.pipe(
+ *     Layer.provideMerge(WorkflowEngine.layerMemory),
+ *     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop, ChainLive])
+ *   )
+ *   // succeeds with the outcome once the transaction is final
+ *   return yield* payments.workflow.execute({ key: "payment-42", intent: { operations: [payment] } }).pipe(
+ *     Effect.provide(PaymentsLive)
+ *   )
+ * })
+ * ```
+ *
+ * @since 0.15.0
+ */
+import * as Options from "@effect-blockchain/core/Options"
+import * as Submission from "@effect-blockchain/core/Submission"
+import { xdr } from "@stellar/stellar-sdk"
+import * as Arr from "effect/Array"
+import * as BigInt_ from "effect/BigInt"
+import * as Effect from "effect/Effect"
+import * as Schema from "effect/Schema"
+import type { StellarAccountAddress } from "./StellarAddress.ts"
+import * as StellarNetwork from "./StellarNetwork.ts"
+import * as StellarRelayer from "./StellarRelayer.ts"
+import * as StellarRpc from "./StellarRpc.ts"
+import { type StellarSigner, StellarSignerError } from "./StellarSigner.ts"
+import { StellarTransactionHash } from "./StellarTransactionHash.ts"
+import * as StellarXdr from "./StellarXdr.ts"
+
+/**
+ * What to send: the operations of one transaction as base64 `Operation` XDR, at most 100 classic operations or one
+ * Soroban invocation, as `StellarRelayer.sign` takes them. The signing account is not part of it: it is the `signer`
+ * of {@link make}.
+ *
+ * @since 0.15.0
+ * @category schemas
+ */
+export const StellarSubmissionIntent = Schema.Struct({
+  operations: Schema.NonEmptyArray(StellarXdr.StellarOperationXdr)
+})
+
+/**
+ * @since 0.15.0
+ * @category models
+ */
+export type StellarSubmissionIntent = typeof StellarSubmissionIntent.Type
+
+/**
+ * What `prepare` estimated: the `fees` of `StellarRelayer.estimateFees`, which every `sign` of the submission reuses.
+ * For a Soroban invocation, `fees.soroban` holds the simulated transaction data and the authorization entries,
+ * unsigned.
+ *
+ * @since 0.15.0
+ * @category schemas
+ */
+export const StellarSubmissionPrepared = Schema.Struct({
+  fees: Schema.Struct({
+    fee: Schema.BigInt,
+    soroban: Schema.optional(Schema.Struct({
+      transactionData: Schema.String,
+      resourceFee: Schema.BigInt,
+      auth: Schema.Array(Schema.String)
+    }))
+  })
+})
+
+/**
+ * @since 0.15.0
+ * @category models
+ */
+export type StellarSubmissionPrepared = typeof StellarSubmissionPrepared.Type
+
+/**
+ * One signed attempt: a `StellarSignedTransaction` with the `fee` it offers and, for a fee bump, the hash `inner` of
+ * the transaction it wraps, which is an earlier attempt. `fee` is the most the attempt can pay in total, in stroops:
+ * the fee of its envelope, which covers the inclusion fee of every operation and the Soroban resource fee. Every
+ * attempt of a submission has the same `sequence`, and a fee bump has the `maxLedger` of the transaction it wraps.
+ *
+ * @since 0.15.0
+ * @category schemas
+ */
+export const StellarSubmissionAttempt = Schema.Struct({
+  hash: StellarTransactionHash,
+  signed: StellarXdr.StellarTransactionEnvelopeXdr,
+  sequence: Schema.BigInt,
+  maxLedger: Schema.BigInt,
+  fee: Schema.BigInt,
+  inner: Schema.optional(StellarTransactionHash)
+})
+
+/**
+ * @since 0.15.0
+ * @category models
+ */
+export type StellarSubmissionAttempt = typeof StellarSubmissionAttempt.Type
+
+/**
+ * Why an attempt failed in a ledger: the `StellarTransactionFailure` of the relayer, `undefined` when the result XDR
+ * cannot be decoded.
+ *
+ * @since 0.15.0
+ * @category schemas
+ */
+export const StellarSubmissionFailure = Schema.UndefinedOr(Schema.Struct({
+  code: Schema.UndefinedOr(StellarRelayer.StellarTransactionResultCode),
+  operations: Schema.Array(Schema.UndefinedOr(StellarRelayer.StellarOperationResultCode))
+}))
+
+/**
+ * @since 0.15.0
+ * @category models
+ */
+export type StellarSubmissionFailure = typeof StellarSubmissionFailure.Type
+
+/**
+ * Where the attempts of one submission stand together: see {@link make} for how each observation is decided.
+ *
+ * @since 0.15.0
+ * @category schemas
+ */
+export const StellarSubmissionObservation: Schema.Codec<
+  Submission.Observation<StellarTransactionHash, StellarSubmissionFailure>,
+  unknown
+> = Submission.Observation({ hash: StellarTransactionHash, reason: StellarSubmissionFailure })
+
+/**
+ * @since 0.15.0
+ * @category models
+ */
+export type StellarSubmissionObservation = typeof StellarSubmissionObservation.Type
+
+/**
+ * The errors of the steps: those of the relayer. {@link isFinal} tells which ones end a step.
+ *
+ * @since 0.15.0
+ * @category schemas
+ */
+export const StellarSubmissionError = Schema.Union([
+  StellarRpc.StellarRpcError,
+  StellarSignerError,
+  StellarRelayer.StellarSimulationError,
+  StellarRelayer.StellarBroadcastError
+])
+
+/**
+ * @since 0.15.0
+ * @category models
+ */
+export type StellarSubmissionError = typeof StellarSubmissionError.Type
+
+/**
+ * The `Submission` of one signing account on Stellar, as {@link make} builds it.
+ *
+ * @since 0.15.0
+ * @category models
+ */
+export interface StellarSubmission extends
+  Submission.Submission<
+    StellarSubmissionIntent,
+    StellarSubmissionPrepared,
+    StellarSubmissionAttempt,
+    StellarTransactionHash,
+    StellarSubmissionFailure,
+    StellarSubmissionError,
+    StellarRelayer.StellarRelayer | StellarRpc.StellarRpc
+  >
+{}
+
+/**
+ * The options of {@link make}.
+ *
+ * @since 0.15.0
+ * @category models
+ */
+export interface StellarSubmissionOptions {
+  /** The network of the provided `StellarRpc`, which names the lane. */
+  readonly network: StellarNetwork.StellarNetworkInput
+  /** Signs every transaction and pays the fee of every fee bump. Without `channel`, its sequence number is used. */
+  readonly signer: StellarSigner
+  /** The channel account of `StellarRelayer.sign`: the transactions use its sequence number and it pays their fee. */
+  readonly channel?: StellarSigner | undefined
+  /** The cosigners of `StellarRelayer.sign`. */
+  readonly cosigners?: ReadonlyArray<StellarSigner> | undefined
+  /**
+   * What `sign` adds to the latest ledger for the `maxLedger` of an attempt, an integer of at least 2. The bound is
+   * exclusive (`isTooLate` in
+   * https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp), so an attempt can
+   * enter the `validity - 1` ledgers after the latest one. By default the `validity` of the relayer layer, 60.
+   */
+  readonly validity?: number | undefined
+}
+
+const MakeOptions = Schema.Struct({
+  validity: Schema.optional(Options.PositiveInt.check(Schema.isGreaterThanOrEqualTo(2)))
+})
+
+// `MAX_OPS_PER_TX` in https://github.com/stellar/stellar-core/blob/v30.0.0/src/protocol-curr/xdr/Stellar-transaction.x
+const MAX_OPERATIONS = 100
+
+/**
+ * The key of the lane of the account `address` on `network`, as the `lane` of a {@link StellarSubmission} names it
+ * and as `Sequencer.allocations` takes it.
+ *
+ * @example
+ * import { NULL_ADDRESS } from "@effect-blockchain/stellar/StellarAddress"
+ * import * as StellarSubmission from "@effect-blockchain/stellar/StellarSubmission"
+ *
+ * // "stellar:Stellar:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+ * const key = StellarSubmission.laneKey("Stellar", NULL_ADDRESS)
+ *
+ * @since 0.15.0
+ * @category lanes
+ */
+export const laneKey = (network: StellarNetwork.StellarNetworkInput, address: StellarAccountAddress): string =>
+  `stellar:${StellarNetwork.make(network).name}:${address}`
+
+const toSignerError = (cause: unknown) => new StellarSignerError({ cause })
+
+const ceilDiv = (dividend: bigint, divisor: bigint) => (dividend + divisor - BigInt(1)) / divisor
+
+// What a validator compares when a fee bump replaces `signed` in its queue (`canReplaceByFee`), and the transaction
+// envelope a fee bump wraps. `operations` counts a fee bump as one more operation, as stellar-core does.
+const envelopeOf = (signed: StellarXdr.StellarTransactionEnvelopeXdr) =>
+  Effect.try({
+    try: () => {
+      const envelope = xdr.TransactionEnvelope.fromXdr(signed, "base64")
+      const bumped = envelope.type === "envelopeTypeTxFeeBump"
+      const inner = bumped ? envelope.feeBump.tx.innerTx : envelope
+      if (inner.type !== "envelopeTypeTx") throw new Error(`unsupported envelope ${inner.type}`)
+      const transaction = inner.v1.tx
+      const count = BigInt(transaction.operations.length)
+      return {
+        fee: BigInt(bumped ? envelope.feeBump.tx.fee : transaction.fee),
+        resourceFee: transaction.ext.type === "sorobanData" ? transaction.ext.sorobanData.resourceFee : BigInt(0),
+        operations: bumped ? count + BigInt(1) : count,
+        // `@stellar/stellar-sdk` writes valid XDR
+        inner: bumped
+          ? StellarXdr.StellarTransactionEnvelopeXdr.make(
+            xdr.TransactionEnvelope.envelopeTypeTx(inner.v1).toXdr("base64"),
+            { disableChecks: true }
+          )
+          : signed,
+        innerOperations: count
+      }
+    },
+    catch: toSignerError
+  })
+
+const FINAL_BROADCAST_CODES: ReadonlySet<StellarRelayer.StellarTransactionResultCode | undefined> = new Set(
+  ["txMalformed", "txMissingOperation"] as const
+)
+
+/**
+ * Whether `error` proves that `step` can never succeed for this submission, for the `isFinal` of
+ * `TransactionWorkflow.make`. An error that is not listed is retried.
+ *
+ * | step | final errors | then |
+ * |---|---|---|
+ * | `prepare` | `StellarSimulationError` (the invocation fails, needs a restore, or an entry no signer covers) and `StellarSignerError` (an operation `sign` cannot take) | `Rejected`, nothing signed |
+ * | `sequence` | `StellarSignerError`: the account whose sequence number is used does not exist | `Abandoned`, nothing signed |
+ * | `sign` | `StellarSimulationError` | `Abandoned`, the lane is released |
+ * | `broadcast` | `Refused` with `txMalformed` or `txMissingOperation` | `Abandoned`, the lane is released |
+ * | `observe` | none | |
+ *
+ * A `StellarRpcError` is never final, and neither is a `StellarSignerError` of `sign`, which a custody API that is
+ * down also gives. The two final codes of `broadcast` depend on the envelope alone on a network with Soroban, so
+ * every validator refuses it. Every other refusal depends on what the answering node knows, and another node may hold
+ * the transaction: `txSorobanInvalid` (checked against the resource limits of the last closed ledger),
+ * `txNotSupported` (checked against its protocol version), `TryAgainLater`, `InvalidNonce` (`txBadSeq` is also what a node behind the account's last transaction answers, and
+ * what it answers for a transaction it has in a ledger), `InsufficientFunds`, `txBadAuth`, `txInsufficientFee` and
+ * `txTooLate` (checked before the sequence number, so also answered for a transaction that is in a ledger). After
+ * such an error the attempt stays observed: the execution ends with `Confirmed`, with `SequenceTaken`, or signs again
+ * once the attempt is `Expired`.
+ *
+ * @since 0.15.0
+ * @category errors
+ */
+export const isFinal = (
+  error: StellarSubmissionError,
+  step: "prepare" | "sequence" | "sign" | "broadcast" | "observe"
+): boolean => {
+  switch (error._tag) {
+    case "StellarRpcError":
+      return false
+    case "StellarSimulationError":
+      return step === "prepare" || step === "sign"
+    case "StellarSignerError":
+      return step === "prepare" || step === "sequence"
+    case "StellarBroadcastError":
+      return step === "broadcast" && error.reason._tag === "Refused" && FINAL_BROADCAST_CODES.has(error.reason.code)
+  }
+}
+
+/**
+ * Builds the {@link StellarSubmission} of the account `signer`, over the provided `StellarRelayer` and `StellarRpc`.
+ * One value serves one signing account. A `network` that is not the one of the provided `StellarRpc`, or a `validity`
+ * below 2, is a defect of `prepare`.
+ *
+ * **Steps**
+ *
+ * - `prepare` calls `StellarRelayer.estimateFees`. More than 100 operations fail first with a `StellarSignerError`,
+ *   as no transaction holds them. A Soroban invocation that fails its simulation fails here. Classic
+ *   operations are not simulated: one that fails does so in a ledger, as a `Failed` observation that paid its fee.
+ * - `lane` is a `Lease` on the account whose sequence number the transactions use, `channel` when given and `signer`
+ *   otherwise, under {@link laneKey}. Its `floor` is the sequence number of the account plus 1, read with
+ *   `StellarRelayer.fetchSequence`, and fails with a `StellarSignerError` when the account does not exist. There is no
+ *   `fill`: a sequence number that no transaction used leaves no gap.
+ * - `sign` signs at the allocated sequence number with the fees of `prepared`, simulating nothing. It sends one
+ *   request, the read of the latest ledger that `maxLedger` is counted from. After an `Expired` observation it signs
+ *   the same operations again at the same sequence number with a later `maxLedger`, and signs the authorization
+ *   entries of `prepared` again, as their signature covers `maxLedger`. A `maxLedger` that is not above the one of
+ *   every `previous` attempt comes from a node behind the network: `sign` then fails with a `StellarSignerError`,
+ *   which is retried.
+ * - `broadcast` is `StellarRelayer.broadcast`.
+ *
+ * **Observations**
+ *
+ * `observe` reads `StellarRelayer.fetchTransactionStatus` for every attempt with its own `maxLedger`, the latest
+ * attempt first, and folds them with `Submission.observationOf`. A node finds a transaction that entered a ledger
+ * inside a fee bump under both hashes: the fee bump, which is the later attempt, is the one named.
+ *
+ * | observation | decided when |
+ * |---|---|
+ * | `Confirmed`, `Failed` | an attempt is in a ledger, at or below the last confirmed ledger of the relayer |
+ * | `Included` | an attempt is in a ledger above it: only with a `confirmations` above 0 |
+ * | `Expired` | every attempt is unknown to a node whose latest ledger is above its `maxLedger`, and the sequence number of the account is below the one of the attempts |
+ * | `SequenceTaken` | `fetchSequence` reads the sequence number as used at ledger `block`, and every attempt is unknown to a node whose latest ledger is `block` or later |
+ * | `NotFound` | otherwise |
+ * | `Pending` | never: Stellar RPC only knows the transactions of closed ledgers |
+ *
+ * A closed ledger is never reverted, so the `block` of `SequenceTaken` is the ledger the account was read at. The
+ * attempts are read again after the account, each with the lower of its `maxLedger` and `block - 1`: an answer from a
+ * node behind `block` then leaves the observation `NotFound`.
+ *
+ * **Replacements**
+ *
+ * | the last attempt | `replace` |
+ * |---|---|
+ * | can enter the next ledger | wraps its transaction in a fee bump signed and paid by `signer`, with `StellarRelayer.feeBump` and `replaces` |
+ * | the latest ledger is at or above its `maxLedger`, or the sequence number of the account is used | fails with `NotReplaceableYet`: `observe` then answers `Expired`, `SequenceTaken` or the attempt that landed |
+ * | the fee bump would cost more than `policy.feeCap` | fails with `FeeCapReached` |
+ *
+ * The inclusion fee per operation of the fee bump is the higher of `REPLACEMENT_FEE_MULTIPLIER` (10) times the one of
+ * the last attempt, which is the lowest a validator that still queues it accepts, and `policy.feeMultiplier` times it.
+ * `policy.feeCap` is compared with the `fee` of the new attempt: its total in stroops, the Soroban resource fee
+ * included. A fee bump counts as one more operation than its transaction, so the first fee bump of a payment that
+ * offered 100 stroops offers 2 000, and the next one 20 000. A fee bump lands only with the transaction it wraps,
+ * whose sequence number every attempt shares, so at most one attempt enters a ledger.
+ *
+ * @since 0.15.0
+ * @category constructors
+ */
+export const make = (options: StellarSubmissionOptions): StellarSubmission => {
+  const { channel, cosigners, signer } = options
+  const network = StellarNetwork.make(options.network)
+  const address = (channel ?? signer).address
+
+  // a wrong option is a bad deploy: the execution waits for the corrected one
+  const checked = Effect.gen(function*() {
+    yield* Effect.orDie(Options.validate(MakeOptions, options))
+    const provided = (yield* StellarRpc.StellarRpc).network
+    if (provided.name !== network.name || provided.passphrase !== network.passphrase) {
+      return yield* Effect.die(
+        new Error(`StellarSubmission is made for ${network.name} and the provided StellarRpc serves ${provided.name}`)
+      )
+    }
+  })
+
+  const account = Effect.gen(function*() {
+    return yield* (yield* StellarRelayer.StellarRelayer).fetchSequence({ address })
+  })
+
+  const attemptOf = Effect.fnUntraced(
+    function*(signed: StellarRelayer.StellarSignedTransaction, inner: StellarTransactionHash | undefined) {
+      const { fee } = yield* envelopeOf(signed.signed)
+      return {
+        hash: signed.hash,
+        signed: signed.signed,
+        sequence: signed.sequence,
+        maxLedger: signed.maxLedger,
+        fee,
+        ...(inner === undefined ? {} : { inner })
+      }
+    }
+  )
+
+  return {
+    schemas: {
+      intent: StellarSubmissionIntent,
+      prepared: StellarSubmissionPrepared,
+      attempt: StellarSubmissionAttempt,
+      hash: StellarTransactionHash,
+      reason: StellarSubmissionFailure,
+      observation: StellarSubmissionObservation,
+      error: StellarSubmissionError
+    },
+    prepare: Effect.fnUntraced(function*(intent) {
+      yield* checked
+      // the fee estimation of classic operations builds no transaction: `sign` would fail for ever instead
+      if (intent.operations.length > MAX_OPERATIONS) {
+        return yield* new StellarSignerError({
+          cause: new Error(`a transaction holds at most ${MAX_OPERATIONS} operations, not ${intent.operations.length}`)
+        })
+      }
+      const relayer = yield* StellarRelayer.StellarRelayer
+      return {
+        fees: yield* relayer.estimateFees({ signer, cosigners, channel, operations: intent.operations })
+      }
+    }),
+    lane: () => ({
+      _tag: "Lease",
+      key: laneKey(network, address),
+      floor: Effect.flatMap(account, ({ sequence }) =>
+        sequence === undefined
+          ? Effect.fail(new StellarSignerError({ cause: new Error(`account ${address} does not exist`) }))
+          // the account stores the sequence number of its last transaction: the next one carries the one after
+          : Effect.succeed(sequence + BigInt(1)))
+    }),
+    sign: Effect.fnUntraced(function*({ intent, prepared, previous, sequence }) {
+      if (sequence === undefined) {
+        return yield* Effect.die(new Error("StellarSubmission.sign needs the sequence number of its lane"))
+      }
+      const relayer = yield* StellarRelayer.StellarRelayer
+      // without `maxLedger`, the relayer reads the latest ledger itself: one request either way
+      const maxLedger = options.validity === undefined
+        ? undefined
+        : (yield* account).ledger + BigInt(options.validity)
+      // a node behind the network gives the bound of an expired attempt again, or a lower one, which has expired too
+      const expired = previous.reduce((highest, attempt) => BigInt_.max(highest, attempt.maxLedger), BigInt(0))
+      const stale = (bound: bigint) =>
+        new StellarSignerError({
+          cause: new Error(`the ledger read gives maxLedger ${bound}, not above ${expired} of an earlier attempt`)
+        })
+      // before the signature, which a custody API may bill
+      if (maxLedger !== undefined && maxLedger <= expired) return yield* stale(maxLedger)
+      const signed = yield* relayer.sign({
+        signer,
+        channel,
+        cosigners,
+        operations: intent.operations,
+        sequence,
+        fees: prepared.fees,
+        maxLedger
+      })
+      if (signed.maxLedger <= expired) return yield* stale(signed.maxLedger)
+      return yield* attemptOf(signed, undefined)
+    }),
+    broadcast: Effect.fnUntraced(function*(attempt) {
+      yield* (yield* StellarRelayer.StellarRelayer).broadcast({ signed: attempt.signed })
+    }),
+    observe: Effect.fnUntraced(function*({ attempts, sequence }) {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      // the latest attempt first: a node also finds, under its own hash, the transaction a fee bump carried
+      const latestFirst = Arr.reverse(attempts)
+      const read = (before?: bigint) =>
+        Effect.map(
+          Effect.forEach(
+            latestFirst,
+            ({ hash, maxLedger }) =>
+              Effect.map(
+                relayer.fetchTransactionStatus({
+                  hash,
+                  maxLedger: before === undefined ? maxLedger : BigInt_.min(maxLedger, before)
+                }),
+                (status) => ({ hash, status })
+              ),
+            { concurrency: "unbounded" }
+          ),
+          Submission.observationOf
+        )
+      const observation = yield* read()
+      if ("hash" in observation || sequence === undefined) return observation
+      const { ledger, sequence: used } = yield* account
+      if (used === undefined || used < sequence) return observation
+      const taken = { _tag: "SequenceTaken" as const, block: ledger }
+      // an expired attempt is in no ledger, whatever the ledger it was read at
+      if (observation._tag === "Expired") return taken
+      // `Expired` below `ledger` is `NotFound` at `ledger` or later: an attempt that used the sequence number itself
+      // is found, and a node behind `ledger` proves nothing
+      const after = yield* read(ledger - BigInt(1))
+      return after._tag === "Expired" ? taken : "hash" in after ? after : observation
+    }),
+    replace: Effect.fnUntraced(function*({ attempts, policy }) {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      const last = Arr.lastNonEmpty(attempts)
+      const { ledger, sequence: used } = yield* account
+      // no fee bump can land: the sequence number is used, or the next ledger is not below `maxLedger`, which is
+      // exclusive
+      if ((used !== undefined && used >= last.sequence) || ledger + BigInt(1) >= last.maxLedger) {
+        return yield* new Submission.Unreplaceable({ reason: new Submission.NotReplaceableYet() })
+      }
+      const queued = yield* envelopeOf(last.signed)
+      const inclusionFee = queued.fee - queued.resourceFee
+      // `canReplaceByFee` in stellar-core v30.0.0, as `StellarRelayer.feeBump` checks it:
+      // https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L231
+      const lowest = ceilDiv(inclusionFee * StellarRelayer.REPLACEMENT_FEE_MULTIPLIER, queued.operations)
+      const wanted = yield* Submission.bumpFee(ceilDiv(inclusionFee, queued.operations), {
+        feeMultiplier: policy.feeMultiplier,
+        feeCap: undefined
+      })
+      const fee = BigInt_.max(lowest, wanted)
+      // the fee of a fee bump envelope: its inclusion fee for each operation and for itself, and the resource fee
+      const total = fee * (queued.innerOperations + BigInt(1)) + queued.resourceFee
+      if (policy.feeCap !== undefined && total > policy.feeCap) {
+        return yield* new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
+      }
+      const bumped = yield* relayer.feeBump({ signer, signed: queued.inner, replaces: last.signed, fees: { fee } })
+      return yield* attemptOf(bumped, last.inner ?? last.hash)
+    })
+  }
+}

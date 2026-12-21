@@ -88,6 +88,53 @@ const main = program.pipe(
 )
 ```
 
+## Submitting through a workflow
+
+`StellarSubmission.make({ network, signer })` adapts one signing account to the `Submission` of `@effect-blockchain/core`, which the `TransactionWorkflow` of `@effect-blockchain/workflow` runs as one durable execution: it signs, stores each hash before its broadcast, replaces an attempt that stays out of the ledgers with a fee bump, and signs again at the same sequence number once an attempt expired. The submissions of one account run one at a time, on the `Lease` lane of the account whose sequence number is used: give each submission a `channel` account to send several at once.
+
+```ts
+import * as Submission from "@effect-blockchain/core/Submission"
+import type { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
+import type * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
+import type * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
+import type { StellarSigner } from "@effect-blockchain/stellar/StellarSigner"
+import * as StellarSubmission from "@effect-blockchain/stellar/StellarSubmission"
+import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
+import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+import { Asset, Operation } from "@stellar/stellar-sdk"
+import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
+import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+
+declare const signer: StellarSigner
+declare const destination: StellarAccountAddress
+// `StellarRelayer.layer()` provided with `Layer.provideMerge` over `StellarRpc.layer(...)`
+declare const ChainLive: Layer.Layer<StellarRelayer.StellarRelayer | StellarRpc.StellarRpc>
+
+const program = Effect.gen(function*() {
+  // a replacement pays at most 0.1 XLM in total
+  const policy = yield* Submission.makePolicy({ feeCap: BigInt(1_000_000) })
+  const payments = TransactionWorkflow.make({
+    name: "StellarPayments",
+    submission: StellarSubmission.make({ network: "Stellar", signer }),
+    policy,
+    isFinal: StellarSubmission.isFinal
+  })
+  const payment = StellarXdr.fromOperation(Operation.payment({ destination, asset: Asset.native(), amount: "1" }))
+  // production replaces the engine with `ClusterWorkflowEngine.layer` over SQL storage
+  const PaymentsLive = payments.layer.pipe(
+    Layer.provideMerge(WorkflowEngine.layerMemory),
+    Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop, ChainLive])
+  )
+  // succeeds with the outcome once the transaction is final
+  return yield* payments.workflow.execute({ key: "payment-42", intent: { operations: [payment] } }).pipe(
+    Effect.provide(PaymentsLive)
+  )
+})
+```
+
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).
 
 ## License

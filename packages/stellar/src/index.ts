@@ -40,6 +40,11 @@ export * as StellarRpc from "./StellarRpc.ts"
 export * as StellarSigner from "./StellarSigner.ts"
 
 /**
+ * @since 0.15.0
+ */
+export * as StellarSubmission from "./StellarSubmission.ts"
+
+/**
  * @since 0.1.0
  */
 export * as StellarTransactionHash from "./StellarTransactionHash.ts"
