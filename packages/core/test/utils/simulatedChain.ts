@@ -318,8 +318,13 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
           fill: Effect.fnUntraced(function*({ attempts, intent, policy, prepared, sequence }) {
             const last = attempts[attempts.length - 1]
             // without an attempt to replace, the fee the abandoned submission was prepared with
-            const fee = last === undefined ? prepared.fee : yield* replacementFee(last.fee, policy)
-            return yield* sign(intent, sequence, fee > minFee ? fee : minFee, expiryOf(), "fill")
+            if (last === undefined) {
+              return yield* sign(intent, sequence, prepared.fee > minFee ? prepared.fee : minFee, expiryOf(), "fill")
+            }
+            const raised = yield* replacementFee(last.fee, policy)
+            // the fee the node asks for now, as far as the cap allows
+            const market = policy.feeCap !== undefined && minFee > policy.feeCap ? policy.feeCap : minFee
+            return yield* sign(intent, sequence, raised > market ? raised : market, expiryOf(), "fill")
           })
         }
         : {})

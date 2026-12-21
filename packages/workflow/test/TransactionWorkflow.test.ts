@@ -663,6 +663,33 @@ describe("TransactionWorkflow", () => {
     )
   })
 
+  it.effect("keeps observing a filler whose broadcasts fail after the node took it", () => {
+    let sends = 0
+    return cancelledBeforeBroadcast(
+      (submission) => ({
+        ...submission,
+        // the node takes the filler, and its answer is lost
+        broadcast: (attempt) =>
+          Effect.suspend(() => {
+            if (!attempt.signed.endsWith(":fill")) return submission.broadcast(attempt)
+            sends += 1
+            return Effect.andThen(submission.broadcast(attempt), Effect.fail(unavailable))
+          })
+      }),
+      (h, first) =>
+        Effect.gen(function*() {
+          yield* h.settle
+          yield* h.pass(600)
+          const filler = h.events.flatMap((event) => event._tag === "Signed" && event.filler ? [event.signed] : [])[0]
+          expect(sends).toBeGreaterThanOrEqual(9)
+          expect(first.pollUnsafe()).toBeUndefined()
+          expect(yield* h.chain.mempool).toContain(filler?.hash)
+          yield* h.chain.mine()
+          expect(yield* h.finish(first)).toMatchObject({ _tag: "Cancelled", sequence: "Filled", filler })
+        })
+    )
+  })
+
   it.effect("ends with a Gap when the broadcast of the filler keeps failing and no attempt can land", () => {
     let sends = 0
     return cancelledBeforeBroadcast(

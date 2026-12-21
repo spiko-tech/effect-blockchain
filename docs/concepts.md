@@ -463,7 +463,7 @@ failed `broadcast` is then observed, and sent again every `rebroadcastAfter` unt
 While an attempt can still land, a `fill` that failed is called again every `rebroadcastAfter`, unless `isFinal`
 accepts its error or it failed with `FeeCapReached`, and the attempts stay observed: the execution ends with what
 lands first. Once no attempt can land, a `fill` that fails, or a `fill` transaction whose broadcast failed 3 times in
-a row, ends the execution with the sequence as a `Gap`.
+a row and that the node still does not know afterwards, ends the execution with the sequence as a `Gap`.
 
 Each chain adapter exports the `isFinal` of its errors for the `isFinal` option, typed with `Submission.Step`:
 

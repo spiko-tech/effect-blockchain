@@ -357,7 +357,8 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  *   observed and `fill` is called again every `rebroadcastAfter`, until an error that `isFinal` accepts or an
  *   `Unreplaceable`. A `fill` transaction that its `Signed` hook refuses, or whose broadcast fails with an error that
  *   `isFinal` accepts, is not sent again. Once no attempt can land, a `fill` that fails, or a `fill` transaction whose
- *   broadcast failed 3 times in a row, ends the execution with the sequence as a `Gap`;
+ *   broadcast failed 3 times in a row and that the node still does not know afterwards, ends the execution with the
+ *   sequence as a `Gap`;
  * - `observe`: the activity fails and the execution suspends until `workflow.resume`, as the state of the
  *   transaction is unknown.
  *
@@ -736,11 +737,6 @@ export const make = <
       while (true) {
         const all = filler === undefined ? attempts : [...attempts, filler]
         if (!Arr.isReadonlyArrayNonEmpty(all)) return yield* Effect.die("TransactionWorkflow: nothing to observe")
-        // no attempt can land, and no node is known to hold the filler: the sequence stays unused
-        if (fillOnly && filler !== undefined && (failedSends.get(filler)?.count ?? 0) >= FILL_BROADCASTS) {
-          yield* release
-          return yield* ended("Gap")
-        }
         // a cancelled submission sends its filler again, and no longer its attempts
         const resend = filler ??
           (ending === undefined
@@ -808,6 +804,16 @@ export const make = <
           if (disposition !== "Filling") return yield* ended(disposition)
           observation = { _tag: "NotFound" }
           continue
+        }
+        // No attempt can land, and the node does not know the filler after its last broadcast failed: the sequence
+        // stays unused. A failed broadcast alone proves nothing, as a node can take a transaction and lose its answer
+        const fillerSends = filler === undefined ? undefined : failedSends.get(filler)
+        if (
+          fillOnly && fillerSends !== undefined && fillerSends.count >= FILL_BROADCASTS &&
+          next._tag === "NotFound" && at > fillerSends.at
+        ) {
+          yield* release
+          return yield* ended("Gap")
         }
         if (next._tag === "NotFound" && resend !== undefined && at >= notFoundSince + rebroadcastAfter) {
           const sent = yield* send(numbered("rebroadcast"), resend)
