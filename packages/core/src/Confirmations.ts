@@ -3,7 +3,8 @@
  * wait for a transaction to reach a final status, and the indexer streams that follow the confirmed head (see
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#indexer-streams)). Its shape
  * types (status, relayer, native movement) are the ones every chain satisfies, with the chain's hash, payload and
- * failure reason as type parameters.
+ * failure reason as type parameters. It also holds the relayer and indexer metrics, recorded with `effect/Metric` as
+ * the RPC metrics of {@link JsonRpc}.
  *
  * @since 0.2.0
  */
@@ -11,6 +12,7 @@ import * as BigInt_ from "effect/BigInt"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import { dual } from "effect/Function"
+import * as Metric from "effect/Metric"
 import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
@@ -473,3 +475,99 @@ export interface NativeBalance {
   readonly block: bigint
   readonly balance: bigint
 }
+
+/**
+ * `effect_blockchain_relayer_signs_total`: one per transaction a relayer is asked to sign, a fee bump or an account
+ * deployment included, by `network` and `outcome`: `success`, or the tag of the error's `reason`, as
+ * `SimulationFailed` or `Unavailable`, or the tag of an error without a reason, as a signer error. A call interrupted
+ * or ended by a defect is not counted.
+ *
+ * @since 0.4.0
+ * @category metrics
+ */
+export const signsMetric = Metric.counter("effect_blockchain_relayer_signs_total", {
+  description: "Transactions a relayer was asked to sign, by network and outcome",
+  incremental: true
+})
+
+/**
+ * `effect_blockchain_relayer_broadcasts_total`: one per `broadcast` of a relayer, by `network` and `outcome`, read as
+ * in {@link signsMetric}: `success`, a broadcast reason as `InvalidNonce`, or an RPC reason as `Unavailable`. A
+ * broadcast the node already holds is a `success`.
+ *
+ * @since 0.4.0
+ * @category metrics
+ */
+export const broadcastsMetric = Metric.counter("effect_blockchain_relayer_broadcasts_total", {
+  description: "Broadcasts of a relayer, by network and outcome",
+  incremental: true
+})
+
+/**
+ * `effect_blockchain_indexer_confirmed_block`: the last confirmed block an indexer read, by `network`. It is set by
+ * every `lastConfirmedBlock`, the ones of the indexer streams included: subtract the block an application has
+ * indexed up to for its lag.
+ *
+ * @since 0.4.0
+ * @category metrics
+ */
+export const confirmedBlockMetric = Metric.gauge("effect_blockchain_indexer_confirmed_block", {
+  description: "Last confirmed block read by an indexer, by network",
+  bigint: true
+})
+
+/**
+ * Counts `effect` in `metric` for `network` when it succeeds or fails, with the `outcome` of {@link signsMetric}.
+ *
+ * @example
+ * ```ts
+ * import * as Confirmations from "@effect-blockchain/core/Confirmations"
+ * import * as Effect from "effect/Effect"
+ * import * as Schema from "effect/Schema"
+ *
+ * class ChainSignerError extends Schema.TaggedError<ChainSignerError>()("ChainSignerError", {}) {}
+ *
+ * declare const sign: Effect.Effect<string, ChainSignerError>
+ *
+ * // counted with the outcome `success` or `ChainSignerError`
+ * const counted = sign.pipe(Confirmations.recordOutcome(Confirmations.signsMetric, "Ethereum"))
+ * ```
+ *
+ * @since 0.4.0
+ * @category metrics
+ */
+export const recordOutcome = (metric: Metric.Counter<number>, network: string) =>
+<
+  A,
+  E extends { readonly _tag: string; readonly reason?: { readonly _tag: string } | undefined },
+  R
+>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
+  const record = (outcome: string) => Metric.update(Metric.withAttributes(metric, { network, outcome }), 1)
+  return effect.pipe(
+    Effect.tap(() => record("success")),
+    Effect.tapError((error) => record(error.reason?._tag ?? error._tag))
+  )
+}
+
+/**
+ * Sets {@link confirmedBlockMetric} for `network` to the block `effect` succeeds with.
+ *
+ * @example
+ * ```ts
+ * import * as Confirmations from "@effect-blockchain/core/Confirmations"
+ * import * as Effect from "effect/Effect"
+ *
+ * declare const head: Effect.Effect<bigint>
+ *
+ * const lastConfirmedBlock = head.pipe(
+ *   Effect.map((block) => Confirmations.lastConfirmedBlock(block, 12)),
+ *   Confirmations.recordConfirmedBlock("Ethereum")
+ * )
+ * ```
+ *
+ * @since 0.4.0
+ * @category metrics
+ */
+export const recordConfirmedBlock =
+  (network: string) => <E, R>(effect: Effect.Effect<bigint, E, R>): Effect.Effect<bigint, E, R> =>
+    Effect.tap(effect, (block) => Metric.update(Metric.withAttributes(confirmedBlockMetric, { network }), block))

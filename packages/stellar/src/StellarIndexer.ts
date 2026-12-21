@@ -431,6 +431,7 @@ export const layer = (options: {
       const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.getLatestLedger.pipe(
         Effect.map((ledger) => Confirmations.lastConfirmedBlock(ledger.sequence, confirmations)),
+        Confirmations.recordConfirmedBlock(rpc.network.name),
         Effect.withSpan("StellarIndexer.lastConfirmedBlock")
       )
       const fetchEvents = Effect.fn("StellarIndexer.fetchEvents")((

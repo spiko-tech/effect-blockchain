@@ -432,6 +432,8 @@ export const layer = (options: {
       yield* Options.validateLayer(LayerOptions, options)
       const rpc = yield* SolanaRpc.SolanaRpc
       const confirmations = options.confirmations ?? rpc.network.confirmations
+      const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
+      const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("SolanaRelayer.sign")(
         function*(
           { cosigners = [], instructions, signer, ...given }: Parameters<SolanaRelayer["Service"]["sign"]>[0]
@@ -567,8 +569,8 @@ export const layer = (options: {
         }
       )
       return SolanaRelayer.of({
-        sign,
-        broadcast,
+        sign: (options) => sign(options).pipe(recordSign),
+        broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ poll, ...transaction }) =>
           Confirmations.awaitConfirmation({

@@ -2,6 +2,7 @@ import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 // Runs the real `StellarRpc` + `StellarIndexer` layers over recorded Quasar replies (see StellarRpc.fixtures.test.ts),
 // with hand-written replies for what the fixtures do not cover (the last page of a range, failures, edge cases).
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StellarContractAddress } from "@effect-blockchain/stellar/StellarAddress"
 import { StellarContractEvent } from "@effect-blockchain/stellar/StellarContractEvent"
@@ -330,6 +331,9 @@ describe("StellarIndexer", () => {
       assert.strictEqual(yield* latest({}), BigInt(100))
       assert.strictEqual(yield* latest({ confirmations: 5 }), BigInt(95))
       assert.strictEqual(yield* latest({ confirmations: 200 }), BigInt(0))
+      assert.deepStrictEqual(yield* Metrics.recorded(latest({ confirmations: 5 })), [
+        "indexer_confirmed_block network=Stellar 95"
+      ])
     }))
 })
 

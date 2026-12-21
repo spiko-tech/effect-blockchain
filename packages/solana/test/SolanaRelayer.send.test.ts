@@ -1,4 +1,5 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import { SolanaAddress, SYSTEM_PROGRAM_ADDRESS } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaNetwork from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
@@ -400,6 +401,20 @@ describe("SolanaRelayer sign and broadcast", () => {
       }]])
     }))
   })
+
+  it.effect("counts broadcasts by network and outcome", () =>
+    Effect.gen(function*() {
+      const lines = yield* Metrics.recorded(Effect.gen(function*() {
+        yield* setup().run((relayer) => relayer.broadcast({ signed: WIRE }))
+        yield* Effect.flip(
+          setup({ send: Effect.fail(refusal(-32003)) }).run((relayer) => relayer.broadcast({ signed: WIRE }))
+        )
+      }))
+      expect(lines).toStrictEqual([
+        "relayer_broadcasts_total network=Solana outcome=Rejected 1",
+        "relayer_broadcasts_total network=Solana outcome=success 1"
+      ])
+    }))
 
   it.effect("leaves a refusal that is not a preflight failure as it is", () => {
     const refused = refusal(-32003)

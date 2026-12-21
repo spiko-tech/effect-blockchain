@@ -335,6 +335,7 @@ export const layer = (options: {
       const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.blockNumber.pipe(
         Effect.map((head) => Confirmations.lastConfirmedBlock(head, confirmations)),
+        Confirmations.recordConfirmedBlock(rpc.network.name),
         Effect.withSpan("StarknetIndexer.lastConfirmedBlock")
       )
       // `[fromBlock, toBlock]` in ranges of at most `maxBlockRange` blocks

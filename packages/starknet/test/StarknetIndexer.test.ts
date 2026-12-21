@@ -1,4 +1,5 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import { StarknetEvent } from "@effect-blockchain/starknet/StarknetEvent"
@@ -190,6 +191,10 @@ describe("StarknetIndexer", () => {
       expect(yield* setup({ a: () => page([]) }, { confirmations: 5 }, 3).run((i) => i.lastConfirmedBlock))
         .toBe(BigInt(0))
       expect(yield* setup({ a: () => page([]) }, {}, 42).run((i) => i.lastConfirmedBlock)).toBe(BigInt(42))
+      const lines = yield* Metrics.recorded(
+        setup({ a: () => page([]) }, { confirmations: 5 }, 100).run((i) => i.lastConfirmedBlock)
+      )
+      expect(lines).toStrictEqual(["indexer_confirmed_block network=Starknet 95"])
     }))
 
   it.effect("fromBlock above toBlock returns no events without a call", () => {

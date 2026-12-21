@@ -1,6 +1,6 @@
 # `@effect-blockchain/core`
 
-The shared JSON-RPC engine of the `@effect-blockchain` chain packages (`evm`, `solana`, `starknet`, `stellar`). Import it for the reasons every chain error carries (`Unavailable`, `InvalidResponse`, `Lagging`, `Pruned`, `Rejected`, `WrongNetwork`), `isTransient` and the RPC metrics.
+The shared JSON-RPC engine of the `@effect-blockchain` chain packages (`evm`, `solana`, `starknet`, `stellar`). Import it for the reasons every chain error carries (`Unavailable`, `InvalidResponse`, `Lagging`, `Pruned`, `Rejected`, `WrongNetwork`), `isTransient` and the RPC, relayer and indexer [metrics](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#metrics).
 
 ```ts
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
