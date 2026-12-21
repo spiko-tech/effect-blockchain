@@ -20,8 +20,11 @@ const lane = "simulated:alice"
 
 const unavailable = new SimulatedChain.SimulatedChainError({ reason: "Unavailable" })
 
-const scenario = <A, E>(name: string, body: Effect.Effect<A, E, Scope.Scope>) =>
-  it.live(name, () => Effect.scoped(body), 120_000)
+const scenario = <A, E>(name: string, body: Effect.Effect<A, E, Scope.Scope>, timeout = 120_000) =>
+  it.live(name, () => Effect.scoped(body), timeout)
+
+// `Retention` deletes a journal once its last reply is 1 minute old, whatever `after` says
+const retained = 150_000
 
 // one scenario at a time: each one starts runners, with their connection pools and their poll loops
 describe.skipIf(Postgres.url === "")(
@@ -441,7 +444,8 @@ describe.skipIf(Postgres.url === "")(
         })
         yield* Postgres.eventually(
           "the job deletes both journals",
-          Effect.map(journals, ([a, b]) => a === 0 && b === 0)
+          Effect.map(journals, ([a, b]) => a === 0 && b === 0),
+          retained
         )
         yield* Postgres.pause(500)
         expect(yield* runner.run(Cluster.journalRows(suspended))).toBe(suspendedRows)
@@ -468,14 +472,50 @@ describe.skipIf(Postgres.url === "")(
         expect(signs).toBe(3)
 
         // deduplication by business key lasted as long as the journal: the key now starts a new execution
-        // the runner forgets an idle execution 10 to 20 seconds after its last message (effect 4.2.0,
-        // `ClusterWorkflowEngine.ts`): an execution started before reads results of the deleted one
-        yield* Postgres.pause(21_000)
         const again = yield* confirm("payment-1")
         expect(again._tag).toBe("Confirmed")
         expect(signs).toBe(4)
         expect(world.signed("payment-1").map((attempt) => attempt.sequence)).toStrictEqual([BigInt(0), BigInt(3)])
-      })
+      }),
+      300_000
+    )
+    scenario(
+      "starts a new execution of a business key as soon as the retention deleted the journal of the first",
+      Effect.gen(function*() {
+        const world = yield* Cluster.make({
+          lane: "Counter",
+          retention: { after: "2 seconds", interval: "200 millis" }
+        })
+        const runner = yield* world.start
+        const { workflow } = world.transactions
+        const executionId = yield* runner.run(world.transactions.executionId("payment-1"))
+        const confirm = Effect.fnUntraced(function*(count: number) {
+          const fiber = yield* Effect.forkChild(runner.run(workflow.execute(world.payload("payment-1"))))
+          yield* Postgres.eventually(
+            "the attempt reaches the node",
+            Effect.sync(() => world.signed("payment-1").length === count)
+          )
+          yield* Postgres.eventually(
+            "the attempt reaches the node",
+            Effect.map(world.chain.mempool, (hashes) => hashes.length === 1)
+          )
+          yield* world.chain.mine()
+          return yield* Fiber.join(fiber)
+        })
+        const first = yield* confirm(1)
+        expect(first._tag).toBe("Confirmed")
+        yield* Postgres.eventually(
+          "the job deletes the journal",
+          Effect.map(runner.run(Cluster.journalRows(executionId)), (rows) => rows === 0),
+          retained
+        )
+        // at once: the runner must hold nothing of the deleted execution
+        const second = yield* confirm(2)
+        expect(second._tag).toBe("Confirmed")
+        expect(world.signed("payment-1").map((attempt) => attempt.sequence)).toStrictEqual([BigInt(0), BigInt(1)])
+        expect(second).not.toStrictEqual(first)
+      }),
+      300_000
     )
   }
 )

@@ -133,7 +133,11 @@ const TransfersLive = transfers.layer.pipe(Layer.provide(HooksLive), Layer.provi
 - Deduplication by business key lasts as long as the journal: once `Retention` has deleted it, the same key starts a new execution, which signs a new transaction and reuses the execution id and the `idempotencyKey` values of the first. Count `after` in days, and store the outcome in the final hook when a key must stay unique for longer.
 - Never point `MessageRetention` at a workflow: it deletes the journal of suspended executions, which then sign again (effect 4.2.0, `cluster/MessageRetention.ts`).
 - `Sequencer.layerSql` and `Retention` run on PostgreSQL only, and fail at startup on another dialect.
-- The tests run PostgreSQL 17 with one runner (`SingleRunner`) that is stopped as SIGTERM stops it. Several runners, a runner killed without notice, and signals sent from another process were not run.
+- The tests run PostgreSQL 17 with one runner (`SingleRunner`) that is stopped as SIGTERM stops it, and with two runner processes of which one is stopped by `kill -9` at each step, with signals sent from a third process. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL dialects were not run.
+- The executions of a killed runner wait for `shardLockExpiration` of `ShardingConfig`, 35 seconds by default, before another runner takes them.
+- A runner killed while it signs makes the next runner sign the same payload again: `sign` must give the same transaction for the same input, or the chain must accept only one transaction per sequence.
+- A `cancel` sent while `prepare`, `sequence` or `sign` keeps failing is read before the next retry, at most 30 seconds later with the default `retry` schedule.
+- `Retention` deletes a journal only once the last message of its execution was answered more than 1 minute ago, by the clocks of the runners, which must agree within 40 seconds.
 - A hook whose `hookRetry` schedule ends suspends its execution for good on `ClusterWorkflowEngine`: keep the default schedule, which never ends.
 - The signed bytes of each attempt are stored in clear in the journal.
 - `Workflow.interrupt` is an operator kill switch: it sends no `fill` transaction and leaves the sequence allocated.

@@ -418,9 +418,10 @@ success values, so that a failure always means a bug or a bad deploy and waits f
   `cluster_messages` is private. The job needs its own index of executions, written by the workflow.
 - The replay loop of finding 11.1 is avoided by decision 5, and still reachable by an application that adds its own
   compensation. It needs an upstream report and a note in the documentation.
-- Not verified by running: a signal sent from another process, a crash during the filler path, a crash between the
-  end of an activity and the save of its reply, `WithTransaction` when the reply save itself fails, MySQL and SQLite
-  storage, and more than two runners.
+- Not verified by running: a crash during the filler path, `WithTransaction` when the reply save itself fails, MySQL
+  and SQLite storage, and more than two runners. Since 0.1.1 the package tests run two runner processes with
+  `kill -9` at each step, a crash between the end of an activity and the save of its reply included, and signals sent
+  from another process (`test/TransactionWorkflow.runners.test.ts`).
 - A graceful shutdown takes up to 15 s per runner while observe activities run, and each deploy runs them again.
   Deployments must allow that delay, and observers must tolerate the restart.
 - The sequencer is outside the engine. A crash between `sequence` and `sign/n` must leave the nonce recoverable, which
