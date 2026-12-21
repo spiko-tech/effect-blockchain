@@ -221,3 +221,27 @@ service with `Layer.succeed(service, signer)`, so moving an account from an in-m
 in production, changes only the layer that provides it.
 
 Errors never contain a private key.
+
+## Metrics
+
+Every layer records its metrics with `effect/Metric`, free when nobody reads them. Their attributes hold the `name` of
+the network and of the endpoint, never a URL, an address or a hash.
+
+| metric                                       | type    | attributes                                 | recorded by                              |
+| -------------------------------------------- | ------- | ------------------------------------------ | ---------------------------------------- |
+| `effect_blockchain_rpc_requests_total`       | counter | `network`, `endpoint`, `method`, `outcome` | each request to an endpoint              |
+| `effect_blockchain_rpc_request_duration`     | timer   | `network`, `endpoint`, `method`, `outcome` | each request to an endpoint              |
+| `effect_blockchain_rpc_fallbacks_total`      | counter | `network`, `endpoint`, `method`, `outcome` | each move to the next endpoint           |
+| `effect_blockchain_relayer_signs_total`      | counter | `network`, `outcome`                       | `sign`, `signDeployAccount`, `feeBump`   |
+| `effect_blockchain_relayer_broadcasts_total` | counter | `network`, `outcome`                       | `broadcast`                              |
+| `effect_blockchain_indexer_confirmed_block`  | gauge   | `network`                                  | `lastConfirmedBlock`, streams included   |
+
+`outcome` is `success` or the tag of the error's `reason`, as `Unavailable`, `InvalidNonce` or `SimulationFailed`, and
+the tag of an error without a reason, as `EvmSignerError`. A broadcast the node already holds is a `success`. A call
+interrupted or ended by a defect is not counted.
+
+The lag of an indexer is `effect_blockchain_indexer_confirmed_block` minus the block the application has indexed up
+to, which only the application knows. The RPC metrics are in
+[`JsonRpc`](https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/JsonRpc.ts), the relayer and
+indexer ones in
+[`Confirmations`](https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Confirmations.ts).

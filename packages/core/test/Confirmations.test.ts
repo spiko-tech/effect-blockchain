@@ -1,5 +1,6 @@
 import * as Confirmations from "@effect-blockchain/core/Confirmations"
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -304,5 +305,52 @@ describe("Confirmations.sampleConfirmed", () => {
       const stream = sample(fake, { fromBlock: BigInt(0), retry: Schedule.recurs(3) })
       expect(yield* Effect.flip(Stream.runCollect(stream))).toBe(rejected)
       expect(fake.state.calls).toStrictEqual(["0"])
+    }))
+})
+
+describe("Confirmations metrics", () => {
+  class FakeSignerError extends Schema.TaggedError<FakeSignerError>()("FakeSignerError", {}) {}
+
+  it.effect("recordOutcome counts a success, a reason tag and the tag of an error without a reason", () =>
+    Effect.gen(function*() {
+      const record = Confirmations.recordOutcome(Confirmations.signsMetric, "Fakenet")
+      const lines = yield* Metrics.recorded(Effect.gen(function*() {
+        expect(yield* record(Effect.succeed("signed"))).toBe("signed")
+        yield* record(Effect.succeed("signed"))
+        expect(yield* Effect.flip(record(Effect.fail(unavailable)))).toBe(unavailable)
+        yield* Effect.flip(record(Effect.fail(new FakeSignerError())))
+      }))
+      expect(lines).toStrictEqual([
+        "relayer_signs_total network=Fakenet outcome=FakeSignerError 1",
+        "relayer_signs_total network=Fakenet outcome=Unavailable 1",
+        "relayer_signs_total network=Fakenet outcome=success 2"
+      ])
+    }))
+
+  it.effect("recordOutcome keeps the metrics and the networks apart, and does not count a defect", () =>
+    Effect.gen(function*() {
+      const lines = yield* Metrics.recorded(Effect.gen(function*() {
+        yield* Confirmations.recordOutcome(Confirmations.signsMetric, "Fakenet")(Effect.void)
+        yield* Confirmations.recordOutcome(Confirmations.broadcastsMetric, "Fakenet")(Effect.void)
+        yield* Confirmations.recordOutcome(Confirmations.broadcastsMetric, "Othernet")(Effect.void)
+        yield* Effect.exit(Confirmations.recordOutcome(Confirmations.broadcastsMetric, "Fakenet")(Effect.die("bug")))
+      }))
+      expect(lines).toStrictEqual([
+        "relayer_broadcasts_total network=Fakenet outcome=success 1",
+        "relayer_broadcasts_total network=Othernet outcome=success 1",
+        "relayer_signs_total network=Fakenet outcome=success 1"
+      ])
+    }))
+
+  it.effect("recordConfirmedBlock holds the last block read and nothing after a failure", () =>
+    Effect.gen(function*() {
+      const record = Confirmations.recordConfirmedBlock("Fakenet")
+      expect(yield* Metrics.recorded(Effect.flip(record(Effect.fail(unavailable))))).toStrictEqual([])
+      const lines = yield* Metrics.recorded(Effect.gen(function*() {
+        expect(yield* record(Effect.succeed(BigInt(41)))).toBe(BigInt(41))
+        yield* record(Effect.succeed(BigInt(42)))
+        yield* Effect.flip(record(Effect.fail(unavailable)))
+      }))
+      expect(lines).toStrictEqual(["indexer_confirmed_block network=Fakenet 42"])
     }))
 })

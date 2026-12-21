@@ -340,6 +340,8 @@ export const layer = (options: {
           baseFeePerGas: Arr.lastNonEmpty(history.baseFeePerGas),
           rewards: history.reward ?? []
         }))
+      const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
+      const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("EvmRelayer.sign")(
         function*({ signer, to, data, value, ...given }: Parameters<EvmRelayer["Service"]["sign"]>[0]) {
           const { fees, gas, nonce } = yield* Effect.all({
@@ -399,8 +401,8 @@ export const layer = (options: {
         }
       )
       return EvmRelayer.of({
-        sign,
-        broadcast,
+        sign: (options) => sign(options).pipe(recordSign),
+        broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ hash, poll }) =>
           Confirmations.awaitConfirmation({

@@ -497,6 +497,8 @@ export const layer = (options: {
         }
         return draft
       })
+      const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
+      const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("StarknetRelayer.sign")(
         function*({ calls, fees, nonce, signer }: Parameters<StarknetRelayer["Service"]["sign"]>[0]) {
           return yield* finish(signer, yield* invokeDraft(signer.address, calls, nonce), fees)
@@ -558,11 +560,11 @@ export const layer = (options: {
         }
       )
       return StarknetRelayer.of({
-        sign,
-        signDeployAccount,
+        sign: (options) => sign(options).pipe(recordSign),
+        signDeployAccount: (options) => signDeployAccount(options).pipe(recordSign),
         estimateFees,
         estimateDeployAccountFees,
-        broadcast,
+        broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ hash, poll }) =>
           Confirmations.awaitConfirmation({

@@ -1,4 +1,5 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
 import * as SolanaIndexer from "@effect-blockchain/solana/SolanaIndexer"
@@ -378,6 +379,7 @@ describe("SolanaIndexer", () => {
       expect(yield* run()).toBe(BigInt(464860372))
       expect(yield* run(372)).toBe(BigInt(464860000))
       expect(yield* run(1_000_000_000)).toBe(BigInt(0))
+      expect(yield* Metrics.recorded(run(372))).toStrictEqual(["indexer_confirmed_block network=Solana 464860000"])
     }))
 })
 

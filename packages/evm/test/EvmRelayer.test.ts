@@ -1,4 +1,5 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import type { EvmFeeHistory } from "@effect-blockchain/evm/EvmFeeHistory"
@@ -368,6 +369,39 @@ describe("EvmRelayer", () => {
       expect(yield* status({ ETHEREUM_CONFIRMATIONS: "5" })).toStrictEqual({ _tag: "Confirmed", block: BigInt(95) })
       expect(yield* status({ ETHEREUM_CONFIRMATIONS: "6" })).toStrictEqual({ _tag: "Included", block: BigInt(95) })
       expect(yield* Effect.flip(status({}))).toMatchObject({ _tag: "ConfigError" })
+    }))
+
+  it.effect("counts signs and broadcasts by network and outcome", () =>
+    Effect.gen(function*() {
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      const fees = { maxFeePerGas: BigInt(2), maxPriorityFeePerGas: BigInt(1) }
+      const given = { signer, to: TO, nonce: BigInt(0), fees }
+      const reverting = { estimateGas: () => Effect.fail(rejected("execution reverted")) }
+      const lines = yield* Metrics.recorded(Effect.gen(function*() {
+        yield* setup({ head: 100 }).run((relayer) => relayer.sign({ ...given, gas: BigInt(21000) }))
+        yield* Effect.flip(setup({ head: 100 }, undefined, reverting).run((relayer) => relayer.sign(given)))
+        yield* setup({ head: 100 }, undefined, { sendRawTransaction: () => Effect.succeed(HASH) }).run((relayer) =>
+          relayer.broadcast({ signed: SIGNED })
+        )
+        // a transaction the node already has is a success
+        yield* setup({ head: 100 }, undefined, { sendRawTransaction: () => Effect.fail(rejected("already known")) })
+          .run((relayer) => relayer.broadcast({ signed: SIGNED }))
+        yield* Effect.flip(
+          setup({ head: 100 }, undefined, { sendRawTransaction: () => Effect.fail(rejected("OldNonce")) })
+            .run((relayer) => relayer.broadcast({ signed: SIGNED }))
+        )
+        yield* Effect.flip(
+          setup({ head: 100 }, undefined, { sendRawTransaction: () => Effect.fail(rejected("no")) })
+            .run((relayer) => relayer.broadcast({ signed: SIGNED }))
+        )
+      }))
+      expect(lines).toStrictEqual([
+        "relayer_broadcasts_total network=Ethereum outcome=InvalidNonce 1",
+        "relayer_broadcasts_total network=Ethereum outcome=Rejected 1",
+        "relayer_broadcasts_total network=Ethereum outcome=success 2",
+        "relayer_signs_total network=Ethereum outcome=SimulationFailed 1",
+        "relayer_signs_total network=Ethereum outcome=success 1"
+      ])
     }))
 
   it.effect("broadcast returns the node's hash", () =>

@@ -1,4 +1,5 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import * as Replay from "@effect-blockchain/core/test/utils/replay"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
@@ -215,6 +216,12 @@ describe("EvmIndexer", () => {
     provide(lastConfirmedBlock, chunked("alchemy", { head: "0x64" }).layer).pipe(
       Effect.map((block) => expect(block).toBe(BigInt(100 - EvmNetwork.make("Ethereum").confirmations)))
     ))
+
+  it.effect("lastConfirmedBlock sets the confirmed block metric of the network", () =>
+    Metrics.recorded(provide(lastConfirmedBlock, chunked("alchemy", { head: "0x64" }).layer, { confirmations: 10 }))
+      .pipe(
+        Effect.map((lines) => expect(lines).toStrictEqual(["indexer_confirmed_block network=Ethereum 90"]))
+      ))
 
   it.effect("lastConfirmedBlock subtracts the configured confirmations", () =>
     provide(lastConfirmedBlock, chunked("alchemy", { head: "0x64" }).layer, { confirmations: 10 }).pipe(

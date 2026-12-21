@@ -532,6 +532,7 @@ export const layer = (options: {
       const confirmations = options.confirmations ?? rpc.network.confirmations
       const lastConfirmedBlock = rpc.getSlot({ commitment: "finalized" }).pipe(
         Effect.map((slot) => Confirmations.lastConfirmedBlock(slot, confirmations)),
+        Confirmations.recordConfirmedBlock(rpc.network.name),
         Effect.withSpan("SolanaIndexer.lastConfirmedBlock")
       )
       // the signature pages of `address` older than `before` (from the head when none), newest first, a page read only

@@ -401,6 +401,8 @@ export const layer = (options: {
             ),
           catch: toSignerError
         })
+      const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
+      const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("StellarRelayer.sign")(
         function*(
           { channel, cosigners = [], operations, signer, ...given }: Parameters<StellarRelayer["Service"]["sign"]>[0]
@@ -638,9 +640,9 @@ export const layer = (options: {
           })
       )
       return StellarRelayer.of({
-        sign,
-        feeBump,
-        broadcast,
+        sign: (options) => sign(options).pipe(recordSign),
+        feeBump: (options) => feeBump(options).pipe(recordSign),
+        broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ poll, ...transaction }) =>
           Confirmations.awaitConfirmation({

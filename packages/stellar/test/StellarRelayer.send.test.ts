@@ -1,3 +1,4 @@
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import { StellarAccountAddress } from "@effect-blockchain/stellar/StellarAddress"
 import * as StellarNetwork from "@effect-blockchain/stellar/StellarNetwork"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
@@ -304,6 +305,19 @@ describe("StellarRelayer sign", () => {
 })
 
 describe("StellarRelayer broadcast", () => {
+  it.effect("counts broadcasts by network and outcome", () =>
+    Effect.gen(function*() {
+      const lines = yield* Metrics.recorded(Effect.gen(function*() {
+        yield* broadcast({ sent: { status: "PENDING" } })
+        yield* broadcast({ sent: { status: "DUPLICATE" } })
+        yield* broadcast({ sent: { status: "TRY_AGAIN_LATER" } })
+      }))
+      expect(lines).toStrictEqual([
+        "relayer_broadcasts_total network=StellarTestnet outcome=TryAgainLater 1",
+        "relayer_broadcasts_total network=StellarTestnet outcome=success 2"
+      ])
+    }))
+
   it.effect("returns the hash of a transaction the node took or already holds", () =>
     Effect.gen(function*() {
       for (const status of ["PENDING", "DUPLICATE"] as const) {

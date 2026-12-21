@@ -1,4 +1,5 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Metrics from "@effect-blockchain/core/test/utils/metrics"
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import { STRK_TOKEN_ADDRESS } from "@effect-blockchain/starknet/StarknetNetwork"
@@ -562,6 +563,28 @@ describe("StarknetRelayer sending", () => {
         expect(seen.added).toStrictEqual([invoke.signed, deployment.signed])
       })
     )
+  })
+
+  it.effect("counts signs, account deployments and broadcasts by network and outcome", () => {
+    const { run } = sender()
+    return Metrics.recorded(run((relayer) =>
+      Effect.gen(function*() {
+        const invoke = yield* relayer.sign({ signer: hashSigner().signer, calls })
+        yield* relayer.broadcast(invoke)
+        const deployment = yield* relayer.signDeployAccount({
+          signer: hashSigner(DEPLOYED).signer,
+          classHash: CLASS_HASH,
+          salt: PUBLIC_KEY,
+          constructorCalldata: [PUBLIC_KEY]
+        })
+        yield* relayer.broadcast(deployment)
+      })
+    )).pipe(Effect.map((lines) =>
+      expect(lines).toStrictEqual([
+        "relayer_broadcasts_total network=StarknetSepolia outcome=success 2",
+        "relayer_signs_total network=StarknetSepolia outcome=success 2"
+      ])
+    ))
   })
 
   it.effect("broadcast maps the spec's refusals to a reason", () =>
