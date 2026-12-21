@@ -148,8 +148,8 @@ export const HookDecision = Schema.Literals(["Proceed", "Refuse"])
 export type HookDecision = typeof HookDecision.Type
 
 /**
- * A handler failed to process an event, for `cause`. The workflow delivers the event again on its hook schedule, and
- * the step the event guards waits.
+ * A handler failed to process an event, for `cause`, which is its error or its defect. The workflow delivers the event
+ * again on its hook schedule, and the step the event guards waits.
  *
  * @since 0.1.0
  * @category errors
@@ -176,7 +176,7 @@ export class TransactionHooks extends Context.Service<TransactionHooks, {
 
 /**
  * A handler as an application writes it: it answers nothing to proceed, or a {@link HookDecision}, and any failure
- * becomes a {@link HookError}.
+ * or defect becomes a {@link HookError}.
  *
  * @since 0.1.0
  * @category models
@@ -192,6 +192,10 @@ const make = (transactional: boolean) => <E, R>(handle: Handler<E, R>): Layer.La
         handle: (event) =>
           Effect.suspend(() => handle(event)).pipe(
             Effect.map((decision) => decision ?? "Proceed"),
+            // A defect too: `Activity.retry` stores the failure of a delivery as its result (effect 4.2.0,
+            // `workflow/Workflow.ts`, `intoResult`), so a defect that is not delivered again would end the hook for
+            // good, and `workflow.resume` would read it back
+            Effect.catchDefect((defect) => Effect.fail(defect)),
             Effect.mapError((cause) => new HookError({ cause })),
             Effect.provideContext(context)
           )
@@ -200,7 +204,7 @@ const make = (transactional: boolean) => <E, R>(handle: Handler<E, R>): Layer.La
 
 /**
  * Builds a {@link TransactionHooks} from `handle`, delivering each event at least once: an event is delivered again
- * when the process stops before its activity is journaled, and when `handle` fails.
+ * when the process stops before its activity is journaled, and when `handle` fails or dies.
  *
  * @since 0.1.0
  * @category layers

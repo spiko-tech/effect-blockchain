@@ -60,6 +60,7 @@ import * as Activity from "effect/workflow/Activity"
 import * as DurableDeferred from "effect/workflow/DurableDeferred"
 import * as Workflow from "effect/workflow/Workflow"
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+import * as Retention from "./Retention.ts"
 import * as Sequencer from "./Sequencer.ts"
 import * as TransactionHooks from "./TransactionHooks.ts"
 
@@ -178,7 +179,9 @@ export interface Options<
   readonly retry?: Schedule.Schedule<unknown> | undefined
   /**
    * The schedule a failed hook is delivered again on, with `Activity.retry`. By default the delay doubles from 1
-   * second up to 1 minute, for ever. When the schedule ends, the execution fails and stays suspended.
+   * second up to 1 minute, for ever. When the schedule ends, the execution fails and stays suspended for good:
+   * `ClusterWorkflowEngine` stores each failed delivery as a result, which `workflow.resume` reads back (effect
+   * 4.2.0). A schedule that ends is for tests.
    */
   readonly hookRetry?: Schedule.Schedule<unknown> | undefined
   /**
@@ -433,7 +436,7 @@ export const make = <
 
   const cancelArm = Effect.as(DurableDeferred.await(CancelSignal), { _tag: "Cancel" as const })
 
-  const execute = Effect.fnUntraced(function*({ intent, key }: Payload<Intent>) {
+  const submit = Effect.fnUntraced(function*({ intent, key }: Payload<Intent>) {
     const sequencer = yield* Sequencer.Sequencer
     const hooks = yield* TransactionHooks.TransactionHooks
     const lane = submission.lane(intent)
@@ -818,6 +821,17 @@ export const make = <
     sequence = allocated.value
 
     return (yield* signAndBroadcast()) ?? (yield* observeUntilFinal())
+  })
+
+  // The last activity: the engine cannot list completed executions, so the retention job reads this index. Without
+  // a `Retention` in the context of the layer, nothing is stored and the journal is kept
+  const execute = Effect.fnUntraced(function*(payload: Payload<Intent>, executionId: string) {
+    const outcome = yield* submit(payload)
+    const retention = yield* Effect.serviceOption(Retention.Retention)
+    if (Option.isSome(retention)) {
+      yield* Activity.make({ name: "completed", execute: retention.value.record({ workflow: name, executionId }) })
+    }
+    return outcome
   })
 
   return {

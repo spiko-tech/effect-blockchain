@@ -72,10 +72,69 @@ const HooksLive = TransactionHooks.layer((event) =>
 )
 ```
 
+## Production wiring
+
+In production the engine is `ClusterWorkflowEngine` over SQL storage, the sequencer is `Sequencer.layerSql`, and `Retention.layer` deletes the journal of the executions that completed longer ago than `after`. They share the `SqlClient` of the application on PostgreSQL, and create their tables when the layers are built: `cluster_*` for the engine, `transaction_workflow_allocations` and `transaction_workflow_executions` for this package. `Migrations.run` creates the tables of this package from a deploy step instead, with `migrate: false` on the two layers.
+
+```ts
+import type * as Submission from "@effect-blockchain/core/Submission"
+import * as Retention from "@effect-blockchain/workflow/Retention"
+import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+import * as ClusterWorkflowEngine from "effect/cluster/ClusterWorkflowEngine"
+import * as SingleRunner from "effect/cluster/SingleRunner"
+import * as Digest from "effect/crypto/Digest"
+import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
+import * as SqlClient from "effect/sql/SqlClient"
+
+interface Attempt extends Submission.Attempt<string, string> {}
+
+declare const submission: Submission.Submission<{ readonly to: string }, { readonly fee: bigint }, Attempt, string>
+declare const policy: Submission.Policy
+// the `SqlClient` of the application on PostgreSQL, as `PgClient.layer` of `@effect/sql-pg` builds it
+declare const SqlLive: Layer.Layer<SqlClient.SqlClient>
+
+const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
+
+// the engine: one runner, whose journal and shard locks are in the `cluster_*` tables
+const EngineLive = ClusterWorkflowEngine.layer.pipe(
+  Layer.provideMerge(SingleRunner.layer({ runnerStorage: "sql" })),
+  Layer.provide(Digest.layerWebCrypto)
+)
+
+// the sequencer and the retention job, which deletes a journal 30 days after its execution completed
+const StorageLive = Retention.layer({ workflows: [transfers], after: "30 days" }).pipe(
+  Layer.provideMerge(Sequencer.layerSql()),
+  Layer.provideMerge(EngineLive),
+  Layer.provideMerge(SqlLive)
+)
+
+// the hook writes through the `SqlClient` of the journal: its row commits with the journal entry of the event
+const HooksLive = TransactionHooks.layerTransactional((event) =>
+  Effect.gen(function*() {
+    const sql = yield* SqlClient.SqlClient
+    yield* sql`
+      INSERT INTO transfer_events (idempotency_key, transfer, status)
+      VALUES (${event.idempotencyKey}, ${event.key}, ${event._tag})
+    `
+  })
+)
+
+// every runner of the application builds this layer once
+const TransfersLive = transfers.layer.pipe(Layer.provide(HooksLive), Layer.provideMerge(StorageLive))
+```
+
+`Sequencer.layerSql` never gives one sequence of a `Counter` lane twice and one `Lease` lane to two holders, across processes: the locks are in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow). A hook of `TransactionHooks.layerTransactional` that writes through the same `SqlClient` commits its row with the journal entry of its event, so a delivery that is rolled back leaves no row. A hook that fails with a typed error commits what it wrote before failing: make each write idempotent on `idempotencyKey`.
+
 ## Limits
 
-- `Sequencer.layerMemory` is the only sequencer: a restart forgets its allocations. A SQL sequencer comes next.
-- The engine keeps the journal of an execution for ever, and deduplicates a business key only as long as it does. Never point `MessageRetention` at a workflow: it deletes the journal of suspended executions, which then sign again (effect 4.2.0, `cluster/MessageRetention.ts`).
+- Deduplication by business key lasts as long as the journal: once `Retention` has deleted it, the same key starts a new execution, which signs a new transaction and reuses the execution id and the `idempotencyKey` values of the first. Count `after` in days, and store the outcome in the final hook when a key must stay unique for longer.
+- Never point `MessageRetention` at a workflow: it deletes the journal of suspended executions, which then sign again (effect 4.2.0, `cluster/MessageRetention.ts`).
+- `Sequencer.layerSql` and `Retention` run on PostgreSQL only, and fail at startup on another dialect.
+- The tests run PostgreSQL 17 with one runner (`SingleRunner`) that is stopped as SIGTERM stops it. Several runners, a runner killed without notice, and signals sent from another process were not run.
+- A hook whose `hookRetry` schedule ends suspends its execution for good on `ClusterWorkflowEngine`: keep the default schedule, which never ends.
 - The signed bytes of each attempt are stored in clear in the journal.
 - `Workflow.interrupt` is an operator kill switch: it sends no `fill` transaction and leaves the sequence allocated.
 - An application that adds its own `Workflow.withCompensation` must not suspend inside it: effect 4.2.0 then replays the execution in a loop that never settles.

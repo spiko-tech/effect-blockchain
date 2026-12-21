@@ -43,6 +43,16 @@ describe("TransactionHooks", () => {
       expect(error.cause).toBe("down")
     }))
 
+  it.effect("reports a defect of the handler as a HookError, so that the event is delivered again", () =>
+    Effect.gen(function*() {
+      const hooks = yield* TransactionHooks.TransactionHooks.pipe(
+        Effect.provide(TransactionHooks.layer(() => Effect.die("a bad deploy")))
+      )
+      const error = yield* Effect.flip(hooks.handle(event))
+      expect(error).toBeInstanceOf(TransactionHooks.HookError)
+      expect(error.cause).toBe("a bad deploy")
+    }))
+
   it.effect("has a layer that proceeds on every event", () =>
     Effect.gen(function*() {
       const hooks = yield* TransactionHooks.TransactionHooks.pipe(Effect.provide(TransactionHooks.layerNoop))
