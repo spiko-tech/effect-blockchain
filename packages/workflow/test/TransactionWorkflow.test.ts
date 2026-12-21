@@ -505,6 +505,112 @@ describe("TransactionWorkflow", () => {
       expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Signed", "Confirmed"])
     }))
 
+  scenario(
+    "sends a failed broadcast again and tells Broadcast after the first one that succeeds",
+    { lane: "Counter" },
+    (h) =>
+      Effect.gen(function*() {
+        // the broadcast and its two retries
+        yield* Effect.forEach([1, 2, 3], () => h.chain.failNextBroadcast({ accepted: false }))
+        const fiber = yield* h.start("payment-1")
+        yield* h.pass(5)
+        expect(yield* h.chain.mempool).toStrictEqual([])
+        expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed"])
+        // the broadcast gave up: the attempt is observed, and a `cancel` would be read
+        expect(h.activities.names().filter((name) => name.startsWith("observe"))).toHaveLength(1)
+        yield* h.pass(31)
+        expect(yield* h.chain.mempool).toStrictEqual(h.signed("payment-1").map((attempt) => attempt.hash))
+        expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast"])
+        yield* h.chain.mine()
+        expect((yield* h.finish(fiber))._tag).toBe("Confirmed")
+      })
+  )
+
+  scenario(
+    "sends a filler again when its broadcast failed while the original is pending",
+    { lane: "Counter" },
+    (h) =>
+      Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [original] = h.signed("payment-1")
+        yield* Effect.forEach([1, 2, 3], () => h.chain.failNextBroadcast({ accepted: false }))
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        yield* h.pass(5)
+        const [, filler] = h.signed("payment-1")
+        expect(filler).toBeDefined()
+        expect(yield* h.chain.mempool).toStrictEqual([original?.hash])
+        yield* h.pass(31)
+        expect(yield* h.chain.mempool).toStrictEqual([filler?.hash])
+        yield* h.chain.mine()
+        expect((yield* h.finish(fiber))._tag).toBe("Cancelled")
+      })
+  )
+
+  scenario(
+    "does not send a filler its Signed hook refuses",
+    {
+      lane: "Counter",
+      onEvent: (event) => Effect.succeed(event._tag === "Signed" && event.filler ? "Refuse" as const : undefined)
+    },
+    (h) =>
+      Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [original] = h.signed("payment-1")
+        yield* TransactionWorkflow.cancel(h.transactions, { key: "payment-1" })
+        yield* h.pass(40)
+        expect(h.signed("payment-1")).toHaveLength(2)
+        expect(yield* h.chain.mempool).toStrictEqual([original?.hash])
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash: original?.hash })
+      })
+  )
+
+  scenario(
+    "tells Reorganized for a transaction that returns in another block between two observations",
+    { lane: "Counter", confirmations: 3 },
+    (h) =>
+      Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        yield* h.chain.mine()
+        yield* h.pass(2)
+        yield* h.chain.reorganise(1)
+        yield* h.chain.mine({ only: [] })
+        yield* h.chain.mine()
+        yield* h.pass(2)
+        expect(h.tags("payment-1")).toStrictEqual([
+          "Prepared",
+          "Signed",
+          "Broadcast",
+          "Included",
+          "Reorganized",
+          "Included"
+        ])
+        expect(h.events.flatMap((event) => event._tag === "Included" ? [event.block] : [])).toStrictEqual([
+          BigInt(1),
+          BigInt(2)
+        ])
+        yield* h.chain.mine()
+        yield* h.chain.mine()
+        yield* h.chain.mine()
+        expect((yield* h.finish(fiber))._tag).toBe("Confirmed")
+      })
+  )
+
+  scenario("names its allocation by its execution id", { lane: "Counter" }, (h) =>
+    Effect.gen(function*() {
+      const fiber = yield* h.start("payment-1")
+      yield* h.settle
+      const sequencer = yield* Sequencer.Sequencer
+      expect((yield* sequencer.allocations(lane)).map((allocation) => allocation.key)).toStrictEqual([
+        yield* h.transactions.executionId("payment-1")
+      ])
+      yield* h.chain.mine()
+      yield* h.finish(fiber)
+    }))
+
   scenario("replaces at once on a bump signal", { lane: "Counter" }, (h) =>
     Effect.gen(function*() {
       const fiber = yield* h.start("payment-1")

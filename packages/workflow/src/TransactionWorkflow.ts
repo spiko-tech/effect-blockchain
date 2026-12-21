@@ -173,7 +173,7 @@ export interface Options<
   readonly pollInterval?: Duration.Input | undefined
   /**
    * The schedule a failed chain step is retried on, inside its activity. By default the delay doubles from 1 second
-   * up to 30 seconds and the step is retried for ever.
+   * up to 30 seconds and the step is retried for ever, except `broadcast`, which is retried twice.
    */
   readonly retry?: Schedule.Schedule<unknown> | undefined
   /**
@@ -305,6 +305,8 @@ const sameObservation = (a: Submission.Observation<unknown>, b: Submission.Obser
   ("hash" in a && "hash" in b ? Equal.equals(a.hash, b.hash) : true) &&
   ("block" in a && "block" in b ? a.block === b.block : true)
 
+const BROADCAST_RETRIES = 2
+
 const defaultRetry = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])
 
 const defaultHookRetry = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("1 minute")])
@@ -335,9 +337,13 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  *
  * - `prepare`: the execution ends with `Rejected`;
  * - `sequence` (the `floor` of the lane) and `sign`: it ends with `Abandoned` after giving its sequence back;
- * - `broadcast`: an error that `isFinal` accepts, while no attempt is in flight, ends with `Abandoned`. Any other is
- *   ignored: the node may hold the transaction, so the attempt is observed and broadcast again later;
- * - `replace` and `fill`: nothing is signed and the attempts stay observed;
+ * - `broadcast`: it is retried twice only, so that a node that keeps failing holds neither the observation nor a
+ *   `cancel`. An error that `isFinal` accepts, while no attempt is in flight, ends with `Abandoned`. Any other is
+ *   ignored: the node may hold the transaction, so the attempt is observed, and broadcast again every
+ *   `rebroadcastAfter` until a broadcast succeeds. `Broadcast` and `Replaced` are emitted after the first one that
+ *   does;
+ * - `replace` and `fill`: nothing is signed and the attempts stay observed. A `fill` transaction that its `Signed`
+ *   hook refuses, or whose broadcast fails with an error that `isFinal` accepts, is not sent again;
  * - `observe`: the activity fails and the execution suspends until `workflow.resume`, as the state of the
  *   transaction is unknown.
  *
@@ -399,7 +405,12 @@ export const make = <
       name,
       success: stepResult(success),
       execute: effect.pipe(
-        Effect.retry({ schedule: retry, while: (error) => !isFinal(error, kind) }),
+        // a broadcast that keeps failing must not hold the execution: the attempt is observed, and sent again later
+        Effect.retry({
+          schedule: retry,
+          while: (error) => !isFinal(error, kind),
+          ...(kind === "broadcast" ? { times: BROADCAST_RETRIES } : {})
+        }),
         Effect.match({
           onSuccess: (value) => ({ _tag: "Done" as const, value }),
           onFailure: (error) => ({ _tag: "StepFailed" as const, error })
@@ -427,9 +438,16 @@ export const make = <
     const hooks = yield* TransactionHooks.TransactionHooks
     const lane = submission.lane(intent)
     const fill = lane._tag === "Counter" ? submission.fill : undefined
+    // two workflows can share a business key: the execution id names the allocation of this one
+    const allocation = { lane, key: (yield* WorkflowEngine.WorkflowInstance).executionId }
 
     const attempts: Array<A> = []
     let filler: A | undefined
+    let fillTried = false
+    // when the last broadcast of an attempt failed: it is sent again `rebroadcastAfter` later, whatever is observed
+    const failedSends = new Map<A, number>()
+    // the event of the first successful broadcast of an attempt, until it is emitted
+    const announcements = new Map<A, Event>()
     // an attempt a hook refused: it is signed, and never sent
     let withheld: A | undefined
     let sequence: bigint | undefined
@@ -494,19 +512,36 @@ export const make = <
       return yield* ended("None")
     }
 
-    const release = Activity.make({ name: "release", execute: sequencer.release({ lane, key }) })
+    const release = Activity.make({ name: "release", execute: sequencer.release(allocation) })
 
-    const broadcast = (name: string, attempt: A) =>
-      step(name, "broadcast", Schema.Null, Effect.as(submission.broadcast(attempt), null))
+    // sends `attempt`, and emits its announcement after the first broadcast that succeeds
+    const send = Effect.fnUntraced(function*(name: string, attempt: A) {
+      const sent = yield* step(name, "broadcast", Schema.Null, Effect.as(submission.broadcast(attempt), null))
+      if (sent._tag === "StepFailed") {
+        failedSends.set(attempt, sent.at)
+        return sent
+      }
+      failedSends.delete(attempt)
+      const announcement = announcements.get(attempt)
+      announcements.delete(attempt)
+      if (announcement !== undefined) yield* emit(announcement)
+      return sent
+    })
 
-    // signs and sends the transaction that only uses the sequence, and answers whether it was signed
+    // Signs and sends the transaction that only uses the sequence, and answers whether a node may hold it. A hook
+    // that refuses it, or a broadcast error that `isFinal` accepts, leaves no filler.
     const startFiller = Effect.fnUntraced(function*() {
-      if (fill === undefined || sequence === undefined || filler !== undefined) return false
+      if (fill === undefined || sequence === undefined || fillTried) return false
+      fillTried = true
       const signed = yield* step("fill", "sign", schemas.attempt, fill({ intent, sequence, attempts }))
       if (signed._tag === "StepFailed") return false
+      if ((yield* emit({ _tag: "Signed", signed: signed.value, filler: true })) === "Refuse") return false
+      const sent = yield* send("broadcast-fill", signed.value)
+      if (sent._tag === "StepFailed" && isFinal(sent.error, "broadcast")) {
+        failedSends.delete(signed.value)
+        return false
+      }
       filler = signed.value
-      yield* emit({ _tag: "Signed", signed: signed.value, filler: true })
-      const sent = yield* broadcast("broadcast-fill", signed.value)
       notFoundSince = sent.at
       return true
     })
@@ -516,9 +551,9 @@ export const make = <
     const giveUp = Effect.fnUntraced(function*() {
       if (lane._tag === "None") return "None" as const
       const reclaimed = yield* Activity.make({
-        name: "abandon",
+        name: numbered("abandon"),
         success: Schema.Boolean,
-        execute: sequencer.abandon({ lane, key })
+        execute: sequencer.abandon(allocation)
       })
       if (reclaimed) return "Released" as const
       if (yield* startFiller()) return "Filling" as const
@@ -572,15 +607,16 @@ export const make = <
         end({ _tag: "Cancelled" })
         return yield* unsent()
       }
-      const sent = yield* broadcast(`broadcast/${number}`, signed.value)
+      announcements.set(signed.value, { _tag: "Broadcast", hash: signed.value.hash })
+      const sent = yield* send(`broadcast/${number}`, signed.value)
       if (sent._tag === "StepFailed" && isFinal(sent.error, "broadcast")) {
+        failedSends.delete(signed.value)
         end({ _tag: "StepFailed", step: "broadcast", error: sent.error })
         return yield* unsent()
       }
       observation = { _tag: "NotFound" }
       notFoundSince = sent.at
       unincludedSince = sent.at
-      if (sent._tag === "Done") yield* emit({ _tag: "Broadcast", hash: signed.value.hash })
       return undefined
     })
 
@@ -626,10 +662,10 @@ export const make = <
         withheld = result.value
         return yield* cancelInFlight()
       }
-      const sent = yield* broadcast(`broadcast/${attempts.length}`, result.value)
+      announcements.set(result.value, { _tag: "Replaced", hash: result.value.hash, replaced: replaced.hash })
+      const sent = yield* send(`broadcast/${attempts.length}`, result.value)
       unincludedSince = sent.at
       if (observation._tag === "NotFound") notFoundSince = sent.at
-      if (sent._tag === "Done") yield* emit({ _tag: "Replaced", hash: result.value.hash, replaced: replaced.hash })
     })
 
     const observe = (
@@ -668,8 +704,10 @@ export const make = <
           (ending === undefined
             ? Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt !== withheld))
             : undefined)
+        const failedAt = resend === undefined ? undefined : failedSends.get(resend)
         const deadlines = [
           ...(observation._tag === "NotFound" && resend !== undefined ? [notFoundSince + rebroadcastAfter] : []),
+          ...(failedAt !== undefined ? [failedAt + rebroadcastAfter] : []),
           ...(replacing && observation._tag !== "Included" ? [unincludedSince + replaceAfter] : [])
         ]
         const waiting = numbered("observe")
@@ -702,7 +740,11 @@ export const make = <
         const previous = observation
         observation = next
         if (!sameObservation(previous, next)) {
-          if (previous._tag === "Included" && !("hash" in next && Equal.equals(next.hash, previous.hash))) {
+          // an attempt in another block left the one it was in, even when it is the same attempt
+          if (
+            previous._tag === "Included" &&
+            !("hash" in next && Equal.equals(next.hash, previous.hash) && next.block === previous.block)
+          ) {
             yield* emit({ _tag: "Reorganized", hash: previous.hash })
             unincludedSince = at
           }
@@ -725,8 +767,13 @@ export const make = <
           continue
         }
         if (next._tag === "NotFound" && resend !== undefined && at >= notFoundSince + rebroadcastAfter) {
-          const sent = yield* broadcast(numbered("rebroadcast"), resend)
+          const sent = yield* send(numbered("rebroadcast"), resend)
           notFoundSince = sent.at
+        }
+        // read again: the broadcast above may be the one that failed, or the one that made up for it
+        const failed = resend === undefined ? undefined : failedSends.get(resend)
+        if (resend !== undefined && failed !== undefined && at >= failed + rebroadcastAfter) {
+          yield* send(numbered("rebroadcast"), resend)
         }
         if (
           replacing && next._tag !== "Included" && at >= unincludedSince + replaceAfter &&
@@ -743,22 +790,22 @@ export const make = <
       return disposition === "Filling" ? yield* observeUntilFinal() : yield* ended(disposition)
     })
 
-    const allocation = step(
+    const sequencing = step(
       "sequence",
       "sequence",
       Schema.UndefinedOr(Schema.BigInt),
-      sequencer.allocate({ lane, key }).pipe(
+      sequencer.allocate(allocation).pipe(
         Effect.catch((error) =>
           error instanceof Sequencer.AllocationEnded ? Effect.die(error) : Effect.fail(error as E)
         )
       )
     )
     // a `Lease` allocation can wait for another submission: `cancel` ends the wait
-    const allocated = lane._tag !== "Lease" ? yield* allocation : yield* DurableDeferred.raceAll({
+    const allocated = lane._tag !== "Lease" ? yield* sequencing : yield* DurableDeferred.raceAll({
       name: "sequence",
       success: Schema.Union([stepResult(Schema.UndefinedOr(Schema.BigInt)), Schema.TaggedStruct("Cancel", {})]),
       error: Schema.Never,
-      effects: [allocation, cancelArm]
+      effects: [sequencing, cancelArm]
     })
     if (allocated._tag === "Cancel") {
       end({ _tag: "Cancelled" })

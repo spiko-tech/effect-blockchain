@@ -304,6 +304,7 @@ attempts are no longer replaced and stay observed, because one of them can still
 block emits `Reorganized` and is observed again.
 
 The `Sequencer` allocates what the lane asks for, once per `key`: calling `allocate` again answers the same sequence.
+The workflow passes its execution id as the `key`, so two workflows that share a business key share no allocation.
 `release` ends an allocation, and `abandon` gives back a sequence no transaction can use any more, answering `false`
 when later sequences of a `Counter` lane are allocated, so that the caller fills the gap. `Sequencer.layerMemory` is the
 only layer for now.
@@ -337,7 +338,9 @@ The execution succeeds with an outcome. A failure of the execution is a defect o
 `Cancelled` and `Abandoned` hold what became of the sequence: `None`, `Released`, `Filled`, `Taken` or `Gap`.
 
 A chain step retries its error on the `retry` schedule inside its activity, until `isFinal` accepts the error or the
-schedule ends. By default every error of `prepare` is final, and no other is.
+schedule ends. By default every error of `prepare` is final, and no other is. A `broadcast` is retried twice only: its
+attempt is then observed, and sent again every `rebroadcastAfter` until a broadcast succeeds, which is when `Broadcast`
+or `Replaced` is emitted.
 
 | step                 | when its last error is reached                                                                 |
 | -------------------- | ---------------------------------------------------------------------------------------------- |

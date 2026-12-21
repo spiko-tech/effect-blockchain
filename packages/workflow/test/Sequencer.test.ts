@@ -39,6 +39,15 @@ describe("Sequencer.layerMemory", () => {
       ])
     }))
 
+  test("allocates on a lane while the floor of another one is being read", (sequencer) =>
+    Effect.gen(function*() {
+      const stalled = yield* Effect.forkChild(sequencer.allocate({ lane: counter(Effect.never), key: "a" }))
+      yield* Effect.yieldNow
+      expect(yield* sequencer.allocate({ lane: lease(BigInt(3)), key: "b" })).toBe(BigInt(3))
+      yield* sequencer.release({ lane: lease(BigInt(3)), key: "b" })
+      yield* Fiber.interrupt(stalled)
+    }))
+
   test("keeps a released Counter sequence counted as used", (sequencer) =>
     Effect.gen(function*() {
       const lane = counter(BigInt(0))

@@ -58,7 +58,7 @@ export interface Allocation {
 
 /**
  * Allocates sequences per lane and per submission. `key` names one submission, and `lane` is the one its
- * `Submission.lane` answers.
+ * `Submission.lane` answers. `TransactionWorkflow` passes the execution id of the submission as its `key`.
  *
  * **Contract of a layer**
  *
@@ -137,7 +137,13 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
     const last = new Map<string, bigint>()
     // completed when the `Lease` lane is released
     const leases = new Map<string, Deferred.Deferred<void>>()
-    const lock = Semaphore.makeUnsafe(1)
+    // one lock per lane: `floor` reads the chain, and a slow read must not hold the other lanes
+    const locks = new Map<string, Semaphore.Semaphore>()
+    const locked = (laneKey: string) => {
+      const lock = locks.get(laneKey) ?? Semaphore.makeUnsafe(1)
+      locks.set(laneKey, lock)
+      return lock.withPermits(1)
+    }
 
     const stored = (key: string): Effect.Effect<bigint | undefined, AllocationEnded> => {
       const row = rows.get(key)
@@ -148,12 +154,15 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
     const allocate: Sequencer["Service"]["allocate"] = Effect.fnUntraced(function*({ key, lane }) {
       if (lane._tag === "None") return undefined
       while (true) {
-        const taken = yield* lock.withPermits(1)(Effect.gen(function*() {
+        const taken = yield* locked(lane.key)(Effect.gen(function*() {
           const sequence = yield* stored(key)
           if (sequence !== undefined) return { sequence }
           const held = lane._tag === "Lease" ? leases.get(lane.key) : undefined
           if (held !== undefined) return { held }
           const floor = yield* lane.floor
+          // the lock is the lane's: the same key may have been allocated on another lane meanwhile
+          const raced = yield* stored(key)
+          if (raced !== undefined) return { sequence: raced }
           const previous = last.get(lane.key)
           const next = lane._tag === "Lease" || previous === undefined
             ? floor
@@ -177,29 +186,38 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
         return held === undefined ? Effect.void : Deferred.succeed(held, undefined)
       })
 
+    const abandonRow = (row: Row): Effect.Effect<boolean> =>
+      Effect.suspend(() => {
+        if (row.state === "Abandoned") return Effect.succeed(true)
+        if (row.state === "Released") return Effect.succeed(false)
+        if (row.lane === "Counter") {
+          if (last.get(row.laneKey) !== row.sequence) return Effect.succeed(false)
+          // the highest sequence still counted below this one, or none: `floor` then decides alone
+          const below = [...rows.values()].filter((each) =>
+            each !== row && each.laneKey === row.laneKey && each.state !== "Abandoned"
+          ).map((each) => each.sequence)
+          if (below.length === 0) last.delete(row.laneKey)
+          else last.set(row.laneKey, below.reduce((a, b) => BigInt_.max(a, b)))
+        }
+        return Effect.as(end(row, "Abandoned"), true)
+      })
+
     return Sequencer.of({
       allocate,
       release: ({ key }) =>
-        lock.withPermits(1)(Effect.suspend(() => {
-          const row = rows.get(key)
-          return row?.state === "Held" ? end(row, "Released") : Effect.void
-        })),
+        Effect.suspend(() => {
+          const known = rows.get(key)
+          if (known === undefined) return Effect.void
+          return locked(known.laneKey)(
+            Effect.suspend(() => known.state === "Held" ? end(known, "Released") : Effect.void)
+          )
+        }),
       abandon: ({ key }) =>
-        lock.withPermits(1)(Effect.suspend(() => {
+        Effect.suspend(() => {
           const row = rows.get(key)
-          if (row === undefined || row.state === "Abandoned") return Effect.succeed(true)
-          if (row.state === "Released") return Effect.succeed(false)
-          if (row.lane === "Counter") {
-            if (last.get(row.laneKey) !== row.sequence) return Effect.succeed(false)
-            // the highest sequence still counted below this one, or none: `floor` then decides alone
-            const below = [...rows.values()].filter((each) =>
-              each !== row && each.laneKey === row.laneKey && each.state !== "Abandoned"
-            ).map((each) => each.sequence)
-            if (below.length === 0) last.delete(row.laneKey)
-            else last.set(row.laneKey, below.reduce((a, b) => BigInt_.max(a, b)))
-          }
-          return Effect.as(end(row, "Abandoned"), true)
-        })),
+          if (row === undefined) return Effect.succeed(true)
+          return locked(row.laneKey)(abandonRow(row))
+        }),
       allocations: (laneKey) =>
         Effect.sync(() =>
           [...rows].filter(([, row]) => row.laneKey === laneKey && row.state === "Held")
