@@ -45,6 +45,11 @@ export * as StarknetRpc from "./StarknetRpc.ts"
 export * as StarknetSigner from "./StarknetSigner.ts"
 
 /**
+ * @since 0.12.0
+ */
+export * as StarknetSubmission from "./StarknetSubmission.ts"
+
+/**
  * @since 0.2.0
  */
 export * as StarknetTransaction from "./StarknetTransaction.ts"
