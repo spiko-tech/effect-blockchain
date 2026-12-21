@@ -1,5 +1,5 @@
 import * as Submission from "@effect-blockchain/core/Submission"
-import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+import { EvmAddress, NULL_ADDRESS } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
@@ -534,7 +534,7 @@ describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", 
       })
       expect(yield* rpc.getTransactionByHash({ hash: filler()!.hash })).toMatchObject({
         from: h.signer.address,
-        to: h.signer.address,
+        to: NULL_ADDRESS,
         value: BigInt(0),
         nonce: attempt?.nonce,
         input: "0x"
