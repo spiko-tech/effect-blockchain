@@ -1,0 +1,490 @@
+/**
+ * The `Submission` of an `INVOKE` sent by one Starknet account, over {@link StarknetRelayer.StarknetRelayer} and
+ * {@link StarknetRpc.StarknetRpc}, for a caller that stores each step such as the `TransactionWorkflow` of
+ * `@effect-blockchain/workflow`. The steps and the observations are in
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission).
+ *
+ * @example
+ * ```ts
+ * import * as Submission from "@effect-blockchain/core/Submission"
+ * import type { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
+ * import * as StarknetRelayer from "@effect-blockchain/starknet/StarknetRelayer"
+ * import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
+ * import type { StarknetSigner } from "@effect-blockchain/starknet/StarknetSigner"
+ * import * as StarknetSubmission from "@effect-blockchain/starknet/StarknetSubmission"
+ * import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+ * import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+ * import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+ * import * as Config from "effect/Config"
+ * import * as Effect from "effect/Effect"
+ * import * as FetchHttpClient from "effect/http/FetchHttpClient"
+ * import * as Layer from "effect/Layer"
+ * import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+ *
+ * declare const signer: StarknetSigner
+ * declare const token: StarknetAddress
+ * declare const to: StarknetAddress
+ *
+ * const program = Effect.gen(function*() {
+ *   // a replacement offers at most 50 gwei (FRI) per unit of L2 gas, tip included
+ *   const policy = yield* Submission.makePolicy({ feeCap: BigInt(50_000_000_000) })
+ *   const transfers = TransactionWorkflow.make({
+ *     name: "StarknetTransfers",
+ *     submission: StarknetSubmission.make({ network: "Starknet", signer }),
+ *     policy,
+ *     isFinal: StarknetSubmission.isFinal
+ *   })
+ *   // an ERC-20 `transfer(recipient, amount)`, the amount being a u256 as two felts
+ *   const intent = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: [to, "0x1", "0x0"] }] } as const
+ *   // These layers keep their state in one process and recover nothing after a restart. Production replaces the
+ *   // engine with `ClusterWorkflowEngine.layer` over SQL storage, and the sequencer with a durable one that every
+ *   // runner shares: a nonce allocated twice sends two competing transactions.
+ *   const TransfersLive = transfers.layer.pipe(
+ *     Layer.provideMerge(WorkflowEngine.layerMemory),
+ *     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop])
+ *   )
+ *   // succeeds with the outcome once the transaction is final
+ *   return yield* transfers.workflow.execute({ key: "payment-42", intent }).pipe(Effect.provide(TransfersLive))
+ * })
+ *
+ * const RpcLive = StarknetRpc.layerConfig({
+ *   network: Config.succeed("Starknet"),
+ *   endpoints: Config.all([Config.all({ name: Config.succeed("main"), url: Config.Redacted("STARKNET_RPC_URL") })])
+ * })
+ *
+ * const main = program.pipe(
+ *   Effect.provide(StarknetRelayer.layer().pipe(Layer.provideMerge(RpcLive), Layer.provide(FetchHttpClient.layer)))
+ * )
+ * ```
+ *
+ * @since 0.12.0
+ */
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Submission from "@effect-blockchain/core/Submission"
+import * as Arr from "effect/Array"
+import * as BigInt_ from "effect/BigInt"
+import * as Effect from "effect/Effect"
+import * as Schema from "effect/Schema"
+import * as RpcMethods from "./internal/rpcMethods.ts"
+import { transactionHash } from "./internal/transactionHash.ts"
+import { StarknetAddress } from "./StarknetAddress.ts"
+import * as StarknetNetwork from "./StarknetNetwork.ts"
+import * as StarknetRelayer from "./StarknetRelayer.ts"
+import * as StarknetRpc from "./StarknetRpc.ts"
+import { type StarknetSigner, StarknetSignerError } from "./StarknetSigner.ts"
+import { StarknetTransactionHash } from "./StarknetTransactionHash.ts"
+
+/**
+ * What a submission sends: the calls of one `INVOKE`, run in order by the account of the signer given to
+ * {@link make}. `calldata` holds felts as 0x-prefixed hexadecimal strings.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StarknetSubmissionIntent = Schema.Struct({
+  calls: Schema.NonEmptyArray(Schema.Struct({
+    contractAddress: StarknetAddress,
+    entrypoint: Schema.String,
+    calldata: Schema.Array(Schema.String)
+  }))
+})
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StarknetSubmissionIntent = typeof StarknetSubmissionIntent.Type
+
+const ResourceBound = Schema.Struct({ maxAmount: Schema.BigInt, maxPricePerUnit: Schema.BigInt })
+
+const Fees = {
+  resourceBounds: Schema.Struct({ l1Gas: ResourceBound, l1DataGas: ResourceBound, l2Gas: ResourceBound }),
+  tip: Schema.BigInt
+}
+
+/**
+ * What `prepare` answers: the fees of `StarknetRelayer.estimateFees`, which the first attempt signs, with the node's
+ * `overallFee` for that estimate in FRI.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StarknetSubmissionPrepared = Schema.Struct({ ...Fees, overallFee: Schema.BigInt })
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StarknetSubmissionPrepared = typeof StarknetSubmissionPrepared.Type
+
+/**
+ * One signed `INVOKE` of a submission, a `StarknetRelayer.StarknetSignedTransaction`: `nonce` is the allocated
+ * sequence, and `signed` holds the `resourceBounds` and the `tip` a replacement raises.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StarknetSubmissionAttempt = Schema.Struct({
+  hash: StarknetTransactionHash,
+  nonce: Schema.BigInt,
+  signed: Schema.Struct({
+    type: Schema.Literal("INVOKE"),
+    chainId: StarknetNetwork.StarknetChainId,
+    senderAddress: StarknetAddress,
+    calldata: Schema.Array(Schema.String),
+    nonce: Schema.BigInt,
+    ...Fees,
+    signature: Schema.Array(Schema.String)
+  })
+})
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StarknetSubmissionAttempt = typeof StarknetSubmissionAttempt.Type
+
+/**
+ * Why an attempt reverted in its block: the node's revert message, `undefined` when the node gives none.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StarknetSubmissionFailure = Schema.UndefinedOr(Schema.String)
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StarknetSubmissionFailure = typeof StarknetSubmissionFailure.Type
+
+/**
+ * Where the attempts of a submission stand together: see {@link make} for how each is decided. There is no `Expired`,
+ * as a Starknet transaction carries no expiry.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StarknetSubmissionObservation: Schema.Codec<
+  Submission.Observation<StarknetTransactionHash, StarknetSubmissionFailure>,
+  unknown
+> = Submission.Observation({ hash: StarknetTransactionHash, reason: StarknetSubmissionFailure })
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StarknetSubmissionObservation = typeof StarknetSubmissionObservation.Type
+
+/**
+ * The errors of the steps. A `cause` is stored as its name and message only, so a stored error keeps its `_tag`, its
+ * `reason` and, for a `StarknetRpcError`, its `method`, `endpoint` and `code`.
+ *
+ * @since 0.12.0
+ * @category schemas
+ */
+export const StarknetSubmissionError = Schema.Union([
+  StarknetRpc.StarknetRpcError,
+  StarknetRelayer.StarknetBroadcastError,
+  StarknetRelayer.StarknetSimulationError,
+  StarknetSignerError
+])
+
+/**
+ * @since 0.12.0
+ * @category models
+ */
+export type StarknetSubmissionError = typeof StarknetSubmissionError.Type
+
+/**
+ * The `Submission` that {@link make} returns.
+ *
+ * @since 0.12.0
+ * @category models
+ */
+export interface StarknetSubmission extends
+  Submission.Submission<
+    StarknetSubmissionIntent,
+    StarknetSubmissionPrepared,
+    StarknetSubmissionAttempt,
+    StarknetTransactionHash,
+    StarknetSubmissionFailure,
+    StarknetSubmissionError,
+    StarknetRelayer.StarknetRelayer | StarknetRpc.StarknetRpc
+  >
+{
+  readonly fill: NonNullable<
+    Submission.Submission<
+      StarknetSubmissionIntent,
+      StarknetSubmissionPrepared,
+      StarknetSubmissionAttempt,
+      StarknetTransactionHash,
+      StarknetSubmissionFailure,
+      StarknetSubmissionError,
+      StarknetRelayer.StarknetRelayer | StarknetRpc.StarknetRpc
+    >["fill"]
+  >
+}
+
+/**
+ * The smallest raise the Starknet sequencer takes to replace a transaction of its mempool, in percent of both the
+ * `tip` and the `maxPricePerUnit` of `l2Gas`: see `StarknetRelayer.ReplacementUnderpriced`.
+ *
+ * @since 0.12.0
+ * @category constants
+ */
+export const REPLACEMENT_PERCENT = 10
+
+// the `tip` is a u64 and a price a u128 (`RESOURCE_BOUNDS_MAPPING` in the Starknet JSON-RPC spec v0.10)
+const MAX_TIP = (BigInt(1) << BigInt(64)) - BigInt(1)
+const MAX_PRICE = (BigInt(1) << BigInt(128)) - BigInt(1)
+
+// `fee_escalation_percentage` of the sequencer's mempool: the raise is rounded up, so 0 needs none
+// https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_mempool/src/mempool.rs#L822-L837
+const minimumReplacement = (value: bigint) => value + (value * BigInt(REPLACEMENT_PERCENT) + BigInt(99)) / BigInt(100)
+
+// the highest of the policy's raise and the sequencer's: `bumpFee` adds at least 1, which raises a tip of 0
+const raise = (value: bigint, feeMultiplier: number) =>
+  Effect.map(
+    Submission.bumpFee(value, { feeMultiplier, feeCap: undefined }),
+    (bumped) => BigInt_.max(bumped, minimumReplacement(value))
+  )
+
+type Fees = Pick<StarknetSubmissionAttempt["signed"], "resourceBounds" | "tip">
+
+// the fees of a transaction that replaces `last` at its nonce: only the tip and the L2 gas price count
+const raisedFees = Effect.fnUntraced(function*(last: Fees, feeMultiplier: number) {
+  const { l2Gas } = last.resourceBounds
+  return {
+    resourceBounds: {
+      ...last.resourceBounds,
+      l2Gas: { ...l2Gas, maxPricePerUnit: yield* raise(l2Gas.maxPricePerUnit, feeMultiplier) }
+    },
+    tip: yield* raise(last.tip, feeMultiplier)
+  }
+})
+
+const feeCapReached = new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
+
+// the `__execute__` calldata of an empty `Array<Call>` (SNIP-6): the account runs nothing and its nonce is used
+const NO_CALLS = ["0x0"]
+
+const NO_BOUND = { maxAmount: BigInt(0), maxPricePerUnit: BigInt(0) }
+
+const isAccepted = (status: { readonly finalityStatus: string }) =>
+  status.finalityStatus === "ACCEPTED_ON_L2" || status.finalityStatus === "ACCEPTED_ON_L1"
+
+const TXN_HASH_NOT_FOUND = 29
+
+/**
+ * Whether `error` proves that `step` can never succeed, for the `isFinal` of `TransactionWorkflow.make`. It reads only
+ * what a stored error keeps.
+ *
+ * - `prepare`: a `StarknetSimulationError`, as the calls revert. The execution ends with `Rejected`.
+ * - `broadcast`: a `StarknetBroadcastError` of reason `ValidationFailure`, as the account contract refuses the
+ *   signature of these bytes and no node holds them. The execution ends with `Abandoned`.
+ * - No other error is final. `InvalidNonce` at `broadcast` is either a used nonce or a replacement the mempool
+ *   refused, and `InsufficientFunds`, `InsufficientResources` and `ReplacementUnderpriced` can pass later: the
+ *   attempt stays observed and is sent again. A `StarknetRpcError` and a `StarknetSignerError` can be transient.
+ *
+ * @example
+ * import * as StarknetRelayer from "@effect-blockchain/starknet/StarknetRelayer"
+ * import * as StarknetSubmission from "@effect-blockchain/starknet/StarknetSubmission"
+ *
+ * declare const refused: StarknetRelayer.StarknetBroadcastError
+ *
+ * // true for a `ValidationFailure`, false for an `InvalidNonce`
+ * StarknetSubmission.isFinal(refused, "broadcast")
+ *
+ * @since 0.12.0
+ * @category errors
+ */
+export const isFinal = (
+  error: StarknetSubmissionError,
+  step: "prepare" | "sequence" | "sign" | "broadcast" | "observe"
+): boolean => {
+  if (step === "prepare") return error._tag === "StarknetSimulationError"
+  if (step === "broadcast") {
+    return error._tag === "StarknetBroadcastError" && error.reason._tag === "ValidationFailure"
+  }
+  return false
+}
+
+/**
+ * Builds the `Submission` of the account at `signer.address` on `network`, which must be the network of the provided
+ * `StarknetRpc`: `floor` dies otherwise. One value serves one account, and every step needs the `StarknetRelayer`
+ * and the `StarknetRpc`.
+ *
+ * **Steps**
+ *
+ * - `prepare` calls `estimateFees` for the calls at the account's nonce of the pre-confirmed block. Calls that revert
+ *   fail with a `StarknetSimulationError`.
+ * - `lane` is a `Counter` whose key is `starknet:<chain ID>:<address>` and whose `floor` is `fetchNonce`.
+ * - `sign` signs the prepared fees at the allocated nonce and sends no request. Without a sequence it reads the
+ *   account's nonce, as `StarknetRelayer.sign` does.
+ * - `broadcast` is the relayer's: a node that already knows the hash is a success.
+ * - `fill` signs an `INVOKE` with an empty call list, which only uses the nonce. With attempts it takes the fees of
+ *   the last one, raised by {@link REPLACEMENT_PERCENT} so that it replaces them, and sends no request. Without one
+ *   it prices the empty `INVOKE` with `starknet_estimateFee` and `StarknetRelayer.defaultFees`. OpenZeppelin and
+ *   Argent accounts run an empty call list.
+ *
+ * **Observations**
+ *
+ * `observe` reads `fetchTransactionStatus` for every attempt and folds them with `Submission.observationOf`. While no
+ * attempt is in a block, it reads `fetchConfirmedNonce`: a nonce above the sequence, at a confirmed block where an
+ * endpoint that has reached that block still knows no attempt in a block, is `SequenceTaken`. A reverted attempt is
+ * `Failed` and has used its nonce. A transaction the sequencer drops is `NotFound`.
+ *
+ * **Replacement**
+ *
+ * `replace` signs the same calls at the nonce of the last attempt, so at most one attempt lands, and sends no
+ * request. It multiplies both the `tip` and the `maxPricePerUnit` of `l2Gas` of the last attempt by
+ * `policy.feeMultiplier`, rounded up, and raises each by at least {@link REPLACEMENT_PERCENT} percent and by at least
+ * 1 FRI: a `tip` of 0 becomes 1. The other bounds are kept. `policy.feeCap` bounds the sum of that
+ * `maxPricePerUnit` and that `tip`, the most an attempt pays per unit of L2 gas, in FRI: above it, or above what
+ * the protocol can encode, `replace` fails with an `Unreplaceable` of reason `FeeCapReached`. The account must hold
+ * the raised bounds in STRK.
+ *
+ * A node refuses a replacement it does not take with `InvalidNonce`, as it does a used nonce, so this error ends
+ * nothing: the attempt is observed with the others, which names the one that lands or answers `SequenceTaken`.
+ *
+ * @since 0.12.0
+ * @category constructors
+ */
+export const make = (options: {
+  readonly network: StarknetNetwork.StarknetNetworkInput
+  readonly signer: StarknetSigner
+}): StarknetSubmission => {
+  const { signer } = options
+  const address = signer.address
+  const network = StarknetNetwork.make(options.network)
+
+  // the relayer signs any transaction: a submission only signs an `INVOKE`
+  const toAttempt = (signed: StarknetRelayer.StarknetSignedTransaction) =>
+    signed.signed.type === "INVOKE"
+      ? Effect.succeed({ hash: signed.hash, nonce: signed.nonce, signed: signed.signed })
+      : Effect.die(new Error("StarknetSubmission: the relayer signed a transaction that is not an INVOKE"))
+
+  const floor = Effect.gen(function*() {
+    const rpc = yield* StarknetRpc.StarknetRpc
+    if (rpc.network.chainId !== network.chainId) {
+      return yield* Effect.die(
+        new Error(`StarknetSubmission: built for ${network.chainId}, the StarknetRpc serves ${rpc.network.chainId}`)
+      )
+    }
+    return yield* (yield* StarknetRelayer.StarknetRelayer).fetchNonce({ address })
+  })
+
+  // Whether an endpoint that has reached `block` knows `hash` in a block. An attempt read as unknown a moment ago may
+  // be the transaction that used the nonce, when the first read was answered before its block or by a late endpoint
+  const inBlockAt = (rpc: StarknetRpc.StarknetRpc["Service"], hash: StarknetTransactionHash, block: bigint) =>
+    rpc.requestAt(RpcMethods.getTransactionStatus, { transaction_hash: hash }, block).pipe(
+      Effect.map(isAccepted),
+      Effect.catchIf((error) => {
+        const errors = JsonRpc.errorsOf(error).filter((each) => each instanceof StarknetRpc.StarknetRpcError)
+        return errors.some((each) => each.code === TXN_HASH_NOT_FOUND) &&
+          errors.every((each) => JsonRpc.isTransient(each.reason))
+      }, () => Effect.succeed(false))
+    )
+
+  return {
+    schemas: {
+      intent: StarknetSubmissionIntent,
+      prepared: StarknetSubmissionPrepared,
+      attempt: StarknetSubmissionAttempt,
+      hash: StarknetTransactionHash,
+      reason: StarknetSubmissionFailure,
+      observation: StarknetSubmissionObservation,
+      error: StarknetSubmissionError
+    },
+    prepare: (intent) =>
+      Effect.flatMap(
+        StarknetRelayer.StarknetRelayer,
+        (relayer) => relayer.estimateFees({ address, calls: intent.calls })
+      ),
+    lane: () => ({ _tag: "Counter", key: `starknet:${network.chainId}:${address}`, floor }),
+    sign: Effect.fnUntraced(function*({ intent, prepared, sequence }) {
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      const { resourceBounds, tip } = prepared
+      return yield* toAttempt(
+        yield* relayer.sign({ signer, calls: intent.calls, nonce: sequence, fees: { resourceBounds, tip } })
+      )
+    }),
+    broadcast: (attempt) =>
+      Effect.flatMap(
+        StarknetRelayer.StarknetRelayer,
+        (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))
+      ),
+    observe: Effect.fnUntraced(function*({ attempts, sequence }) {
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      const statuses = yield* Effect.forEach(
+        attempts,
+        ({ hash }) => Effect.map(relayer.fetchTransactionStatus({ hash }), (status) => ({ hash, status })),
+        { concurrency: "unbounded" }
+      )
+      const observation = Submission.observationOf(statuses)
+      if ("hash" in observation || sequence === undefined) return observation
+      const confirmed = yield* relayer.fetchConfirmedNonce({ address })
+      if (confirmed.nonce <= sequence) return observation
+      const rpc = yield* StarknetRpc.StarknetRpc
+      const landed = yield* Effect.forEach(attempts, ({ hash }) => inBlockAt(rpc, hash, confirmed.block), {
+        concurrency: "unbounded"
+      })
+      // an attempt used the nonce: the next read names it
+      return landed.includes(true) ? observation : { _tag: "SequenceTaken", block: confirmed.block }
+    }),
+    replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
+      const last = Arr.lastNonEmpty(attempts)
+      const fees = yield* raisedFees(last.signed, policy.feeMultiplier)
+      const price = fees.resourceBounds.l2Gas.maxPricePerUnit
+      if (
+        fees.tip > MAX_TIP || price > MAX_PRICE || (policy.feeCap !== undefined && price + fees.tip > policy.feeCap)
+      ) {
+        return yield* feeCapReached
+      }
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      return yield* toAttempt(yield* relayer.sign({ signer, calls: intent.calls, nonce: last.nonce, fees }))
+    }),
+    fill: Effect.fnUntraced(function*({ attempts, sequence }) {
+      const rpc = yield* StarknetRpc.StarknetRpc
+      const draft = {
+        type: "INVOKE" as const,
+        chainId: rpc.network.chainId,
+        senderAddress: address,
+        calldata: NO_CALLS,
+        nonce: sequence
+      }
+      const last = attempts[attempts.length - 1]
+      let fees: Fees
+      if (last === undefined) {
+        // the estimate refuses a nonce that is not the account's next one, and the fees do not depend on it
+        const nonce = yield* (yield* StarknetRelayer.StarknetRelayer).fetchNonce({ address })
+        const unbounded = { resourceBounds: { l1Gas: NO_BOUND, l1DataGas: NO_BOUND, l2Gas: NO_BOUND }, tip: BigInt(0) }
+        const [estimate] = yield* rpc.estimateFee({
+          transactions: [{ ...draft, ...unbounded, nonce, signature: [] }],
+          skipValidate: true,
+          blockTag: "pre_confirmed"
+        })
+        fees = StarknetRelayer.defaultFees(estimate)
+      } else {
+        // the bounds of an attempt cover an `INVOKE` that runs no call
+        fees = yield* Effect.orDie(raisedFees(last.signed, 1))
+        // fees clamped to their encoding would not replace the attempt: nothing is signed
+        if (fees.tip > MAX_TIP || fees.resourceBounds.l2Gas.maxPricePerUnit > MAX_PRICE) {
+          return yield* new StarknetSignerError({
+            cause: new Error(
+              "StarknetSubmission: the fees that replace the last attempt are above what a transaction encodes"
+            )
+          })
+        }
+      }
+      const unsigned = { ...draft, resourceBounds: fees.resourceBounds, tip: fees.tip }
+      const hash = yield* Effect.try({
+        try: () => transactionHash(unsigned),
+        catch: (cause) => new StarknetSignerError({ cause })
+      })
+      const signature = yield* signer.signTransaction(unsigned)
+      return { hash, nonce: sequence, signed: { ...unsigned, signature } }
+    })
+  }
+}
