@@ -1,6 +1,6 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Submission from "@effect-blockchain/core/Submission"
-import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+import { EvmAddress, NULL_ADDRESS } from "@effect-blockchain/evm/EvmAddress"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
@@ -60,7 +60,7 @@ const simulationError = new EvmRelayer.EvmSimulationError({
 const broadcastError = (reason: EvmRelayer.EvmBroadcastReason) =>
   new EvmRelayer.EvmBroadcastError({ reason, cause: rpcError(new JsonRpc.Rejected(), reason._tag) })
 
-const receipt = (hash: EvmTransactionHash, block: number) =>
+const receipt = (hash: EvmTransactionHash, block: number, status = "0x1") =>
   Schema.decodeUnknownSync(EvmTransactionReceipt)({
     transactionHash: hash,
     transactionIndex: "0x0",
@@ -68,7 +68,7 @@ const receipt = (hash: EvmTransactionHash, block: number) =>
     blockHash: "0x" + "ab".repeat(32),
     from: ADDRESS,
     to: TO,
-    status: "0x1",
+    status,
     gasUsed: "0x5208",
     effectiveGasPrice: "0x1",
     logs: []
@@ -302,14 +302,22 @@ describe("EvmSubmission", () => {
         expect(included.observation).toStrictEqual({ _tag: "Included", hash: hashOf(2), block: BigInt(101) })
       }))
 
-    it.effect("is not SequenceTaken when the statuses came from an endpoint behind the block of the nonce", () =>
+    it.effect("answers the receipt of an endpoint at the block of the nonce when the statuses came from one behind", () =>
       Effect.gen(function*() {
-        // the status endpoint does not have the block of attempt 1 yet, the endpoint at block 100 does
-        const { observation } = yield* observe({
-          confirmed: { nonce: BigInt(6), block: BigInt(100) },
-          receipts: { [hashOf(1)]: receipt(hashOf(1), 100) }
-        }, [attempt(1), attempt(2)])
-        expect(observation).toStrictEqual({ _tag: "NotFound" })
+        // the status endpoint does not have the block of the attempt yet, the endpoint at block 100 does
+        const node = { confirmed: { nonce: BigInt(6), block: BigInt(100) } }
+        const attempts = [attempt(1), attempt(2)] as const
+        const confirmed = yield* observe({ ...node, receipts: { [hashOf(1)]: receipt(hashOf(1), 100) } }, attempts)
+        expect(confirmed.observation).toStrictEqual({ _tag: "Confirmed", hash: hashOf(1), block: BigInt(100) })
+        const failed = yield* observe({ ...node, receipts: { [hashOf(2)]: receipt(hashOf(2), 99, "0x0") } }, attempts)
+        expect(failed.observation).toStrictEqual({
+          _tag: "Failed",
+          hash: hashOf(2),
+          block: BigInt(99),
+          reason: undefined
+        })
+        const included = yield* observe({ ...node, receipts: { [hashOf(2)]: receipt(hashOf(2), 101) } }, attempts)
+        expect(included.observation).toStrictEqual({ _tag: "Included", hash: hashOf(2), block: BigInt(101) })
       }))
 
     it.effect("is not SequenceTaken while the confirmed nonce is the nonce of the attempts", () =>
@@ -427,13 +435,14 @@ describe("EvmSubmission", () => {
   })
 
   describe("fill", () => {
-    it.effect("signs a transfer of 0 to the signer at the sequence, with estimated gas and fees", () =>
+    it.effect("signs a transfer of 0 to the zero address at the sequence, with estimated gas and fees", () =>
       Effect.gen(function*() {
         const { calls, run } = setup({
           estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) })
         })
         const filler = yield* run(fill({ intent, sequence: BigInt(5), attempts: [] }))
-        const transfer = { to: ADDRESS, value: BigInt(0) }
+        // a transfer to the signer itself would run the code an EIP-7702 account delegates to
+        const transfer = { to: NULL_ADDRESS, value: BigInt(0) }
         expect(calls).toStrictEqual([
           ["estimateFees", { address: ADDRESS, ...transfer }],
           ["sign", { signer, ...transfer, nonce: BigInt(5), gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) }]

@@ -53,7 +53,7 @@ import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
-import { EvmAddress } from "./EvmAddress.ts"
+import { EvmAddress, NULL_ADDRESS } from "./EvmAddress.ts"
 import { EvmHexData } from "./EvmHexData.ts"
 import * as EvmNetwork from "./EvmNetwork.ts"
 import * as EvmRelayer from "./EvmRelayer.ts"
@@ -190,7 +190,7 @@ type Base = Submission.Submission<
 export interface EvmSubmission extends Base {
   /** The lane of the signer, the same for every intent: an EVM lane is always a `Counter`. */
   readonly lane: (intent: EvmIntent) => Extract<Submission.Lane<EvmSubmissionError, Services>, { _tag: "Counter" }>
-  /** Signs a transfer of 0 to the signer itself at `sequence`. A `Counter` lane always has `fill`. */
+  /** Signs a transfer of 0 to the zero address at `sequence`. A `Counter` lane always has `fill`. */
   readonly fill: NonNullable<Base["fill"]>
 }
 
@@ -237,7 +237,7 @@ const replacementFees = (
  *   least the fee of a new `EvmRelayer.estimateFees` when that one is higher. `policy.feeCap` is in wei per gas and
  *   bounds `maxFeePerGas`: a multiplied fee above it fails with `FeeCapReached`, and the fee of the new estimate is
  *   lowered to it. It never fails with `NotReplaceableYet`.
- * - `fill`: signs a transfer of 0 to the signer itself at `sequence`, with the gas and fees of
+ * - `fill`: signs a transfer of 0 to the zero address at `sequence`, which runs no code, with the gas and fees of
  *   `EvmRelayer.estimateFees`, and fees that replace the last attempt when there is one.
  *
  * @since 0.14.0
@@ -317,9 +317,19 @@ export const make = (options: {
         ({ hash }) => rpc.requestAt(RpcMethods.getTransactionReceipt, [hash], confirmed.block),
         { concurrency: "unbounded" }
       )
-      return receipts.every((receipt) => receipt === null)
-        ? { _tag: "SequenceTaken", block: confirmed.block }
-        : observation
+      // a receipt the status reads missed is the observation: answering the stale one would hide it on every poll
+      const found = attempts.flatMap(({ hash }, index) => {
+        const receipt = receipts[index] ?? null
+        if (receipt === null) return []
+        const block = receipt.blockNumber
+        const status: EvmRelayer.EvmTransactionStatus = block > confirmed.block
+          ? { _tag: "Included", block }
+          : receipt.status === 1
+          ? { _tag: "Confirmed", block }
+          : { _tag: "Failed", block, reason: undefined }
+        return [{ hash, status }]
+      })
+      return found.length === 0 ? { _tag: "SequenceTaken", block: confirmed.block } : Submission.observationOf(found)
     }),
     replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
       const relayer = yield* EvmRelayer.EvmRelayer
@@ -343,7 +353,9 @@ export const make = (options: {
     }),
     fill: Effect.fnUntraced(function*({ attempts, sequence }) {
       const relayer = yield* EvmRelayer.EvmRelayer
-      const transfer = { to: address, value: BigInt(0) }
+      // EIP-7702 (https://eips.ethereum.org/EIPS/eip-7702): a transfer to the signer itself would run the code its
+      // account delegates to. The zero address has no code and no key to delegate with.
+      const transfer = { to: NULL_ADDRESS, value: BigInt(0) }
       const { fees, gas } = yield* relayer.estimateFees({ address, ...transfer })
       const last = attempts[attempts.length - 1]
       return yield* signAttempt(
