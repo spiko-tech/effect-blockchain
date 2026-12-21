@@ -313,10 +313,7 @@ const FINAL_BROADCAST_CODES: ReadonlySet<StellarRelayer.StellarTransactionResult
  * @since 0.15.0
  * @category errors
  */
-export const isFinal = (
-  error: StellarSubmissionError,
-  step: "prepare" | "sequence" | "sign" | "broadcast" | "observe"
-): boolean => {
+export const isFinal = (error: StellarSubmissionError, step: Submission.Step): boolean => {
   switch (error._tag) {
     case "StellarRpcError":
       return false

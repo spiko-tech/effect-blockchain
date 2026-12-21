@@ -14,6 +14,7 @@ declare const signer: EvmSigner
 declare const to: EvmAddress
 declare const policy: Submission.Policy
 declare const attempt: EvmSubmission.EvmAttempt
+declare const prepared: EvmSubmission.EvmPrepared
 
 type Failure = EvmRpc.EvmRpcError | EvmSignerError | EvmRelayer.EvmSimulationError | EvmRelayer.EvmBroadcastError
 type Services = EvmRelayer.EvmRelayer | EvmRpc.EvmRpc
@@ -63,9 +64,10 @@ describe("EvmSubmission.make", () => {
   })
 
   it("always has fill, and a Counter lane", () => {
-    expect(fill({ intent: { to }, sequence: BigInt(1), attempts: [] })).type.toBe<
-      Effect.Effect<EvmSubmission.EvmAttempt, Failure, Services>
+    expect(fill({ intent: { to }, prepared, sequence: BigInt(1), attempts: [], policy })).type.toBe<
+      Effect.Effect<EvmSubmission.EvmAttempt, Submission.Unreplaceable | Failure, Services>
     >()
+    expect(EvmSubmission.isFinal).type.toBe<(error: Failure, step: Submission.Step) => boolean>()
     expect(submission.lane({ to })).type.toBe<{
       readonly _tag: "Counter"
       readonly key: string

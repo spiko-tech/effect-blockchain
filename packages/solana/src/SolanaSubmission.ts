@@ -265,10 +265,7 @@ export interface SolanaSubmission extends
  * @since 0.14.0
  * @category errors
  */
-export const isFinal = (
-  error: SolanaSubmissionError,
-  step: "prepare" | "sequence" | "sign" | "broadcast" | "observe"
-): boolean => {
+export const isFinal = (error: SolanaSubmissionError, step: Submission.Step): boolean => {
   if (step === "prepare") return error._tag === "SolanaSimulationError" || error._tag === "SolanaSignerError"
   if (step === "sign") {
     return error._tag === "SolanaAttemptNotExpired" && (error.status === "Confirmed" || error.status === "Failed")

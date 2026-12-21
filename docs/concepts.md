@@ -183,7 +183,11 @@ and [`Confirmations.isFinal`][confirmations] is `true` for the final ones:
 | `NotFound`  | unknown to the node: not propagated yet, dropped, pruned, never sent | no    |
 
 `Expired` exists on Solana and Stellar, where a transaction carries an expiry (`lastValidBlockHeight`, `maxLedger`).
-Solana and Stellar nodes do not expose unprocessed transactions, so their relayers never return `Pending`.
+Solana and Stellar nodes do not expose unprocessed transactions, so their relayers never return `Pending`. On Solana,
+`fetchTransactionStatus` takes the `blockhashSlot` returned by `sign`: with it, `Expired` is answered only by an
+endpoint whose finalized slot reached the block closing the window of the transaction and whose own ledger holds every
+slot from `blockhashSlot` on. On Stellar, `maxLedger` is an exclusive bound, and `Expired` is answered once the latest
+ledger is above it.
 
 `awaitConfirmation` reads the status on `poll` (every 10 seconds by default) until it is final, and reads again after
 a transient error. `NotFound` keeps polling, so bound the wait with `Effect.timeout`.
@@ -210,8 +214,8 @@ On Solana, the `Confirmed` status means finalized. A block at the `confirmed` co
 
 [`Submission`][submission] is the shape of the submission of one transaction, in steps that a caller stores one by one:
 stopped after any step, the caller resumes from what it stored and never sends a second transaction. A chain adapter
-builds it over its `<Chain>Relayer`, and a [transaction workflow](#transaction-workflow) runs it. No chain package ships
-its adapter yet.
+builds it over its `<Chain>Relayer`, and a [transaction workflow](#transaction-workflow) runs it. Every chain package
+ships its adapter, `<Chain>Submission.make`, which serves one signing account: see [Chain adapters](#chain-adapters).
 
 | step        | what it does                                                                                        |
 | ----------- | --------------------------------------------------------------------------------------------------- |
@@ -258,6 +262,12 @@ a new one at the same sequence, with the expired attempts as `previous`. `Expire
 `replace` signs the same nonce with higher fees on a `Counter` lane and wraps the transaction in a fee bump on Stellar.
 On Solana nothing ties two attempts together, so it only signs once every attempt is `Expired`. It fails with an
 `Unreplaceable`, whose `reason` is `FeeCapReached` or `NotReplaceableYet`, and the attempts already signed stay valid.
+The fee of a replacement is the fee of the last attempt times the higher of `feeMultiplier` and the minimum the nodes
+of the chain take, so a `feeMultiplier` below that minimum still gives a replacement they accept.
+
+`fill` receives the `prepared` values and the `policy` of the abandoned submission. With attempts to replace, its fee
+is the one `replace` would offer from the last attempt, and it fails with `FeeCapReached` as `replace` does. Without
+one, `feeCap` does not apply, as for the first `sign`.
 
 A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks its options as in
 [Invalid options](#invalid-options) and fails with a `Schema.SchemaError`.
@@ -267,8 +277,84 @@ A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks
 | `rebroadcastAfter` | 30 seconds | how long the attempts may stay `NotFound` before the last one is broadcast again |
 | `replaceAfter`     | 2 minutes  | how long the attempts may stay out of a block before `replace`                   |
 | `feeMultiplier`    | 1.25       | what `replace` multiplies the fee of the last attempt by, at least 1             |
-| `feeCap`           | none       | the highest fee `replace` may offer, in the unit of the chain's attempt fee      |
+| `feeCap`           | none       | the highest fee a replacement may offer, in the unit of the chain's attempt fee  |
 | `maxAttempts`      | 5          | the most attempts one submission may sign, an integer of at least 1              |
+
+### Chain adapters
+
+| chain    | adapter              | lane key                                | `floor`                                      |
+| -------- | -------------------- | --------------------------------------- | -------------------------------------------- |
+| EVM      | `EvmSubmission`      | `evm:<chain ID>:<address>`              | the transaction count at the `pending` block |
+| Starknet | `StarknetSubmission` | `starknet:<chain ID>:<address>`         | the nonce at the pre-confirmed block         |
+| Solana   | `SolanaSubmission`   | none                                    | none                                         |
+| Stellar  | `StellarSubmission`  | `stellar:<network name>:<address>`      | the sequence number of the account plus 1    |
+
+On Starknet the pre-confirmed block does not count the transactions waiting in the mempool. On Stellar the account
+of the lane is the one whose sequence number the transactions use: the `channel` when given, the `signer` otherwise.
+
+`prepare` fails for an intent that can never be sent:
+
+- On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts.
+- On Starknet, `prepare` fails when the calls revert in the fee estimation.
+- On Solana, `prepare` fails when the instructions fail their simulation, or mark as signer an account that is neither
+  the signer nor a cosigner.
+- On Stellar, `prepare` fails when a Soroban invocation fails its simulation, or for more than 100 operations. Classic
+  operations are not simulated: one that fails does so in a ledger, as a `Failed` observation.
+
+`observe` answers the observations that depend on the chain as follows:
+
+| chain    | `Pending` | `Expired`                                           | `SequenceTaken`                                      |
+| -------- | --------- | --------------------------------------------------- | ---------------------------------------------------- |
+| EVM      | yes       | never: a transaction is valid until its nonce is used | the nonce at the last confirmed block is above the nonce of the attempts |
+| Starknet | yes       | never: a transaction carries no expiry              | the nonce at the last confirmed block is above the nonce of the attempts |
+| Solana   | never     | the blockhash of every attempt has expired          | never: a transaction has no sequence                 |
+| Stellar  | never     | the latest ledger is above the `maxLedger` of every attempt | the account shows the sequence number of the attempts as used |
+
+Each of these is answered only once an endpoint proves that no attempt landed, and the observation stays `NotFound`
+until then:
+
+- On EVM, `SequenceTaken` needs an endpoint that reached the confirmed block and has no receipt for any attempt.
+- On Starknet, `SequenceTaken` needs an endpoint that reached the confirmed block and knows no attempt in a block.
+- On Solana, `Expired` needs an endpoint whose finalized slot reached the block closing the window of every attempt,
+  and whose own ledger holds every slot since the blockhash of each attempt was read.
+- On Stellar, `Expired` and `SequenceTaken` need a node at that ledger or later to which every attempt is unknown, and
+  `Expired` also needs the sequence number of the account to be below the one of the attempts.
+
+On Starknet a reverted attempt is `Failed` and has used its nonce. On Stellar a `maxLedger` is an exclusive bound: an
+attempt signed with `validity` N, an integer of at least 2, can enter the N - 1 ledgers after the latest one.
+
+After `Expired`, `sign` signs a new attempt that can land only when none of the `previous` ones does:
+
+- On Solana, `sign` reads every `previous` attempt again and fails with a `SolanaAttemptNotExpired` unless each one is
+  `Expired`, and with a `SolanaStaleBlockhash` when the blockhash it read expires no later than one of them.
+- On Stellar, `sign` signs the same operations at the same sequence number with a later `maxLedger`, and fails with a
+  `StellarSignerError` when the ledger it read gives a `maxLedger` that is not above the one of every `previous`
+  attempt.
+
+`replace` raises a fee by the higher of `feeMultiplier` and the minimum of the chain, and compares it with `feeCap`:
+
+| chain    | what a replacement raises                             | minimum of the chain | `feeCap` bounds                           |
+| -------- | ----------------------------------------------------- | -------------------- | ----------------------------------------- |
+| EVM      | `maxFeePerGas` and `maxPriorityFeePerGas`             | 10% above each fee   | `maxFeePerGas`, in wei per gas            |
+| Starknet | the `tip` and the `maxPricePerUnit` of L2 gas         | 10% above each, and 1 FRI | their sum, in FRI per unit of L2 gas |
+| Solana   | the compute unit price                                | none                 | that price, in micro-lamports per compute unit |
+| Stellar  | the inclusion fee per operation, in a fee bump        | 10 times that fee    | the total fee of the fee bump, in stroops |
+
+- On EVM, a replacement keeps the nonce and the gas, and each fee is at least the one of a new estimate, lowered to
+  `feeCap`. The minimum is geth's `txpool.pricebump`.
+- On Starknet, a replacement keeps the nonce and the other bounds. The minimum is the `fee_escalation_percentage` of
+  the sequencer's mempool. A node refuses a replacement it does not take with `InvalidNonce`, as it does a used nonce,
+  so that error never ends a submission.
+- On Solana, there is no replacement by fee: `replace` signs with a new blockhash once every attempt is `Expired`, and
+  fails with `NotReplaceableYet` before.
+- On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
+  sequence number. The minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource
+  fee. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next ledger.
+
+`fill` exists on the `Counter` lanes:
+
+- On EVM, `fill` signs a transfer of 0 to the zero address, which runs no code.
+- On Starknet, `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run.
 
 [submission]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Submission.ts
 
@@ -290,7 +376,7 @@ is the idempotency key of the workflow. The design and what was measured on the 
 | `observe/t`                     | polls `observe` over every attempt until the observation changes or a timer is due  |
 | `rebroadcast/r`                 | sends the last attempt again after `rebroadcastAfter` of `NotFound`                 |
 | `replace/r`                     | calls `replace` after `replaceAfter` without inclusion, or on a `bump` signal       |
-| `fill`, `broadcast-fill`        | signs and sends the `fill` transaction of a cancelled submission                    |
+| `fill/f`, `broadcast-fill`      | signs and sends the `fill` transaction of a cancelled submission                    |
 | `abandon`, `release`            | gives the sequence back unused, or ends its allocation                              |
 | `hook:<Event>/i`                | delivers the `i`-th event of that tag to the `TransactionHooks`                     |
 | `completed`                     | records the completion time for `Retention`, when its layer is provided             |
@@ -355,20 +441,41 @@ last failure in the journal, and `workflow.resume` reads it back: keep the defau
 | `Cancelled`     | `cancel` or a hook's refusal stopped the submission, and no attempt landed                  |
 | `Abandoned`     | every attempt expired at `maxAttempts`, or a step failed with a final error                 |
 
-`Cancelled` and `Abandoned` hold what became of the sequence: `None`, `Released`, `Filled`, `Taken` or `Gap`.
+`Cancelled` and `Abandoned` hold what became of the sequence: `None`, `Released`, `Filled`, `Taken` or `Gap`. A `Gap`
+is a sequence of a `Counter` lane that stays unused while later ones are allocated: the chain has no `fill`, or `fill`
+or the broadcast of its transaction kept failing once no attempt could land. The caller fills it.
 
 A chain step retries its error on the `retry` schedule inside its activity, until `isFinal` accepts the error or the
-schedule ends. By default every error of `prepare` is final, and no other is. A `broadcast` is retried twice only: its
-attempt is then observed, and sent again every `rebroadcastAfter` until a broadcast succeeds, which is when `Broadcast`
-or `Replaced` is emitted.
+schedule ends. By default every error of `prepare` is final, and no other is. `broadcast`, `replace` and `fill` are
+retried twice only, so that a node that keeps failing holds neither the observation nor a `cancel`. The attempt of a
+failed `broadcast` is then observed, and sent again every `rebroadcastAfter` until a broadcast succeeds, which is when
+`Broadcast` or `Replaced` is emitted.
 
 | step                 | when its last error is reached                                                                 |
 | -------------------- | ---------------------------------------------------------------------------------------------- |
 | `prepare`            | the execution ends with `Rejected`                                                             |
 | `sequence`, `sign`   | the execution ends with `Abandoned`, after `abandon`                                           |
 | `broadcast`          | `Abandoned` when `isFinal` accepts it and no attempt is in flight, else the attempt is observed |
-| `replace`, `fill`    | nothing is signed and the attempts stay observed                                               |
+| `replace`            | nothing is signed, the attempts stay observed, and `replace` is called again `replaceAfter` later |
+| `fill`               | nothing is signed: see below                                                                   |
 | `observe`            | the activity fails and the execution suspends until `workflow.resume`                          |
+
+While an attempt can still land, a `fill` that failed is called again every `rebroadcastAfter`, unless `isFinal`
+accepts its error or it failed with `FeeCapReached`, and the attempts stay observed: the execution ends with what
+lands first. Once no attempt can land, a `fill` that fails, or a `fill` transaction whose broadcast failed 3 times in
+a row, ends the execution with the sequence as a `Gap`.
+
+Each chain adapter exports the `isFinal` of its errors for the `isFinal` option, typed with `Submission.Step`:
+
+| chain    | `isFinal`                    | final errors                                                                         |
+| -------- | ---------------------------- | ------------------------------------------------------------------------------------ |
+| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`                                                      |
+| Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`                |
+| Solana   | `SolanaSubmission.isFinal`   | `prepare`: `SolanaSimulationError`, `SolanaSignerError`. `sign`: `SolanaAttemptNotExpired` of a finalized attempt |
+| Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation` |
+
+No other error is final: a refused broadcast does not prove that no node holds the transaction, so its attempt stays
+observed.
 
 `TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
 `idempotencyKey`. A hook that fails or dies is delivered again on the `hookRetry` schedule and the step it guards waits: the

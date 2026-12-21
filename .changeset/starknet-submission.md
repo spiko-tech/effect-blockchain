@@ -8,7 +8,7 @@ Add the `StarknetSubmission` module to `@effect-blockchain/starknet` 0.12.0: the
 - `prepare` calls `estimateFees`, and `sign` signs those fees at the allocated nonce without a request.
 - `observe` folds the status of every attempt, and answers `SequenceTaken` when `fetchConfirmedNonce` is above the nonce while an endpoint that has reached that confirmed block knows no attempt in a block. A reverted attempt is `Failed`. There is no `Expired`.
 - `replace` signs the same calls at the same nonce, with the `tip` and the `l2Gas` `maxPricePerUnit` raised by the higher of `policy.feeMultiplier` and the 10% the Starknet 0.14.4 sequencer asks for (`REPLACEMENT_PERCENT`), each by at least 1 FRI, so a `tip` of 0 becomes 1. `policy.feeCap` bounds the sum of that price and that tip, in FRI per unit of L2 gas.
-- `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run and which only uses the nonce.
+- `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run and which only uses the nonce. It replaces the last attempt with the fees `replace` would offer from `policy`, and fails with `FeeCapReached` as `replace` does.
 - `StarknetSubmission.isFinal` is the `isFinal` of `TransactionWorkflow.make`: a `StarknetSimulationError` ends `prepare`, a `ValidationFailure` ends `broadcast`, and no other error is final. `InvalidNonce` is not, as a node answers it for a used nonce and for a replacement it refuses alike.
 
 A replacement that a mempool accepts is verified against the sequencer source only: starknet-devnet 0.7.1 has no mempool.

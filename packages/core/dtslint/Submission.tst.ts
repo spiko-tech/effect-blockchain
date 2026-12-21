@@ -177,13 +177,15 @@ describe("Submission", () => {
     expect(starknet.lane(intent)).type.toBe<Submission.Lane<RpcError, Rpc>>()
   })
 
-  it("fill is optional and needs a sequence", () => {
+  it("fill is optional, needs a sequence, and takes what replace takes", () => {
     expect(evm.fill).type.toBe<
       | ((options: {
         readonly intent: Intent
+        readonly prepared: GasPrepared
         readonly sequence: bigint
         readonly attempts: ReadonlyArray<NonceAttempt>
-      }) => Effect.Effect<NonceAttempt, RpcError, Rpc>)
+        readonly policy: Submission.Policy
+      }) => Effect.Effect<NonceAttempt, Submission.Unreplaceable | RpcError, Rpc>)
       | undefined
     >()
     const withoutFill = { ...solana, fill: undefined }

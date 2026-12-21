@@ -65,12 +65,13 @@ import * as Sequencer from "./Sequencer.ts"
 import * as TransactionHooks from "./TransactionHooks.ts"
 
 /**
- * The chain steps whose error `isFinal` is asked about. `replace` and `fill` sign, and count as `sign`.
+ * The chain steps whose error `isFinal` is asked about: `Submission.Step`. `replace` and `fill` sign, and count as
+ * `sign`.
  *
  * @since 0.1.0
  * @category models
  */
-export type Step = "prepare" | "sequence" | "sign" | "broadcast" | "observe"
+export type Step = Submission.Step
 
 /**
  * How an execution ended, by `_tag`. `attempts` holds every attempt signed for the intent, in order.
@@ -174,7 +175,8 @@ export interface Options<
   readonly pollInterval?: Duration.Input | undefined
   /**
    * The schedule a failed chain step is retried on, inside its activity. By default the delay doubles from 1 second
-   * up to 30 seconds and the step is retried for ever, except `broadcast`, which is retried twice.
+   * up to 30 seconds and the step is retried for ever, except `broadcast`, `replace` and `fill`, which are retried
+   * twice.
    */
   readonly retry?: Schedule.Schedule<unknown> | undefined
   /**
@@ -308,7 +310,11 @@ const sameObservation = (a: Submission.Observation<unknown>, b: Submission.Obser
   ("hash" in a && "hash" in b ? Equal.equals(a.hash, b.hash) : true) &&
   ("block" in a && "block" in b ? a.block === b.block : true)
 
-const BROADCAST_RETRIES = 2
+// the retries of `broadcast`, `replace` and `fill` inside their activity: the attempts are observed meanwhile
+const BOUNDED_RETRIES = 2
+
+// how many broadcasts of a `fill` transaction may fail in a row while no attempt can land
+const FILL_BROADCASTS = 3
 
 const defaultRetry = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])
 
@@ -345,8 +351,13 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  *   ignored: the node may hold the transaction, so the attempt is observed, and broadcast again every
  *   `rebroadcastAfter` until a broadcast succeeds. `Broadcast` and `Replaced` are emitted after the first one that
  *   does;
- * - `replace` and `fill`: nothing is signed and the attempts stay observed. A `fill` transaction that its `Signed`
- *   hook refuses, or whose broadcast fails with an error that `isFinal` accepts, is not sent again;
+ * - `replace`: it is retried twice only. Nothing is signed, the attempts stay observed, and `replace` is called again
+ *   `replaceAfter` later;
+ * - `fill`: it is retried twice only, and nothing is signed. While an attempt can still land, the attempts stay
+ *   observed and `fill` is called again every `rebroadcastAfter`, until an error that `isFinal` accepts or an
+ *   `Unreplaceable`. A `fill` transaction that its `Signed` hook refuses, or whose broadcast fails with an error that
+ *   `isFinal` accepts, is not sent again. Once no attempt can land, a `fill` that fails, or a `fill` transaction whose
+ *   broadcast failed 3 times in a row, ends the execution with the sequence as a `Gap`;
  * - `observe`: the activity fails and the execution suspends until `workflow.resume`, as the state of the
  *   transaction is unknown.
  *
@@ -412,7 +423,7 @@ export const make = <
         Effect.retry({
           schedule: retry,
           while: (error) => !isFinal(error, kind),
-          ...(kind === "broadcast" ? { times: BROADCAST_RETRIES } : {})
+          ...(kind === "broadcast" ? { times: BOUNDED_RETRIES } : {})
         }),
         Effect.match({
           onSuccess: (value) => ({ _tag: "Done" as const, value }),
@@ -430,6 +441,25 @@ export const make = <
     })
   ])
 
+  // `replace` or `fill` as an activity that never fails. Its retries are bounded as those of a broadcast, so that a
+  // node that keeps failing holds neither the observation nor a `cancel`
+  const signing = <R2>(name: string, effect: Effect.Effect<A, Submission.Unreplaceable | E, R2>) =>
+    Activity.make({
+      name,
+      success: Replaced,
+      execute: effect.pipe(
+        Effect.map((value) => ({ _tag: "Done" as const, value })),
+        Effect.catch((error) =>
+          error instanceof Submission.Unreplaceable
+            ? Effect.succeed({ _tag: "Unreplaceable" as const, reason: error.reason._tag })
+            : Effect.fail(error as E)
+        ),
+        Effect.retry({ schedule: retry, while: (error) => !isFinal(error, "sign"), times: BOUNDED_RETRIES }),
+        Effect.catch((error) => Effect.succeed({ _tag: "StepFailed" as const, error })),
+        Effect.flatMap(stamp)
+      )
+    })
+
   const Observed = Schema.TaggedStruct("Observed", { observation: schemas.observation, at: Schema.Number })
 
   const Waited = Schema.Union([Observed, Schema.TaggedStruct("Cancel", {}), Schema.TaggedStruct("Bump", {})])
@@ -446,9 +476,15 @@ export const make = <
 
     const attempts: Array<A> = []
     let filler: A | undefined
-    let fillTried = false
-    // when the last broadcast of an attempt failed: it is sent again `rebroadcastAfter` later, whatever is observed
-    const failedSends = new Map<A, number>()
+    // no `fill` is called any more: a filler is signed, or `fill` can never give one
+    let fillClosed = false
+    // when the last `fill` failed while an attempt can still land: it is called again `rebroadcastAfter` later
+    let fillFailedAt: number | undefined
+    // no attempt can land any more: only a filler is waited for
+    let fillOnly = false
+    // When the last broadcast of an attempt failed, and how many did in a row: it is sent again `rebroadcastAfter`
+    // later, whatever is observed
+    const failedSends = new Map<A, { readonly at: number; readonly count: number }>()
     // the event of the first successful broadcast of an attempt, until it is emitted
     const announcements = new Map<A, Event>()
     // an attempt a hook refused: it is signed, and never sent
@@ -521,7 +557,7 @@ export const make = <
     const send = Effect.fnUntraced(function*(name: string, attempt: A) {
       const sent = yield* step(name, "broadcast", Schema.Null, Effect.as(submission.broadcast(attempt), null))
       if (sent._tag === "StepFailed") {
-        failedSends.set(attempt, sent.at)
+        failedSends.set(attempt, { at: sent.at, count: (failedSends.get(attempt)?.count ?? 0) + 1 })
         return sent
       }
       failedSends.delete(attempt)
@@ -532,12 +568,18 @@ export const make = <
     })
 
     // Signs and sends the transaction that only uses the sequence, and answers whether a node may hold it. A hook
-    // that refuses it, or a broadcast error that `isFinal` accepts, leaves no filler.
+    // that refuses it, or a broadcast error that `isFinal` accepts, leaves no filler. A `fill` that failed is called
+    // again later, unless its error is final or an `Unreplaceable`.
     const startFiller = Effect.fnUntraced(function*() {
-      if (fill === undefined || sequence === undefined || fillTried) return false
-      fillTried = true
-      const signed = yield* step("fill", "sign", schemas.attempt, fill({ intent, sequence, attempts }))
-      if (signed._tag === "StepFailed") return false
+      if (fill === undefined || sequence === undefined || fillClosed) return false
+      fillFailedAt = undefined
+      const signed = yield* signing(numbered("fill"), fill({ intent, prepared, sequence, attempts, policy }))
+      if (signed._tag === "StepFailed" && !isFinal(signed.error, "sign")) {
+        fillFailedAt = signed.at
+        return false
+      }
+      fillClosed = true
+      if (signed._tag !== "Done") return false
       if ((yield* emit({ _tag: "Signed", signed: signed.value, filler: true })) === "Refuse") return false
       const sent = yield* send("broadcast-fill", signed.value)
       if (sent._tag === "StepFailed" && isFinal(sent.error, "broadcast")) {
@@ -559,7 +601,10 @@ export const make = <
         execute: sequencer.abandon(allocation)
       })
       if (reclaimed) return "Released" as const
-      if (yield* startFiller()) return "Filling" as const
+      if (yield* startFiller()) {
+        fillOnly = true
+        return "Filling" as const
+      }
       yield* release
       return "Gap" as const
     })
@@ -635,21 +680,10 @@ export const make = <
         yield* emit({ _tag: "Stuck", reason: "MaxAttempts" })
         return
       }
-      const result = yield* Activity.make({
-        name: numbered("replace"),
-        success: Replaced,
-        execute: submission.replace({ intent, prepared, attempts: current, policy }).pipe(
-          Effect.map((value) => ({ _tag: "Done" as const, value })),
-          Effect.catch((error) =>
-            error instanceof Submission.Unreplaceable
-              ? Effect.succeed({ _tag: "Unreplaceable" as const, reason: error.reason._tag })
-              : Effect.fail(error as E)
-          ),
-          Effect.retry({ schedule: retry, while: (error) => !isFinal(error, "sign") }),
-          Effect.catch((error) => Effect.succeed({ _tag: "StepFailed" as const, error })),
-          Effect.flatMap(stamp)
-        )
-      })
+      const result = yield* signing(
+        numbered("replace"),
+        submission.replace({ intent, prepared, attempts: current, policy })
+      )
       if (result._tag === "Unreplaceable" && result.reason === "FeeCapReached") {
         replacing = false
         yield* emit({ _tag: "Stuck", reason: "FeeCapReached" })
@@ -702,15 +736,21 @@ export const make = <
       while (true) {
         const all = filler === undefined ? attempts : [...attempts, filler]
         if (!Arr.isReadonlyArrayNonEmpty(all)) return yield* Effect.die("TransactionWorkflow: nothing to observe")
+        // no attempt can land, and no node is known to hold the filler: the sequence stays unused
+        if (fillOnly && filler !== undefined && (failedSends.get(filler)?.count ?? 0) >= FILL_BROADCASTS) {
+          yield* release
+          return yield* ended("Gap")
+        }
         // a cancelled submission sends its filler again, and no longer its attempts
         const resend = filler ??
           (ending === undefined
             ? Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt !== withheld))
             : undefined)
-        const failedAt = resend === undefined ? undefined : failedSends.get(resend)
+        const failedAt = resend === undefined ? undefined : failedSends.get(resend)?.at
         const deadlines = [
           ...(observation._tag === "NotFound" && resend !== undefined ? [notFoundSince + rebroadcastAfter] : []),
           ...(failedAt !== undefined ? [failedAt + rebroadcastAfter] : []),
+          ...(fillFailedAt !== undefined ? [fillFailedAt + rebroadcastAfter] : []),
           ...(replacing && observation._tag !== "Included" ? [unincludedSince + replaceAfter] : [])
         ]
         const waiting = numbered("observe")
@@ -774,10 +814,11 @@ export const make = <
           notFoundSince = sent.at
         }
         // read again: the broadcast above may be the one that failed, or the one that made up for it
-        const failed = resend === undefined ? undefined : failedSends.get(resend)
+        const failed = resend === undefined ? undefined : failedSends.get(resend)?.at
         if (resend !== undefined && failed !== undefined && at >= failed + rebroadcastAfter) {
           yield* send(numbered("rebroadcast"), resend)
         }
+        if (fillFailedAt !== undefined && at >= fillFailedAt + rebroadcastAfter) yield* startFiller()
         if (
           replacing && next._tag !== "Included" && at >= unincludedSince + replaceAfter &&
           Arr.isReadonlyArrayNonEmpty(attempts)

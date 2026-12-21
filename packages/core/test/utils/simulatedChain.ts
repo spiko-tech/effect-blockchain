@@ -95,6 +95,13 @@ interface Block {
 // the smallest fee raise a node takes to replace a mempool transaction: 10%, as geth
 const REPLACEMENT_PERCENT = BigInt(110)
 
+// the fee of a filler that replaces an attempt: the policy's raise, and at least the node's
+const replacementFee = (fee: bigint, policy: Submission.Policy) =>
+  Submission.bumpFee(fee, {
+    feeMultiplier: Math.max(policy.feeMultiplier, Number(REPLACEMENT_PERCENT) / 100),
+    feeCap: policy.feeCap
+  })
+
 const bigintOf = (field: string | undefined) => field === undefined || field === "" ? undefined : BigInt(field)
 
 // FNV-1a over the signed payload: the same payload always has the same hash
@@ -308,14 +315,12 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
       }),
       ...(options.lane === "Counter"
         ? {
-          fill: ({ attempts, intent, sequence }) =>
-            Effect.suspend(() => {
-              const last = attempts[attempts.length - 1]
-              const fee = last === undefined
-                ? minFee
-                : (last.fee * REPLACEMENT_PERCENT + BigInt(99)) / BigInt(100)
-              return sign(intent, sequence, fee > minFee ? fee : minFee, expiryOf(), "fill")
-            })
+          fill: Effect.fnUntraced(function*({ attempts, intent, policy, prepared, sequence }) {
+            const last = attempts[attempts.length - 1]
+            // without an attempt to replace, the fee the abandoned submission was prepared with
+            const fee = last === undefined ? prepared.fee : yield* replacementFee(last.fee, policy)
+            return yield* sign(intent, sequence, fee > minFee ? fee : minFee, expiryOf(), "fill")
+          })
         }
         : {})
     }
