@@ -482,7 +482,7 @@ export interface NativeBalance {
  * `SimulationFailed` or `Unavailable`, or the tag of an error without a reason, as a signer error. A call interrupted
  * or ended by a defect is not counted.
  *
- * @since 0.4.0
+ * @since 0.5.0
  * @category metrics
  */
 export const signsMetric = Metric.counter("effect_blockchain_relayer_signs_total", {
@@ -495,7 +495,7 @@ export const signsMetric = Metric.counter("effect_blockchain_relayer_signs_total
  * in {@link signsMetric}: `success`, a broadcast reason as `InvalidNonce`, or an RPC reason as `Unavailable`. A
  * broadcast the node already holds is a `success`.
  *
- * @since 0.4.0
+ * @since 0.5.0
  * @category metrics
  */
 export const broadcastsMetric = Metric.counter("effect_blockchain_relayer_broadcasts_total", {
@@ -508,7 +508,7 @@ export const broadcastsMetric = Metric.counter("effect_blockchain_relayer_broadc
  * every `lastConfirmedBlock`, the ones of the indexer streams included: subtract the block an application has
  * indexed up to for its lag.
  *
- * @since 0.4.0
+ * @since 0.5.0
  * @category metrics
  */
 export const confirmedBlockMetric = Metric.gauge("effect_blockchain_indexer_confirmed_block", {
@@ -533,7 +533,7 @@ export const confirmedBlockMetric = Metric.gauge("effect_blockchain_indexer_conf
  * const counted = sign.pipe(Confirmations.recordOutcome(Confirmations.signsMetric, "Ethereum"))
  * ```
  *
- * @since 0.4.0
+ * @since 0.5.0
  * @category metrics
  */
 export const recordOutcome = (metric: Metric.Counter<number>, network: string) =>
@@ -565,7 +565,7 @@ export const recordOutcome = (metric: Metric.Counter<number>, network: string) =
  * )
  * ```
  *
- * @since 0.4.0
+ * @since 0.5.0
  * @category metrics
  */
 export const recordConfirmedBlock =
