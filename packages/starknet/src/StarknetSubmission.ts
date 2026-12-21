@@ -36,7 +36,9 @@
  *   })
  *   // an ERC-20 `transfer(recipient, amount)`, the amount being a u256 as two felts
  *   const intent = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: [to, "0x1", "0x0"] }] } as const
- *   // production replaces the engine with `ClusterWorkflowEngine.layer` over SQL storage
+ *   // These layers keep their state in one process and recover nothing after a restart. Production replaces the
+ *   // engine with `ClusterWorkflowEngine.layer` over SQL storage, and the sequencer with a durable one that every
+ *   // runner shares: a nonce allocated twice sends two competing transactions.
  *   const TransfersLive = transfers.layer.pipe(
  *     Layer.provideMerge(WorkflowEngine.layerMemory),
  *     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop])
@@ -466,14 +468,14 @@ export const make = (options: {
         fees = StarknetRelayer.defaultFees(estimate)
       } else {
         // the bounds of an attempt cover an `INVOKE` that runs no call
-        const raised = yield* Effect.orDie(raisedFees(last.signed, 1))
-        const { l2Gas } = raised.resourceBounds
-        fees = {
-          resourceBounds: {
-            ...raised.resourceBounds,
-            l2Gas: { ...l2Gas, maxPricePerUnit: BigInt_.min(l2Gas.maxPricePerUnit, MAX_PRICE) }
-          },
-          tip: BigInt_.min(raised.tip, MAX_TIP)
+        fees = yield* Effect.orDie(raisedFees(last.signed, 1))
+        // fees clamped to their encoding would not replace the attempt: nothing is signed
+        if (fees.tip > MAX_TIP || fees.resourceBounds.l2Gas.maxPricePerUnit > MAX_PRICE) {
+          return yield* new StarknetSignerError({
+            cause: new Error(
+              "StarknetSubmission: the fees that replace the last attempt are above what a transaction encodes"
+            )
+          })
         }
       }
       const unsigned = { ...draft, resourceBounds: fees.resourceBounds, tip: fees.tip }

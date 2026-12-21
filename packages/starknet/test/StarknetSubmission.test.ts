@@ -504,6 +504,21 @@ describe("StarknetSubmission", () => {
 
   describe("fill", () => {
     scenario(
+      "signs nothing when the fees that replace the last attempt cannot be encoded",
+      (h) =>
+        Effect.gen(function*() {
+          const last = yield* h.submission.sign({
+            intent,
+            prepared: { ...feesOf(BigInt(3_001), (BigInt(1) << BigInt(64)) - BigInt(2)), overallFee: BigInt(0) },
+            sequence: BigInt(7),
+            previous: []
+          })
+          const error = yield* Effect.flip(h.signFiller({ intent, sequence: BigInt(7), attempts: [last] }))
+          expect(error._tag).toBe("StarknetSignerError")
+        })
+    )
+
+    scenario(
       "replaces the last attempt with an INVOKE that runs no call, without a request",
       (h) =>
         Effect.gen(function*() {

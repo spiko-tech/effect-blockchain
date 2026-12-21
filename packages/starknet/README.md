@@ -124,7 +124,9 @@ const program = Effect.gen(function*() {
   })
   // an ERC-20 `transfer(recipient, amount)`, the amount being a u256 as two felts
   const intent = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: [to, "0x1", "0x0"] }] } as const
-  // production replaces the engine with `ClusterWorkflowEngine.layer` over SQL storage
+  // These layers keep their state in one process and recover nothing after a restart. Production replaces the
+  // engine with `ClusterWorkflowEngine.layer` over SQL storage, and the sequencer with a durable one that every
+  // runner shares: a nonce allocated twice sends two competing transactions.
   const TransfersLive = transfers.layer.pipe(
     Layer.provideMerge(WorkflowEngine.layerMemory),
     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop])
