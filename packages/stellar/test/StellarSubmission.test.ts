@@ -240,7 +240,21 @@ describe("StellarSubmission", () => {
         expect(StellarSubmission.isFinal(error, "prepare")).toBe(true)
       }))
 
-    it.effect("dies on a network that is not the one of the provided StellarRpc, and on a validity below 1", () =>
+    it.effect("fails before the estimation with more operations than a transaction holds", () =>
+      Effect.gen(function*() {
+        const node = setup({})
+        const payments = (count: number) => ({
+          operations: [PAYMENT, ...Array.from({ length: count - 1 }, () => PAYMENT)] as const
+        })
+        const error = yield* Effect.flip(submission.prepare(payments(101)).pipe(Effect.provide(node.layer)))
+        expect(error._tag).toBe("StellarSignerError")
+        expect(StellarSubmission.isFinal(error, "prepare")).toBe(true)
+        expect(node.calls).toStrictEqual([])
+        yield* submission.prepare(payments(100)).pipe(Effect.provide(node.layer))
+        expect(node.calls).toStrictEqual(["estimateFees"])
+      }))
+
+    it.effect("dies on a network that is not the one of the provided StellarRpc, and on a validity below 2", () =>
       Effect.gen(function*() {
         const other = StellarSubmission.make({ network: "Stellar", signer })
         expect(yield* defectOf(other.prepare(intent(PAYMENT)).pipe(Effect.provide(setup({}).layer)))).toContain(
@@ -254,7 +268,7 @@ describe("StellarSubmission", () => {
             )
           )
         ).toContain("made for StellarTestnet")
-        for (const validity of [0, 1.5, -3]) {
+        for (const validity of [0, 1, 1.5, -3]) {
           const invalid = StellarSubmission.make({ network: "StellarTestnet", signer, validity })
           const node = setup({})
           expect(yield* defectOf(invalid.prepare(intent(PAYMENT)).pipe(Effect.provide(node.layer)))).toContain(
@@ -344,6 +358,44 @@ describe("StellarSubmission", () => {
         expect(again).toMatchObject({ sequence: expired.sequence, maxLedger: BigInt(107), fee: expired.fee })
         expect(again.hash).not.toBe(expired.hash)
         expect(again.inner).toBeUndefined()
+      }))
+
+    it.effect.each([[100, 103], [99, 102]] as const)(
+      "signs nothing after an expiry when the ledger read is %s, which gives a maxLedger of %s again",
+      ([ledger]) =>
+        Effect.gen(function*() {
+          const expired = yield* signedAt(BigInt(103))
+          const node = setup({ ledger: BigInt(ledger) })
+          const short = StellarSubmission.make({ network: "StellarTestnet", signer, validity: 3 })
+          const error = yield* Effect.flip(
+            short.sign({
+              intent: intent(PAYMENT),
+              prepared: { fees: { fee: BigInt(100) } },
+              sequence: SEQUENCE,
+              previous: [expired]
+            }).pipe(Effect.provide(node.layer))
+          )
+          expect(error._tag).toBe("StellarSignerError")
+          expect(StellarSubmission.isFinal(error, "sign")).toBe(false)
+          // no signature was asked for
+          expect(node.calls).toStrictEqual(["fetchSequence"])
+        })
+    )
+
+    it.effect("signs nothing after an expiry when the relayer's own ledger read is behind", () =>
+      Effect.gen(function*() {
+        // the default validity of the relayer is 60, from the ledger of the fake node
+        const expired = yield* signedAt(LEDGER + BigInt(60))
+        const node = setup({})
+        const error = yield* Effect.flip(
+          submission.sign({
+            intent: intent(PAYMENT),
+            prepared: { fees: { fee: BigInt(100) } },
+            sequence: SEQUENCE,
+            previous: [expired]
+          }).pipe(Effect.provide(node.layer))
+        )
+        expect(error._tag).toBe("StellarSignerError")
       }))
 
     it.effect("dies without a sequence number", () =>
@@ -626,9 +678,10 @@ describe("StellarSubmission", () => {
         const used = setup({ sequence: SEQUENCE })
         expect(yield* Effect.flip(replace([first], used))).toMatchObject(unreplaceable)
         expect(used.calls).toStrictEqual(["fetchSequence"])
-        // the next ledger is past `maxLedger`
+        // `maxLedger` is exclusive: at 159 the next ledger is 160, which the attempt cannot enter
         expect(yield* Effect.flip(replace([first], setup({ ledger: BigInt(160) })))).toMatchObject(unreplaceable)
-        expect(yield* replace([first], setup({ ledger: BigInt(159) }))).toMatchObject({ inner: first.hash })
+        expect(yield* Effect.flip(replace([first], setup({ ledger: BigInt(159) })))).toMatchObject(unreplaceable)
+        expect(yield* replace([first], setup({ ledger: BigInt(158) }))).toMatchObject({ inner: first.hash })
       }))
   })
 
@@ -654,16 +707,19 @@ describe("StellarSubmission", () => {
       expect(finalAt(rpc)).toStrictEqual([])
       expect(finalAt(simulation)).toStrictEqual(["prepare", "sign"])
       expect(finalAt(signerError)).toStrictEqual(["prepare", "sequence"])
-      for (const code of ["txMalformed", "txMissingOperation", "txNotSupported", "txSorobanInvalid"] as const) {
+      for (const code of ["txMalformed", "txMissingOperation"] as const) {
         expect(finalAt(refused(new StellarRelayer.Refused({ code, operations: [] })))).toStrictEqual(["broadcast"])
       }
     })
 
     it("accepts no refusal that depends on what the answering node knows", () => {
       const codes = StellarRelayer.StellarTransactionResultCode.literals.filter((code) =>
-        !["txMalformed", "txMissingOperation", "txNotSupported", "txSorobanInvalid"].includes(code)
+        !["txMalformed", "txMissingOperation"].includes(code)
       )
       expect(codes).toContain("txTooLate")
+      // these depend on the limits and on the protocol version of the ledger the node closed last
+      expect(codes).toContain("txSorobanInvalid")
+      expect(codes).toContain("txNotSupported")
       for (
         const reason of [
           new StellarRelayer.TryAgainLater(),

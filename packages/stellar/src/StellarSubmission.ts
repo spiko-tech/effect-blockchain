@@ -220,13 +220,20 @@ export interface StellarSubmissionOptions {
   /** The cosigners of `StellarRelayer.sign`. */
   readonly cosigners?: ReadonlyArray<StellarSigner> | undefined
   /**
-   * The number of ledgers after the latest one that an attempt can enter, an integer of at least 1. By default the
-   * `validity` of the relayer layer, 60 ledgers.
+   * What `sign` adds to the latest ledger for the `maxLedger` of an attempt, an integer of at least 2. The bound is
+   * exclusive (`isTooLate` in
+   * https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp), so an attempt can
+   * enter the `validity - 1` ledgers after the latest one. By default the `validity` of the relayer layer, 60.
    */
   readonly validity?: number | undefined
 }
 
-const MakeOptions = Schema.Struct({ validity: Schema.optional(Options.PositiveInt) })
+const MakeOptions = Schema.Struct({
+  validity: Schema.optional(Options.PositiveInt.check(Schema.isGreaterThanOrEqualTo(2)))
+})
+
+// `MAX_OPS_PER_TX` in https://github.com/stellar/stellar-core/blob/v30.0.0/src/protocol-curr/xdr/Stellar-transaction.x
+const MAX_OPERATIONS = 100
 
 /**
  * The key of the lane of the account `address` on `network`, as the `lane` of a {@link StellarSubmission} names it
@@ -278,7 +285,7 @@ const envelopeOf = (signed: StellarXdr.StellarTransactionEnvelopeXdr) =>
   })
 
 const FINAL_BROADCAST_CODES: ReadonlySet<StellarRelayer.StellarTransactionResultCode | undefined> = new Set(
-  ["txMalformed", "txMissingOperation", "txNotSupported", "txSorobanInvalid"] as const
+  ["txMalformed", "txMissingOperation"] as const
 )
 
 /**
@@ -290,13 +297,14 @@ const FINAL_BROADCAST_CODES: ReadonlySet<StellarRelayer.StellarTransactionResult
  * | `prepare` | `StellarSimulationError` (the invocation fails, needs a restore, or an entry no signer covers) and `StellarSignerError` (an operation `sign` cannot take) | `Rejected`, nothing signed |
  * | `sequence` | `StellarSignerError`: the account whose sequence number is used does not exist | `Abandoned`, nothing signed |
  * | `sign` | `StellarSimulationError` | `Abandoned`, the lane is released |
- * | `broadcast` | `Refused` with `txMalformed`, `txMissingOperation`, `txNotSupported` or `txSorobanInvalid` | `Abandoned`, the lane is released |
+ * | `broadcast` | `Refused` with `txMalformed` or `txMissingOperation` | `Abandoned`, the lane is released |
  * | `observe` | none | |
  *
  * A `StellarRpcError` is never final, and neither is a `StellarSignerError` of `sign`, which a custody API that is
- * down also gives. The four final codes of `broadcast` depend on the envelope alone, so every validator refuses it.
- * Every other refusal depends on what the answering node knows, and another node may hold the transaction:
- * `TryAgainLater`, `InvalidNonce` (`txBadSeq` is also what a node behind the account's last transaction answers, and
+ * down also gives. The two final codes of `broadcast` depend on the envelope alone on a network with Soroban, so
+ * every validator refuses it. Every other refusal depends on what the answering node knows, and another node may hold
+ * the transaction: `txSorobanInvalid` (checked against the resource limits of the last closed ledger),
+ * `txNotSupported` (checked against its protocol version), `TryAgainLater`, `InvalidNonce` (`txBadSeq` is also what a node behind the account's last transaction answers, and
  * what it answers for a transaction it has in a ledger), `InsufficientFunds`, `txBadAuth`, `txInsufficientFee` and
  * `txTooLate` (checked before the sequence number, so also answered for a transaction that is in a ledger). After
  * such an error the attempt stays observed: the execution ends with `Confirmed`, with `SequenceTaken`, or signs again
@@ -324,11 +332,12 @@ export const isFinal = (
 /**
  * Builds the {@link StellarSubmission} of the account `signer`, over the provided `StellarRelayer` and `StellarRpc`.
  * One value serves one signing account. A `network` that is not the one of the provided `StellarRpc`, or a `validity`
- * below 1, is a defect of `prepare`.
+ * below 2, is a defect of `prepare`.
  *
  * **Steps**
  *
- * - `prepare` calls `StellarRelayer.estimateFees`. A Soroban invocation that fails its simulation fails here. Classic
+ * - `prepare` calls `StellarRelayer.estimateFees`. More than 100 operations fail first with a `StellarSignerError`,
+ *   as no transaction holds them. A Soroban invocation that fails its simulation fails here. Classic
  *   operations are not simulated: one that fails does so in a ledger, as a `Failed` observation that paid its fee.
  * - `lane` is a `Lease` on the account whose sequence number the transactions use, `channel` when given and `signer`
  *   otherwise, under {@link laneKey}. Its `floor` is the sequence number of the account plus 1, read with
@@ -337,7 +346,9 @@ export const isFinal = (
  * - `sign` signs at the allocated sequence number with the fees of `prepared`, simulating nothing. It sends one
  *   request, the read of the latest ledger that `maxLedger` is counted from. After an `Expired` observation it signs
  *   the same operations again at the same sequence number with a later `maxLedger`, and signs the authorization
- *   entries of `prepared` again, as their signature covers `maxLedger`.
+ *   entries of `prepared` again, as their signature covers `maxLedger`. A `maxLedger` that is not above the one of
+ *   every `previous` attempt comes from a node behind the network: `sign` then fails with a `StellarSignerError`,
+ *   which is retried.
  * - `broadcast` is `StellarRelayer.broadcast`.
  *
  * **Observations**
@@ -423,6 +434,12 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
     },
     prepare: Effect.fnUntraced(function*(intent) {
       yield* checked
+      // the fee estimation of classic operations builds no transaction: `sign` would fail for ever instead
+      if (intent.operations.length > MAX_OPERATIONS) {
+        return yield* new StellarSignerError({
+          cause: new Error(`a transaction holds at most ${MAX_OPERATIONS} operations, not ${intent.operations.length}`)
+        })
+      }
       const relayer = yield* StellarRelayer.StellarRelayer
       return {
         fees: yield* relayer.estimateFees({ signer, cosigners, channel, operations: intent.operations })
@@ -437,7 +454,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
           // the account stores the sequence number of its last transaction: the next one carries the one after
           : Effect.succeed(sequence + BigInt(1)))
     }),
-    sign: Effect.fnUntraced(function*({ intent, prepared, sequence }) {
+    sign: Effect.fnUntraced(function*({ intent, prepared, previous, sequence }) {
       if (sequence === undefined) {
         return yield* Effect.die(new Error("StellarSubmission.sign needs the sequence number of its lane"))
       }
@@ -446,6 +463,14 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
       const maxLedger = options.validity === undefined
         ? undefined
         : (yield* account).ledger + BigInt(options.validity)
+      // a node behind the network gives the bound of an expired attempt again, or a lower one, which has expired too
+      const expired = previous.reduce((highest, attempt) => BigInt_.max(highest, attempt.maxLedger), BigInt(0))
+      const stale = (bound: bigint) =>
+        new StellarSignerError({
+          cause: new Error(`the ledger read gives maxLedger ${bound}, not above ${expired} of an earlier attempt`)
+        })
+      // before the signature, which a custody API may bill
+      if (maxLedger !== undefined && maxLedger <= expired) return yield* stale(maxLedger)
       const signed = yield* relayer.sign({
         signer,
         channel,
@@ -455,6 +480,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         fees: prepared.fees,
         maxLedger
       })
+      if (signed.maxLedger <= expired) return yield* stale(signed.maxLedger)
       return yield* attemptOf(signed, undefined)
     }),
     broadcast: Effect.fnUntraced(function*(attempt) {
@@ -496,8 +522,9 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
       const relayer = yield* StellarRelayer.StellarRelayer
       const last = Arr.lastNonEmpty(attempts)
       const { ledger, sequence: used } = yield* account
-      // no fee bump can land: the sequence number is used, or the next ledger is past `maxLedger`
-      if ((used !== undefined && used >= last.sequence) || ledger >= last.maxLedger) {
+      // no fee bump can land: the sequence number is used, or the next ledger is not below `maxLedger`, which is
+      // exclusive
+      if ((used !== undefined && used >= last.sequence) || ledger + BigInt(1) >= last.maxLedger) {
         return yield* new Submission.Unreplaceable({ reason: new Submission.NotReplaceableYet() })
       }
       const queued = yield* envelopeOf(last.signed)
