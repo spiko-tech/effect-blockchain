@@ -1,0 +1,5 @@
+---
+"@effect-blockchain/stellar": minor
+---
+
+`StellarRelayer` in `@effect-blockchain/stellar` 0.15.0 estimates before it signs. `estimateFees` returns the `fees` that `sign` takes, from an address or a signer: the inclusion fee of the layer's fee strategy and, for a Soroban invocation, `fees.soroban`, the `transactionData`, resource fee (with `resourceFeeMultiplier`) and unsigned authorization entries of one simulation. `sign` with those `fees` simulates nothing and signs the entries up to `maxLedger`, and with `sequence` and `maxLedger` too it sends no request: it no longer reads the account when both are given. `fetchSequence` reads the sequence number of an account with the ledger it was read at. `feeBump` takes `replaces`, the envelope a validator may still hold in its queue, and then offers at least `REPLACEMENT_FEE_MULTIPLIER` (10) times its inclusion fee per operation, the lowest fee stellar-core v30.0.0 accepts for a replacement. `StellarFees` gains the optional `soroban` field, of the new type `StellarSorobanFees`.

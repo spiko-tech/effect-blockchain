@@ -295,6 +295,56 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
       })
     }).pipe(Effect.provide(layer)))
 
+  it.live("estimates an invocation before its sequence number, then signs it without simulating", () =>
+    Effect.gen(function*() {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
+      const [channel, owner] = yield* Effect.forEach(
+        [Keypair.random(), Keypair.random()],
+        (key) => StellarSigner.fromPrivateKey({ key: Redacted.make(key.secret()) })
+      )
+      yield* Effect.all([fund(channel.address), fund(owner.address)], { concurrency: 2 })
+      const call = (name: string, from: string) =>
+        [StellarXdr.fromOperation(Operation.invokeContractFunction({
+          contract: Asset.native().contractId(Networks.STANDALONE),
+          function: name,
+          args: [new Address(from).toScVal(), new Address(receiver).toScVal(), nativeToScVal(1, { type: "i128" })]
+        }))] as const
+      // an account that does not exist estimates too: the sender then authorizes with an address entry
+      const stranger = StellarAccountAddress.make(Keypair.random().publicKey())
+      const foreign = yield* relayer.estimateFees({ address: stranger, operations: call("transfer", signer.address) })
+      expect(foreign.soroban?.auth).toHaveLength(1)
+      expect(
+        yield* Effect.flip(relayer.estimateFees({ address: signer.address, operations: call("missing", receiver) }))
+      )
+        .toMatchObject({ _tag: "StellarSimulationError", reason: { _tag: "SimulationFailed" } })
+      const send = Effect.fnUntraced(function*(
+        options: {
+          readonly operations: readonly [StellarXdr.StellarOperationXdr]
+          readonly channel?: StellarSigner.StellarSigner
+          readonly cosigners?: ReadonlyArray<StellarSigner.StellarSigner>
+        }
+      ) {
+        const fees = yield* relayer.estimateFees({ signer, ...options })
+        expect(fees.soroban?.resourceFee).toBeGreaterThan(BigInt(0))
+        const source = (options.channel ?? signer).address
+        const { ledger, sequence = BigInt(0) } = yield* relayer.fetchSequence({ address: source })
+        const signed = yield* relayer.sign({
+          signer,
+          ...options,
+          sequence: sequence + BigInt(1),
+          maxLedger: ledger + BigInt(60),
+          fees
+        })
+        yield* relayer.broadcast(signed)
+        expect(yield* relayer.awaitConfirmation({ ...signed, poll })).toMatchObject({ _tag: "Confirmed" })
+        expect(yield* relayer.fetchSequence({ address: source })).toMatchObject({ sequence: signed.sequence })
+      })
+      yield* send({ operations: call("transfer", signer.address) })
+      // the owner's address entry is recorded by the estimate and signed by `sign`: its resources cover the signature
+      yield* send({ operations: call("transfer", owner.address), channel, cosigners: [owner] })
+    }).pipe(Effect.provide(layer)))
+
   it.live("confirms a transaction wrapped in a fee bump paid by another account", () =>
     Effect.gen(function*() {
       const relayer = yield* StellarRelayer.StellarRelayer
@@ -310,6 +360,58 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
       const status = yield* relayer.awaitConfirmation({ ...bumped, poll })
       expect(status).toMatchObject({ _tag: "Confirmed" })
       expect(yield* rpc.getTransaction({ hash })).toMatchObject({ status: "SUCCESS", feeBump: true })
+    }).pipe(Effect.provide(layer)))
+
+  it.live("replaces a queued transaction only with a fee bump of 10 times its fee", () =>
+    Effect.gen(function*() {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
+      const operations = [payment(receiver, "1")] as const
+      // a ledger that closes between two broadcasts takes the queued transaction: start again with the next one
+      const attempt = Effect.gen(function*() {
+        const inner = yield* relayer.sign({ signer, operations })
+        const low = yield* relayer.feeBump({ signer, signed: inner.signed, fees: { fee: BigInt(999) } })
+        const high = yield* relayer.feeBump({ signer, signed: inner.signed, replaces: inner.signed })
+        const higher = yield* relayer.feeBump({ signer, signed: inner.signed, replaces: high.signed })
+        yield* relayer.broadcast(inner)
+        const refused = yield* Effect.result(relayer.broadcast(low))
+        yield* relayer.broadcast(high)
+        // the same envelope again, and the transaction the queued fee bump wraps, are duplicates
+        yield* relayer.broadcast(high)
+        yield* relayer.broadcast(inner)
+        yield* relayer.broadcast(higher)
+        return { inner, higher, refused }
+      })
+      const { higher, inner, refused } = yield* Effect.retry(attempt, {
+        while: (error) => error._tag === "StellarBroadcastError" && error.reason._tag !== "Refused",
+        times: 10
+      })
+      expect(refused).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: { _tag: "Refused", code: "txInsufficientFee" } }
+      })
+      expect(yield* relayer.awaitConfirmation({ ...higher, poll })).toMatchObject({ _tag: "Confirmed" })
+      // the inner transaction entered the ledger once, inside the last fee bump
+      expect(yield* relayer.fetchSequence({ address: signer.address })).toMatchObject({ sequence: inner.sequence })
+    }).pipe(Effect.provide(layer)))
+
+  it.live("reads that another transaction used the sequence number of one that was never sent", () =>
+    Effect.gen(function*() {
+      const relayer = yield* StellarRelayer.StellarRelayer
+      const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
+      const { latestLedger } = yield* (yield* StellarRpc.StellarRpc).getFeeStats
+      const ours = yield* relayer.sign({
+        signer,
+        operations: [payment(receiver, "1")],
+        maxLedger: latestLedger + BigInt(2)
+      })
+      const other = yield* relayer.sign({ signer, operations: [payment(receiver, "2")], sequence: ours.sequence })
+      yield* relayer.broadcast(other)
+      expect(yield* relayer.awaitConfirmation({ ...other, poll })).toMatchObject({ _tag: "Confirmed" })
+      expect(yield* relayer.awaitConfirmation({ ...ours, poll })).toStrictEqual({ _tag: "Expired" })
+      const { ledger, sequence } = yield* relayer.fetchSequence({ address: signer.address })
+      expect(sequence).toBe(ours.sequence)
+      expect(ledger).toBeGreaterThan(ours.maxLedger)
     }).pipe(Effect.provide(layer)))
 
   it.live("sends two payments of one account at once through two channels, one wrapped in a fee bump", () =>
