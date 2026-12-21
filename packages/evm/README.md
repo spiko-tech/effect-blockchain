@@ -1,6 +1,6 @@
 # `@effect-blockchain/evm`
 
-EVM blockchain toolkit for Effect: RPC methods with endpoint fallback, an indexer, a relayer and signers.
+EVM blockchain toolkit for Effect: RPC methods with endpoint fallback, an indexer, a relayer, a submission adapter and signers.
 
 ## Installation
 
@@ -84,6 +84,54 @@ const main = program.pipe(
   Effect.provide(EvmRelayer.layer().pipe(Layer.provide(RpcLive), Layer.provide(FetchHttpClient.layer)))
 )
 ```
+
+## Submitting a transaction step by step
+
+`EvmSubmission.make({ signer, network })` gives the `Submission` of one signing account: `prepare`, `sign`, `broadcast`, `observe`, `replace` and `fill` over `EvmRelayer`, each returning what a caller stores before the next step. `TransactionWorkflow.make` of `@effect-blockchain/workflow` runs it as a durable execution, with `EvmSubmission.isFinal` as its `isFinal` option.
+
+```ts
+import * as Submission from "@effect-blockchain/core/Submission"
+import type { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
+import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+import type { EvmSigner } from "@effect-blockchain/evm/EvmSigner"
+import * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
+import * as Config from "effect/Config"
+import * as Effect from "effect/Effect"
+import * as FetchHttpClient from "effect/http/FetchHttpClient"
+import * as Layer from "effect/Layer"
+
+declare const treasury: EvmSigner
+declare const to: EvmAddress
+declare const store: (attempt: EvmSubmission.EvmAttempt) => Effect.Effect<void>
+
+// one value per signing account: every transaction of `treasury` on Ethereum shares its lane
+const submission = EvmSubmission.make({ signer: treasury, network: "Ethereum" })
+
+// `TransactionWorkflow.make({ name, submission, policy, isFinal: EvmSubmission.isFinal })` of
+// `@effect-blockchain/workflow` runs these steps durably, with a sequencer that allocates the nonce
+const program = Effect.gen(function*() {
+  const intent: EvmSubmission.EvmIntent = { to, value: BigInt(1) }
+  const prepared = yield* submission.prepare(intent)
+  const sequence = yield* submission.lane(intent).floor
+  const attempt = yield* submission.sign({ intent, prepared, sequence, previous: [] })
+  yield* store(attempt)
+  yield* submission.broadcast(attempt)
+  const observation = yield* submission.observe({ intent, attempts: [attempt], sequence })
+  return Submission.isFinal(observation) ? observation : undefined
+})
+
+const RpcLive = EvmRpc.layerConfig({
+  network: Config.succeed("Ethereum"),
+  endpoints: Config.all([Config.all({ name: Config.succeed("main"), url: Config.Redacted("ETHEREUM_RPC_URL") })])
+})
+
+const main = program.pipe(
+  Effect.provide(EvmRelayer.layer().pipe(Layer.provideMerge(RpcLive), Layer.provide(FetchHttpClient.layer)))
+)
+```
+
+A replacement keeps the nonce and the gas and raises both fees by the higher of the policy's `feeMultiplier` and 10%, and `feeCap` bounds `maxFeePerGas` in wei per gas. A failed transaction carries no revert reason, and nothing expires: an attempt stays valid until its nonce is used.
 
 ## Calling a contract
 

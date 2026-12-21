@@ -1,0 +1,539 @@
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
+import * as Submission from "@effect-blockchain/core/Submission"
+import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
+import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
+import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
+import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
+import * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
+import { EvmTransactionReceipt } from "@effect-blockchain/evm/EvmTransaction"
+import { EvmTransactionHash } from "@effect-blockchain/evm/EvmTransactionHash"
+import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+import { describe, expect, it } from "@effect/vitest"
+import type * as Arr from "effect/Array"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Layer from "effect/Layer"
+import * as Schema from "effect/Schema"
+
+const ADDRESS = Schema.decodeSync(EvmAddress)("0x" + "11".repeat(20))
+const TO = Schema.decodeSync(EvmAddress)("0x" + "22".repeat(20))
+const DATA = EvmHexData.make("0xa9059cbb")
+
+// the relayer is a fake: the signer only gives its address
+const signer: EvmSigner.EvmSigner = { address: ADDRESS, signTransaction: () => Effect.die("unused") }
+
+const submission = EvmSubmission.make({ signer, network: "Ethereum" })
+// called through a constant: oxlint reads `.fill(object)` as `Array.prototype.fill`
+const fill = submission.fill
+
+const intent: EvmSubmission.EvmIntent = { to: TO, data: DATA, value: BigInt(7) }
+
+const gwei = (value: number) => BigInt(value) * BigInt(1_000_000_000)
+
+const fees = (maxFeePerGas: bigint, maxPriorityFeePerGas: bigint): EvmRelayer.EvmFees => ({
+  maxFeePerGas,
+  maxPriorityFeePerGas
+})
+
+const prepared: EvmSubmission.EvmPrepared = { gas: BigInt(60_000), fees: fees(gwei(20), gwei(2)) }
+
+const hashOf = (index: number) => EvmTransactionHash.make("0x" + index.toString(16).padStart(2, "0").repeat(32))
+
+const attempt = (index: number, feesOf: EvmRelayer.EvmFees = prepared.fees): EvmSubmission.EvmAttempt => ({
+  hash: hashOf(index),
+  signed: EvmHexData.make("0x02" + index.toString(16).padStart(2, "0")),
+  nonce: BigInt(5),
+  gas: prepared.gas,
+  fees: feesOf
+})
+
+const rpcError = (reason: JsonRpc.Reason, message = "boom") =>
+  new EvmRpc.EvmRpcError({ reason, method: "eth_call", endpoint: "a", code: -32000, cause: new Error(message) })
+
+const simulationError = new EvmRelayer.EvmSimulationError({
+  reason: new EvmRelayer.SimulationFailed({ error: "execution reverted" }),
+  cause: rpcError(new JsonRpc.Rejected(), "execution reverted")
+})
+
+const broadcastError = (reason: EvmRelayer.EvmBroadcastReason) =>
+  new EvmRelayer.EvmBroadcastError({ reason, cause: rpcError(new JsonRpc.Rejected(), reason._tag) })
+
+const receipt = (hash: EvmTransactionHash, block: number) =>
+  Schema.decodeUnknownSync(EvmTransactionReceipt)({
+    transactionHash: hash,
+    transactionIndex: "0x0",
+    blockNumber: `0x${block.toString(16)}`,
+    blockHash: "0x" + "ab".repeat(32),
+    from: ADDRESS,
+    to: TO,
+    status: "0x1",
+    gasUsed: "0x5208",
+    effectiveGasPrice: "0x1",
+    logs: []
+  })
+
+type Relayer = EvmRelayer.EvmRelayer["Service"]
+
+interface Node {
+  // what `estimateFees` answers
+  readonly estimate?: Effect.Effect<
+    Effect.Success<ReturnType<Relayer["estimateFees"]>>,
+    EvmSubmission.EvmSubmissionError
+  >
+  readonly pendingNonce?: bigint
+  readonly confirmed?: { readonly nonce: bigint; readonly block: bigint }
+  readonly statuses?: Record<string, EvmRelayer.EvmTransactionStatus>
+  // the receipts an endpoint that reached the confirmed block has
+  readonly receipts?: Record<string, EvmTransactionReceipt>
+  readonly broadcast?: Effect.Effect<EvmTransactionHash, EvmRelayer.EvmBroadcastError | EvmRpc.EvmRpcError>
+  readonly network?: EvmNetwork.EvmNetworkName
+}
+
+// a fake relayer and rpc answering from `node`, recording each call by member name in order
+const setup = (node: Node = {}) => {
+  const calls: Array<readonly [name: string, options: unknown]> = []
+  const record = <A>(name: string, options: unknown, answer: A) =>
+    Effect.sync(() => {
+      calls.push([name, options])
+      return answer
+    })
+  const relayer = EvmRelayer.EvmRelayer.of({
+    sign: (options) =>
+      record("sign", options, {
+        hash: hashOf(calls.length + 100),
+        signed: EvmHexData.make("0x02ab"),
+        nonce: options.nonce ?? node.pendingNonce ?? BigInt(0)
+      }),
+    estimateFees: (options) =>
+      Effect.andThen(
+        record("estimateFees", options, undefined),
+        (node.estimate ?? Effect.succeed({ gas: prepared.gas, fees: prepared.fees })) as ReturnType<
+          Relayer["estimateFees"]
+        >
+      ),
+    fetchNonce: (options) => record("fetchNonce", options, node.pendingNonce ?? BigInt(0)),
+    fetchConfirmedNonce: (options) =>
+      record("fetchConfirmedNonce", options, node.confirmed ?? { nonce: BigInt(5), block: BigInt(100) }),
+    broadcast: (options) =>
+      Effect.andThen(record("broadcast", options, undefined), node.broadcast ?? Effect.succeed(hashOf(1))),
+    fetchTransactionStatus: (options) =>
+      record("fetchTransactionStatus", options, node.statuses?.[options.hash] ?? { _tag: "NotFound" as const }),
+    awaitConfirmation: () => Effect.die("unused")
+  })
+  // the submission only reads `network` and `requestAt`
+  const rpc = {
+    network: EvmNetwork.make(node.network ?? "Ethereum"),
+    requestAt: (method: JsonRpc.Method<unknown, unknown>, params: readonly [EvmTransactionHash], toBlock: bigint) =>
+      record(`requestAt:${method.name}`, { params, toBlock }, node.receipts?.[params[0]] ?? null)
+  } as unknown as EvmRpc.EvmRpc["Service"]
+  const run = <A, E>(effect: Effect.Effect<A, E, EvmRelayer.EvmRelayer | EvmRpc.EvmRpc>) =>
+    effect.pipe(
+      Effect.provide(Layer.merge(Layer.succeed(EvmRelayer.EvmRelayer, relayer), Layer.succeed(EvmRpc.EvmRpc, rpc)))
+    )
+  return { calls, run, names: () => calls.map(([name]) => name) }
+}
+
+const observe = (node: Node, attempts: Arr.NonEmptyReadonlyArray<EvmSubmission.EvmAttempt>) => {
+  const { calls, names, run } = setup(node)
+  return Effect.map(
+    run(submission.observe({ intent, attempts, sequence: BigInt(5) })),
+    (observation) => ({ observation, calls, names: names() })
+  )
+}
+
+const replace = (
+  node: Node,
+  attempts: Arr.NonEmptyReadonlyArray<EvmSubmission.EvmAttempt>,
+  policyOptions: Submission.PolicyOptions = {}
+) => {
+  const { calls, run } = setup(node)
+  return Effect.gen(function*() {
+    const policy = yield* Submission.makePolicy(policyOptions)
+    const replaced = yield* run(submission.replace({ intent, prepared, attempts, policy }))
+    return { replaced, calls }
+  })
+}
+
+const roundTrip = <A>(schema: Schema.Codec<A, unknown>, value: A): A => {
+  const codec = Schema.toCodecJson(schema)
+  return Schema.decodeUnknownSync(codec)(JSON.parse(JSON.stringify(Schema.encodeSync(codec)(value))))
+}
+
+describe("EvmSubmission", () => {
+  it.effect("names a Counter lane after the chain and the signer, with the pending nonce as its floor", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ pendingNonce: BigInt(9) })
+      const lane = submission.lane(intent)
+      expect(lane).toMatchObject({ _tag: "Counter", key: `evm:1:${ADDRESS}` })
+      expect(submission.lane({ to: ADDRESS })).toBe(lane)
+      expect(EvmSubmission.make({ signer, network: "Polygon" }).lane(intent)).toMatchObject({
+        key: `evm:137:${ADDRESS}`
+      })
+      expect(yield* run(lane.floor)).toBe(BigInt(9))
+      expect(calls).toStrictEqual([["fetchNonce", { address: ADDRESS }]])
+    }))
+
+  it.effect("prepares with estimateFees for the signer's address", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup()
+      expect(yield* run(submission.prepare(intent))).toStrictEqual(prepared)
+      expect(calls).toStrictEqual([["estimateFees", { address: ADDRESS, ...intent }]])
+    }))
+
+  it.effect("fails prepare with the simulation error of a call that reverts", () =>
+    Effect.gen(function*() {
+      const { run } = setup({ estimate: Effect.fail(simulationError) })
+      expect(yield* Effect.flip(run(submission.prepare(intent)))).toBe(simulationError)
+    }))
+
+  it.effect("dies at prepare when the rpc serves another network than the lane names", () =>
+    Effect.gen(function*() {
+      const { names, run } = setup({ network: "Polygon" })
+      const exit = yield* Effect.exit(run(submission.prepare(intent)))
+      expect(Exit.hasDies(exit)).toBe(true)
+      expect(names()).toStrictEqual([])
+    }))
+
+  it.effect("signs at the sequence with the prepared gas and fees, and reads nothing", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup()
+      const signed = yield* run(submission.sign({ intent, prepared, sequence: BigInt(5), previous: [] }))
+      expect(calls).toStrictEqual([["sign", { signer, ...intent, nonce: BigInt(5), ...prepared }]])
+      expect(signed).toStrictEqual({
+        hash: hashOf(100),
+        signed: "0x02ab",
+        nonce: BigInt(5),
+        gas: prepared.gas,
+        fees: prepared.fees
+      })
+    }))
+
+  it.effect("leaves the nonce to the relayer when no sequence was allocated", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ pendingNonce: BigInt(3) })
+      const signed = yield* run(submission.sign({ intent, prepared, sequence: undefined, previous: [] }))
+      expect(calls).toStrictEqual([["sign", { signer, ...intent, nonce: undefined, ...prepared }]])
+      expect(signed.nonce).toBe(BigInt(3))
+    }))
+
+  it.effect("broadcasts the signed bytes, and fails with the node's refusal", () =>
+    Effect.gen(function*() {
+      const sent = setup()
+      expect(yield* sent.run(submission.broadcast(attempt(1)))).toBeUndefined()
+      expect(sent.calls).toStrictEqual([["broadcast", { signed: attempt(1).signed }]])
+      const refusal = broadcastError(new EvmRelayer.InsufficientFunds())
+      const refused = setup({ broadcast: Effect.fail(refusal) })
+      expect(yield* Effect.flip(refused.run(submission.broadcast(attempt(1))))).toBe(refusal)
+    }))
+
+  describe("observe", () => {
+    it.effect("reads the confirmed nonce before the status of every attempt", () =>
+      Effect.gen(function*() {
+        const { calls, observation } = yield* observe({}, [attempt(1), attempt(2)])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+        expect(calls).toStrictEqual([
+          ["fetchConfirmedNonce", { address: ADDRESS }],
+          ["fetchTransactionStatus", { hash: hashOf(1) }],
+          ["fetchTransactionStatus", { hash: hashOf(2) }]
+        ])
+      }))
+
+    it.effect("is Pending when the node knows one attempt", () =>
+      Effect.gen(function*() {
+        const { observation } = yield* observe({ statuses: { [hashOf(2)]: { _tag: "Pending" } } }, [
+          attempt(1),
+          attempt(2)
+        ])
+        expect(observation).toStrictEqual({ _tag: "Pending" })
+      }))
+
+    it.effect("names the attempt that is in a block, an older one included", () =>
+      Effect.gen(function*() {
+        const attempts = [attempt(1), attempt(2)] as const
+        const included = yield* observe({
+          statuses: { [hashOf(1)]: { _tag: "Included", block: BigInt(101) }, [hashOf(2)]: { _tag: "Pending" } }
+        }, attempts)
+        expect(included.observation).toStrictEqual({ _tag: "Included", hash: hashOf(1), block: BigInt(101) })
+        const confirmed = yield* observe(
+          { statuses: { [hashOf(1)]: { _tag: "Confirmed", block: BigInt(99) } } },
+          attempts
+        )
+        expect(confirmed.observation).toStrictEqual({ _tag: "Confirmed", hash: hashOf(1), block: BigInt(99) })
+        const failed = yield* observe({
+          statuses: { [hashOf(2)]: { _tag: "Failed", block: BigInt(99), reason: undefined } }
+        }, attempts)
+        expect(failed.observation).toStrictEqual({
+          _tag: "Failed",
+          hash: hashOf(2),
+          block: BigInt(99),
+          reason: undefined
+        })
+      }))
+
+    it.effect("is SequenceTaken when the confirmed nonce is above and no endpoint at that block has a receipt", () =>
+      Effect.gen(function*() {
+        const { calls, observation } = yield* observe({
+          confirmed: { nonce: BigInt(6), block: BigInt(100) },
+          statuses: { [hashOf(1)]: { _tag: "Pending" } }
+        }, [attempt(1), attempt(2)])
+        expect(observation).toStrictEqual({ _tag: "SequenceTaken", block: BigInt(100) })
+        // the receipts are read again from an endpoint whose head reached the block of the nonce
+        expect(calls.slice(3)).toStrictEqual([
+          ["requestAt:eth_getTransactionReceipt", { params: [hashOf(1)], toBlock: BigInt(100) }],
+          ["requestAt:eth_getTransactionReceipt", { params: [hashOf(2)], toBlock: BigInt(100) }]
+        ])
+      }))
+
+    it.effect("prefers an attempt in a block to a confirmed nonce above its own", () =>
+      Effect.gen(function*() {
+        const node = { confirmed: { nonce: BigInt(6), block: BigInt(100) } }
+        const confirmed = yield* observe({
+          ...node,
+          statuses: { [hashOf(1)]: { _tag: "Confirmed", block: BigInt(100) } }
+        }, [attempt(1), attempt(2)])
+        expect(confirmed.observation).toStrictEqual({ _tag: "Confirmed", hash: hashOf(1), block: BigInt(100) })
+        expect(confirmed.names).not.toContain("requestAt:eth_getTransactionReceipt")
+        const included = yield* observe({
+          ...node,
+          statuses: { [hashOf(2)]: { _tag: "Included", block: BigInt(101) } }
+        }, [attempt(1), attempt(2)])
+        expect(included.observation).toStrictEqual({ _tag: "Included", hash: hashOf(2), block: BigInt(101) })
+      }))
+
+    it.effect("is not SequenceTaken when the statuses came from an endpoint behind the block of the nonce", () =>
+      Effect.gen(function*() {
+        // the status endpoint does not have the block of attempt 1 yet, the endpoint at block 100 does
+        const { observation } = yield* observe({
+          confirmed: { nonce: BigInt(6), block: BigInt(100) },
+          receipts: { [hashOf(1)]: receipt(hashOf(1), 100) }
+        }, [attempt(1), attempt(2)])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+      }))
+
+    it.effect("is not SequenceTaken while the confirmed nonce is the nonce of the attempts", () =>
+      Effect.gen(function*() {
+        const { names, observation } = yield* observe({ confirmed: { nonce: BigInt(5), block: BigInt(100) } }, [
+          attempt(1)
+        ])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+        expect(names).not.toContain("requestAt:eth_getTransactionReceipt")
+      }))
+
+    it.effect("fails with the error of a read", () =>
+      Effect.gen(function*() {
+        const unavailable = rpcError(new JsonRpc.Unavailable())
+        const { run } = setup()
+        const failing = submission.observe({ intent, attempts: [attempt(1)], sequence: BigInt(5) }).pipe(
+          Effect.provideService(
+            EvmRelayer.EvmRelayer,
+            { fetchConfirmedNonce: () => Effect.fail(unavailable) } as unknown as Relayer
+          )
+        )
+        expect(yield* Effect.flip(run(failing))).toBe(unavailable)
+      }))
+  })
+
+  describe("replace", () => {
+    it.effect("signs the same nonce and gas with both fees multiplied by the policy", () =>
+      Effect.gen(function*() {
+        const { calls, replaced } = yield* replace({}, [attempt(1, fees(gwei(8), gwei(1))), attempt(2)], {
+          feeMultiplier: 1.5
+        })
+        // from the last attempt: 20 and 2 gwei
+        expect(replaced.fees).toStrictEqual(fees(gwei(30), gwei(3)))
+        expect(replaced).toMatchObject({ nonce: BigInt(5), gas: prepared.gas })
+        expect(calls).toStrictEqual([
+          ["estimateFees", { address: ADDRESS, ...intent }],
+          ["sign", { signer, ...intent, nonce: BigInt(5), gas: prepared.gas, fees: replaced.fees }]
+        ])
+      }))
+
+    it.effect("applies the 10% a node asks for when the policy multiplies by less", () =>
+      Effect.gen(function*() {
+        const { replaced } = yield* replace({}, [attempt(1)], { feeMultiplier: 1.01 })
+        expect(replaced.fees).toStrictEqual(fees(gwei(22), BigInt(2_200_000_000)))
+      }))
+
+    it.effect("rounds up, and raises a fee by at least 1 wei", () =>
+      Effect.gen(function*() {
+        const low = { estimate: Effect.succeed({ gas: prepared.gas, fees: fees(BigInt(0), BigInt(0)) }) }
+        // 125% of 101 is 126.25, and 125% of 1 is 1.25. A multiplier of 1 is the 110% a node asks for: 111.1 and 0
+        expect((yield* replace(low, [attempt(1, fees(BigInt(101), BigInt(1)))])).replaced.fees).toStrictEqual(
+          fees(BigInt(127), BigInt(2))
+        )
+        expect(
+          (yield* replace(low, [attempt(1, fees(BigInt(101), BigInt(0)))], { feeMultiplier: 1 })).replaced.fees
+        ).toStrictEqual(fees(BigInt(112), BigInt(1)))
+      }))
+
+    it.effect("takes each fee of a new estimate that is higher", () =>
+      Effect.gen(function*() {
+        const market = (maxFeePerGas: bigint, maxPriorityFeePerGas: bigint) => ({
+          estimate: Effect.succeed({ gas: BigInt(1), fees: fees(maxFeePerGas, maxPriorityFeePerGas) })
+        })
+        // the multiplied fees are 25 and 2.5 gwei
+        expect((yield* replace(market(gwei(40), gwei(1)), [attempt(1)])).replaced.fees).toStrictEqual(
+          fees(gwei(40), BigInt(2_500_000_000))
+        )
+        const both = yield* replace(market(gwei(40), gwei(5)), [attempt(1)])
+        expect(both.replaced.fees).toStrictEqual(fees(gwei(40), gwei(5)))
+        // the gas of the attempts is kept, whatever the new estimate
+        expect(both.replaced.gas).toBe(prepared.gas)
+      }))
+
+    it.effect("fails with FeeCapReached when the multiplied max fee is above the cap, before any request", () =>
+      Effect.gen(function*() {
+        const { calls, run } = setup()
+        const policy = yield* Submission.makePolicy({ feeCap: gwei(25) - BigInt(1) })
+        const error = yield* Effect.flip(run(submission.replace({ intent, prepared, attempts: [attempt(1)], policy })))
+        expect(error).toBeInstanceOf(Submission.Unreplaceable)
+        expect(error).toMatchObject({ reason: { _tag: "FeeCapReached" } })
+        expect(calls).toStrictEqual([])
+        // the cap itself is allowed
+        expect((yield* replace({}, [attempt(1)], { feeCap: gwei(25) })).replaced.fees.maxFeePerGas).toBe(gwei(25))
+      }))
+
+    it.effect("applies the 10% rule to the cap too", () =>
+      Effect.gen(function*() {
+        // the policy asks for 1%, a node for 10%: 22 gwei is above the cap
+        const error = yield* Effect.flip(replace({}, [attempt(1)], { feeMultiplier: 1.01, feeCap: gwei(21) }))
+        expect(error).toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } })
+      }))
+
+    it.effect("lowers the fees of a new estimate to the cap", () =>
+      Effect.gen(function*() {
+        const { replaced } = yield* replace(
+          { estimate: Effect.succeed({ gas: prepared.gas, fees: fees(gwei(90), gwei(80)) }) },
+          [attempt(1)],
+          { feeCap: gwei(30) }
+        )
+        // the priority fee cannot be above the max fee
+        expect(replaced.fees).toStrictEqual(fees(gwei(30), gwei(30)))
+      }))
+
+    it.effect("keeps the multiplied fees when the node refuses to simulate the intent again", () =>
+      Effect.gen(function*() {
+        const { replaced } = yield* replace({ estimate: Effect.fail(simulationError) }, [attempt(1)])
+        expect(replaced.fees).toStrictEqual(fees(gwei(25), BigInt(2_500_000_000)))
+      }))
+
+    it.effect("fails with the error of the new estimate when it is not a simulation error", () =>
+      Effect.gen(function*() {
+        const unavailable = rpcError(new JsonRpc.Unavailable())
+        expect(yield* Effect.flip(replace({ estimate: Effect.fail(unavailable) }, [attempt(1)]))).toBe(unavailable)
+      }))
+  })
+
+  describe("fill", () => {
+    it.effect("signs a transfer of 0 to the signer at the sequence, with estimated gas and fees", () =>
+      Effect.gen(function*() {
+        const { calls, run } = setup({
+          estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) })
+        })
+        const filler = yield* run(fill({ intent, sequence: BigInt(5), attempts: [] }))
+        const transfer = { to: ADDRESS, value: BigInt(0) }
+        expect(calls).toStrictEqual([
+          ["estimateFees", { address: ADDRESS, ...transfer }],
+          ["sign", { signer, ...transfer, nonce: BigInt(5), gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) }]
+        ])
+        expect(filler).toMatchObject({ nonce: BigInt(5), gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) })
+      }))
+
+    it.effect("replaces the last attempt: 10% above its fees, or the estimate when higher", () =>
+      Effect.gen(function*() {
+        const cheap = setup({ estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) }) })
+        const attempts = [attempt(1, fees(gwei(8), gwei(1))), attempt(2)]
+        expect((yield* cheap.run(fill({ intent, sequence: BigInt(5), attempts }))).fees).toStrictEqual(
+          fees(gwei(22), BigInt(2_200_000_000))
+        )
+        const dear = setup({ estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(50), gwei(1)) }) })
+        expect((yield* dear.run(fill({ intent, sequence: BigInt(5), attempts }))).fees).toStrictEqual(
+          fees(gwei(50), BigInt(2_200_000_000))
+        )
+      }))
+  })
+
+  it("isFinal only accepts a simulation error at prepare", () => {
+    const steps: ReadonlyArray<TransactionWorkflow.Step> = ["prepare", "sequence", "sign", "broadcast", "observe"]
+    const errors: ReadonlyArray<EvmSubmission.EvmSubmissionError> = [
+      simulationError,
+      rpcError(new JsonRpc.Unavailable()),
+      rpcError(new JsonRpc.Rejected()),
+      new EvmSigner.EvmSignerError({ cause: new Error("custody is down") }),
+      broadcastError(new EvmRelayer.InvalidNonce()),
+      broadcastError(new EvmRelayer.ReplacementUnderpriced()),
+      broadcastError(new EvmRelayer.FeeTooLow()),
+      broadcastError(new EvmRelayer.InsufficientFunds())
+    ]
+    const final = steps.flatMap((step) =>
+      errors.filter((error) => EvmSubmission.isFinal(error, step)).map((error) => [step, error._tag])
+    )
+    expect(final).toStrictEqual([["prepare", "EvmSimulationError"]])
+  })
+
+  it("its schemas encode what a workflow stores to JSON and back", () => {
+    const { schemas } = submission
+    expect(roundTrip(schemas.intent, intent)).toStrictEqual(intent)
+    expect(roundTrip(schemas.intent, { to: TO })).toStrictEqual({ to: TO })
+    expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
+    expect(roundTrip(schemas.attempt, attempt(1))).toStrictEqual(attempt(1))
+    expect(roundTrip(schemas.hash, hashOf(1))).toBe(hashOf(1))
+    expect(roundTrip(schemas.reason, undefined)).toBeUndefined()
+    const observations: ReadonlyArray<EvmSubmission.EvmObservation> = [
+      { _tag: "Pending" },
+      { _tag: "NotFound" },
+      { _tag: "Included", hash: hashOf(1), block: BigInt(12) },
+      { _tag: "Confirmed", hash: hashOf(1), block: BigInt(12) },
+      { _tag: "Failed", hash: hashOf(1), block: BigInt(12), reason: undefined },
+      { _tag: "SequenceTaken", block: BigInt(12) }
+    ]
+    for (const observation of observations) {
+      expect(roundTrip(schemas.observation, observation)).toStrictEqual(observation)
+    }
+
+    const errors: ReadonlyArray<EvmSubmission.EvmSubmissionError> = [
+      simulationError,
+      rpcError(new JsonRpc.Lagging({ head: BigInt(1), toBlock: BigInt(2) })),
+      new EvmSigner.EvmSignerError({ cause: new Error("custody is down") }),
+      broadcastError(new EvmRelayer.InvalidNonce())
+    ]
+    const errorCodec = Schema.toCodecJson(schemas.error)
+    for (const error of errors) {
+      const decoded = roundTrip(schemas.error, error)
+      expect(decoded).toBeInstanceOf(error.constructor)
+      expect("reason" in decoded ? decoded.reason : undefined).toStrictEqual(
+        "reason" in error ? error.reason : undefined
+      )
+      // what a second run of the execution stores is what the first one stored
+      expect(Schema.encodeSync(errorCodec)(decoded)).toStrictEqual(Schema.encodeSync(errorCodec)(error))
+    }
+    expect(roundTrip(schemas.error, simulationError)).toMatchObject({ reason: { error: "execution reverted" } })
+
+    // the outcomes and the step results of the workflow are built from the same schemas
+    const outcomeSchema = TransactionWorkflow.Outcome(schemas)
+    const attempts = [attempt(1), attempt(2)]
+    const outcomes: ReadonlyArray<typeof outcomeSchema.Type> = [
+      { _tag: "Confirmed", hash: hashOf(1), block: BigInt(12), attempts },
+      { _tag: "Failed", hash: hashOf(2), block: BigInt(12), reason: undefined, attempts },
+      { _tag: "SequenceTaken", block: BigInt(12), attempts },
+      { _tag: "Cancelled", attempts, sequence: "Filled", filler: attempt(3) },
+      { _tag: "Cancelled", attempts: [], sequence: "Released", filler: undefined }
+    ]
+    for (const outcome of outcomes) expect(roundTrip(outcomeSchema, outcome)).toStrictEqual(outcome)
+    expect(roundTrip(outcomeSchema, { _tag: "Rejected", error: simulationError })).toMatchObject({
+      _tag: "Rejected",
+      error: { _tag: "EvmSimulationError", reason: { _tag: "SimulationFailed" } }
+    })
+    expect(
+      roundTrip(outcomeSchema, {
+        _tag: "Abandoned",
+        cause: { _tag: "StepFailed", step: "sign", error: errors[2]! },
+        attempts: [],
+        sequence: "Released",
+        filler: undefined
+      })
+    ).toMatchObject({ cause: { step: "sign", error: { _tag: "EvmSignerError" } } })
+  })
+})
