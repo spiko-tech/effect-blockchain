@@ -121,6 +121,8 @@ interface Node {
   readonly fees?: ReadonlyArray<number>
   readonly simulation?: Partial<SolanaRpc.SolanaSimulation>
   readonly send?: Effect.Effect<SolanaTransactionHash, SolanaRpc.SolanaRpcError>
+  // whether the node knows the status of the transaction
+  readonly known?: boolean
 }
 
 // a fake service recording the options of each call
@@ -144,7 +146,19 @@ const setup = (node: Node = {}, options?: Parameters<typeof SolanaRelayer.layer>
       getBlocksWithLimit: () => Effect.die("unused"),
       getTokenAccountsByOwner: () => Effect.die("unused"),
       getAccountInfo: () => Effect.die("unused"),
-      getSignatureStatuses: () => Effect.die("unused"),
+      getSignatureStatuses: (params) =>
+        call(
+          "getSignatureStatuses",
+          params,
+          Effect.succeed({
+            slot: BigInt(7),
+            value: [
+              node.known === true
+                ? { slot: BigInt(5), confirmations: null, err: null, confirmationStatus: "finalized" as const }
+                : null
+            ]
+          })
+        ),
       getBalance: () => Effect.die("unused"),
       getSignaturesForAddress: () => Effect.die("unused"),
       getTransaction: () => Effect.die("unused"),
@@ -255,6 +269,94 @@ describe("SolanaRelayer sign and broadcast", () => {
       })
     )
   })
+
+  it.effect("estimates the fees of an address without a signer or a blockhash", () =>
+    Effect.gen(function*() {
+      const { signer } = yield* signerOf(1)
+      const instructions = [transfer(signer.address, TO)] as const
+      for (const payer of [{ address: signer.address }, { signer }]) {
+        const { run, state } = setup({ fees: [0, 100, 200, 300] })
+        const budget = yield* run((relayer) => relayer.estimateFees({ ...payer, instructions }))
+        expect(budget).toStrictEqual({ fees: { computeUnitPrice: BigInt(300) }, computeUnitLimit: 1200 })
+        expect(state.calls.map(([name]) => name)).toStrictEqual(["getRecentPrioritizationFees", "simulateTransaction"])
+        const params = Object.fromEntries(state.calls)
+        expect(params.getRecentPrioritizationFees).toStrictEqual({ addresses: [signer.address, TO] })
+        expect(params.simulateTransaction).toMatchObject({
+          commitment: "confirmed",
+          sigVerify: false,
+          replaceRecentBlockhash: true
+        })
+        // simulated unsigned, with the estimated price, the highest compute unit limit and a blockhash of zero bytes
+        const simulated = decode(Object(params.simulateTransaction).transaction)
+        expect(simulated.signatures).toStrictEqual([[signer.address, null]])
+        expect(simulated.blockhash).toBe(SYSTEM_PROGRAM_ADDRESS)
+        expect(simulated.instructions).toStrictEqual([
+          { program: COMPUTE_BUDGET, data: [2, ...u32(1_400_000)] },
+          { program: COMPUTE_BUDGET, data: [3, ...u64(BigInt(300))] },
+          { program: SYSTEM_PROGRAM_ADDRESS, data: [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0] }
+        ])
+      }
+    }))
+
+  it.effect("signs with the estimated fees after reading only the blockhash, or nothing with a blockhash", () =>
+    Effect.gen(function*() {
+      const { signer } = yield* signerOf(1)
+      const instructions = [transfer(signer.address, TO)] as const
+      const { run, state } = setup({ fees: [0, 100, 200, 300] })
+      yield* run((relayer) =>
+        Effect.gen(function*() {
+          const budget = yield* relayer.estimateFees({ address: signer.address, instructions })
+          const estimated = state.calls.length
+          const sent = yield* relayer.sign({ signer, instructions, ...budget })
+          expect(state.calls.slice(estimated)).toStrictEqual([["getLatestBlockhash", { commitment: "confirmed" }]])
+          const decoded = decode(sent.signed)
+          expect(decoded.blockhash).toBe(BLOCKHASH)
+          expect(decoded.instructions[0]?.data).toStrictEqual([2, ...u32(1200)])
+          expect(decoded.instructions[1]?.data).toStrictEqual([3, ...u64(BigInt(300))])
+          // the same values with a given blockhash, as for the transaction signed after an expiry
+          const again = yield* relayer.sign({ signer, instructions, ...budget, blockhash: explicit.blockhash })
+          expect(state.calls.length).toBe(estimated + 1)
+          expect(again.lastValidBlockHeight).toBe(BigInt(42))
+          expect(decode(again.signed).instructions).toStrictEqual(decoded.instructions)
+        })
+      )
+    }))
+
+  it.effect("estimateFees uses the layer's fee strategy and multiplier, and fails as sign does", () =>
+    Effect.gen(function*() {
+      const { signer } = yield* signerOf(1)
+      const options = { address: signer.address, instructions: [transfer(signer.address, TO)] as const }
+      const custom = setup({ fees: [5, 6] }, {
+        fees: ({ prioritizationFees }) => ({ computeUnitPrice: BigInt(prioritizationFees.length * 1000) }),
+        computeUnitMultiplier: 2
+      })
+      expect(yield* custom.run((relayer) => relayer.estimateFees(options))).toStrictEqual({
+        fees: { computeUnitPrice: BigInt(2000) },
+        computeUnitLimit: 2000
+      })
+      for (const unitsConsumed of [BigInt(1_300_000), null]) {
+        const capped = setup({ simulation: { unitsConsumed } })
+        expect((yield* capped.run((relayer) => relayer.estimateFees(options))).computeUnitLimit).toBe(1_400_000)
+      }
+
+      const error = { InstructionError: [2, { Custom: 1 }] } as const
+      const failing = setup({ simulation: { err: error, logs: ["log"] } })
+      const failed = yield* Effect.flip(failing.run((relayer) => relayer.estimateFees(options)))
+      expect(failed).toMatchObject({
+        _tag: "SolanaSimulationError",
+        reason: { _tag: "SimulationFailed", error, logs: ["log"] }
+      })
+      expect(failed).toStrictEqual(
+        yield* Effect.flip(failing.run((relayer) => relayer.sign({ signer, instructions: options.instructions })))
+      )
+      // a fee strategy giving a price that is not a u64 fails before the simulation
+      const strategy = setup({}, { fees: () => ({ computeUnitPrice: BigInt(-1) }) })
+      expect(yield* Effect.flip(strategy.run((relayer) => relayer.estimateFees(options)))).toMatchObject({
+        _tag: "SolanaSignerError",
+        cause: new Error("computeUnitPrice -1 is not a u64")
+      })
+      expect(strategy.state.calls.map(([name]) => name)).toStrictEqual(["getRecentPrioritizationFees"])
+    }))
 
   it.effect("uses the layer's fee strategy and multiplier, and caps the compute unit limit", () =>
     Effect.gen(function*() {
@@ -430,17 +532,17 @@ describe("SolanaRelayer sign and broadcast", () => {
       const { signer } = yield* signerOf(1)
       const sign = (relayer: SolanaRelayer.SolanaRelayer["Service"]) =>
         relayer.sign({ signer, instructions: [transfer(signer.address, TO)], ...explicit })
-      const refuse = (simulation: Partial<SolanaRpc.SolanaSimulation>) => {
-        const { run, state } = setup({ send: Effect.fail(preflight), simulation })
+      const refuse = (simulation: Partial<SolanaRpc.SolanaSimulation>, known = false) => {
+        const { run, state } = setup({ send: Effect.fail(preflight), simulation, known })
         return run((relayer) =>
           Effect.gen(function*() {
             const sent = yield* sign(relayer)
             const result = yield* Effect.result(relayer.broadcast(sent))
-            expect(state.calls).toStrictEqual([
+            expect(state.calls.slice(0, 2)).toStrictEqual([
               ["sendTransaction", { transaction: sent.signed, preflightCommitment: "confirmed" }],
               ["simulateTransaction", { transaction: sent.signed, commitment: "confirmed", sigVerify: true }]
             ])
-            return { sent, result }
+            return { sent, result, extra: state.calls.slice(2) }
           })
         )
       }
@@ -454,12 +556,21 @@ describe("SolanaRelayer sign and broadcast", () => {
         ["AccountInUse", { _tag: "SimulationFailed", error: "AccountInUse", logs: [] }]
       ] as const
       for (const [err, reason] of reasons) {
-        const { result } = yield* refuse({ err })
+        const { extra, result, sent } = yield* refuse({ err })
         expect(result).toMatchObject({
           _tag: "Failure",
           failure: { _tag: "SolanaBroadcastError", reason, cause: preflight }
         })
+        // only an unknown blockhash leaves a doubt, which the status of the transaction settles
+        expect(extra).toStrictEqual(
+          err === "BlockhashNotFound"
+            ? [["getSignatureStatuses", { signatures: [sent.hash], searchTransactionHistory: true }]]
+            : []
+        )
       }
+      // the transaction landed, then its blockhash expired: the node checks the blockhash first
+      const landed = yield* refuse({ err: "BlockhashNotFound" }, true)
+      expect(landed.result).toMatchObject({ _tag: "Success", success: landed.sent.hash })
       const failed = yield* refuse({ err: { InstructionError: [2, { Custom: 1 }] }, logs: ["log"] })
       expect(failed.result).toMatchObject({
         _tag: "Failure",

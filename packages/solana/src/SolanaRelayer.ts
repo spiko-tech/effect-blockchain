@@ -22,6 +22,10 @@
  * `fetchTransactionStatus` also follows a durable-nonce transaction signed elsewhere, which does not expire: leave
  * `lastValidBlockHeight` out.
  *
+ * A transaction has no sequence number, so two transactions signed from the same instructions with different
+ * blockhashes can both land. Sign the instructions again only once `fetchTransactionStatus` has answered `Expired` for
+ * every transaction signed before, each read with its own `lastValidBlockHeight`.
+ *
  * @example
  * ```ts
  * import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
@@ -234,8 +238,9 @@ export const SolanaSimulationReason = Schema.Union([SimulationFailed])
 export type SolanaSimulationReason = typeof SolanaSimulationReason.Type
 
 /**
- * The simulation {@link SolanaRelayer.sign} runs to estimate the compute unit limit shows the transaction would fail,
- * for `reason`: `cause` holds the `simulateTransaction` reply. Nothing was signed.
+ * The simulation {@link SolanaRelayer.estimateFees} and {@link SolanaRelayer.sign} run to estimate the compute unit
+ * limit shows the transaction would fail, for `reason`: `cause` holds the `simulateTransaction` reply. Nothing was
+ * signed.
  *
  * @since 0.3.0
  * @category errors
@@ -266,16 +271,59 @@ export interface SolanaFeeEstimate {
 }
 
 /**
+ * The compute budget of a transaction, as {@link SolanaRelayer.estimateFees} returns it and {@link SolanaRelayer.sign}
+ * takes it: `computeUnitLimit` is the most compute units the transaction may consume, and `fees` prices each of them.
+ *
+ * @example
+ * ```ts
+ * import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
+ * import type { SolanaSigner } from "@effect-blockchain/solana/SolanaSigner"
+ * import type * as Arr from "effect/Array"
+ * import * as Effect from "effect/Effect"
+ *
+ * declare const signer: SolanaSigner
+ * declare const instructions: Arr.NonEmptyReadonlyArray<SolanaRelayer.SolanaInstruction>
+ *
+ * const program = Effect.gen(function*() {
+ *   const relayer = yield* SolanaRelayer.SolanaRelayer
+ *   // simulated from the address: instructions that would fail stop here, before anything is signed
+ *   const budget = yield* relayer.estimateFees({ address: signer.address, instructions })
+ *   return yield* relayer.sign({ signer, instructions, ...budget })
+ * })
+ * ```
+ *
+ * @since 0.14.0
+ * @category fees
+ */
+export interface SolanaComputeBudget {
+  readonly fees: SolanaFees
+  readonly computeUnitLimit: number
+}
+
+/**
  * @since 0.2.0
  * @category services
  */
 export class SolanaRelayer extends Context.Service<SolanaRelayer, {
   /**
+   * The compute budget `sign` would use for the same `instructions` paid by the account at `signer.address` or
+   * `address`: the `fees` of the layer's fee strategy, and the units a simulation consumed times the layer's
+   * `computeUnitMultiplier`, at most 1 400 000. The simulation runs at `confirmed` commitment without checking
+   * signatures, so no signer is needed, and instructions that would fail fail with a `SimulationFailed` reason.
+   *
+   * @since 0.14.0
+   */
+  readonly estimateFees: (
+    options: ({ readonly signer: SolanaSigner } | { readonly address: SolanaAddress }) & {
+      readonly instructions: Arr.NonEmptyReadonlyArray<SolanaInstruction>
+    }
+  ) => Effect.Effect<SolanaComputeBudget, SolanaRpc.SolanaRpcError | SolanaSignerError | SolanaSimulationError>
+  /**
    * Signs a v0 transaction of `instructions` without sending it: `signer` pays its fee and signs first, `cosigners`
    * are the other accounts the instructions mark as signer. A missing `blockhash` is the latest one at `confirmed`
-   * commitment, a missing `computeUnitLimit` is the units a simulation consumed times the layer's
-   * `computeUnitMultiplier` (a transaction that would fail fails with a `SimulationFailed` reason), and missing `fees`
-   * come from the layer's fee strategy.
+   * commitment, and a missing `computeUnitLimit` or `fees` is the one of `estimateFees`. With the `computeUnitLimit`
+   * and the `fees` of `estimateFees`, the blockhash is the only read left, and with a `blockhash` too `sign` sends no
+   * request.
    */
   readonly sign: (options: {
     readonly signer: SolanaSigner
@@ -288,8 +336,9 @@ export class SolanaRelayer extends Context.Service<SolanaRelayer, {
   /**
    * Sends a signed transaction with `sendTransaction` and returns its hash. The node simulates it first at
    * `confirmed` commitment, then rebroadcasts it to the leaders until its blockhash expires (the node's default
-   * `maxRetries`). Sending the same bytes again is safe: a node answering that it has already processed the
-   * transaction is a success.
+   * `maxRetries`). Sending the same bytes again is safe: a node that already holds the transaction answers its hash,
+   * and a node answering that it has already processed it, or that its blockhash expired after it landed, is a
+   * success.
    */
   readonly broadcast: (options: {
     readonly signed: SolanaWireTransaction
@@ -344,6 +393,11 @@ const MAX_COMPUTE_UNITS = 1_400_000
 
 // `getRecentPrioritizationFees` takes at most 128 addresses
 const MAX_FEE_ADDRESSES = 128
+
+// with `replaceRecentBlockhash`, the node simulates with its own latest blockhash in place of the message's one
+// (`simulate_transaction` in https://github.com/anza-xyz/agave/blob/v3.1.10/rpc/src/rpc.rs), so the simulated message
+// holds 32 zero bytes and the estimation reads no blockhash
+const SIMULATION_LIFETIME = { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: BigInt(0) }
 
 // `@solana/kit` writes canonical base64
 const toWire = (transaction: Parameters<typeof getBase64EncodedWireTransaction>[0]): SolanaWireTransaction =>
@@ -434,49 +488,73 @@ export const layer = (options: {
       const confirmations = options.confirmations ?? rpc.network.confirmations
       const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
+      const build = (
+        payer: SolanaAddress,
+        lifetime: Pick<SolanaRpc.SolanaLatestBlockhash, "blockhash" | "lastValidBlockHeight">,
+        instructions: ReadonlyArray<SolanaInstruction>,
+        budget: SolanaComputeBudget
+      ) =>
+        Effect.flatMap(
+          computeBudget(budget.computeUnitLimit, budget.fees.computeUnitPrice),
+          (prefix) => compile(payer, lifetime, [...prefix, ...instructions])
+        )
+      // the compute budget of `instructions` paid by `payer`: only the missing values are read from the node
+      const budgetOf = Effect.fnUntraced(function*(
+        payer: SolanaAddress,
+        instructions: ReadonlyArray<SolanaInstruction>,
+        given: { readonly [K in keyof SolanaComputeBudget]?: SolanaComputeBudget[K] | undefined }
+      ) {
+        const writable = Arr.dedupe([
+          payer,
+          ...instructions.flatMap(({ accounts = [] }) =>
+            accounts.filter((account) => account.writable === true).map((account) => account.address)
+          )
+        ])
+        const fees = given.fees ?? (options.fees ?? defaultFees)({
+          prioritizationFees: yield* rpc.getRecentPrioritizationFees({
+            addresses: writable.slice(0, MAX_FEE_ADDRESSES)
+          })
+        })
+        if (given.computeUnitLimit !== undefined) return { fees, computeUnitLimit: given.computeUnitLimit }
+        const simulation = yield* rpc.simulateTransaction({
+          transaction: toWire(
+            yield* build(payer, SIMULATION_LIFETIME, instructions, { fees, computeUnitLimit: MAX_COMPUTE_UNITS })
+          ),
+          commitment: "confirmed",
+          sigVerify: false,
+          replaceRecentBlockhash: true
+        })
+        if (simulation.err !== null) {
+          return yield* new SolanaSimulationError({
+            reason: new SimulationFailed({ error: simulation.err, logs: simulation.logs ?? [] }),
+            cause: new Error(`simulateTransaction answered ${JSON.stringify(simulation.err)}`)
+          })
+        }
+        const units = Number(simulation.unitsConsumed ?? MAX_COMPUTE_UNITS)
+        return {
+          fees,
+          computeUnitLimit: Math.min(MAX_COMPUTE_UNITS, Math.ceil(units * (options.computeUnitMultiplier ?? 1.2)))
+        }
+      })
+      const estimateFees = Effect.fn("SolanaRelayer.estimateFees")(
+        function*({ instructions, ...payer }: Parameters<SolanaRelayer["Service"]["estimateFees"]>[0]) {
+          const budget = yield* budgetOf("signer" in payer ? payer.signer.address : payer.address, instructions, {})
+          // checks the values of a fee strategy as `sign` would
+          yield* computeBudget(budget.computeUnitLimit, budget.fees.computeUnitPrice)
+          return budget
+        }
+      )
       const sign = Effect.fn("SolanaRelayer.sign")(
         function*(
           { cosigners = [], instructions, signer, ...given }: Parameters<SolanaRelayer["Service"]["sign"]>[0]
         ) {
-          const writable = Arr.dedupe([
-            signer.address,
-            ...instructions.flatMap(({ accounts = [] }) =>
-              accounts.filter((account) => account.writable === true).map((account) => account.address)
-            )
-          ])
-          const { fees, lifetime } = yield* Effect.all({
+          const { budget, lifetime } = yield* Effect.all({
             lifetime: given.blockhash === undefined
               ? rpc.getLatestBlockhash({ commitment: "confirmed" })
               : Effect.succeed(given.blockhash),
-            fees: given.fees === undefined
-              ? Effect.map(
-                rpc.getRecentPrioritizationFees({ addresses: writable.slice(0, MAX_FEE_ADDRESSES) }),
-                (prioritizationFees) => (options.fees ?? defaultFees)({ prioritizationFees })
-              )
-              : Effect.succeed(given.fees)
+            budget: budgetOf(signer.address, instructions, given)
           }, { concurrency: "unbounded" })
-          const build = (limit: number) =>
-            Effect.flatMap(
-              computeBudget(limit, fees.computeUnitPrice),
-              (budget) => compile(signer.address, lifetime, [...budget, ...instructions])
-            )
-          const estimate = Effect.gen(function*() {
-            const simulation = yield* rpc.simulateTransaction({
-              transaction: toWire(yield* build(MAX_COMPUTE_UNITS)),
-              commitment: "confirmed",
-              sigVerify: false,
-              replaceRecentBlockhash: true
-            })
-            if (simulation.err !== null) {
-              return yield* new SolanaSimulationError({
-                reason: new SimulationFailed({ error: simulation.err, logs: simulation.logs ?? [] }),
-                cause: new Error(`simulateTransaction answered ${JSON.stringify(simulation.err)}`)
-              })
-            }
-            const units = Number(simulation.unitsConsumed ?? MAX_COMPUTE_UNITS)
-            return Math.min(MAX_COMPUTE_UNITS, Math.ceil(units * (options.computeUnitMultiplier ?? 1.2)))
-          })
-          const compiled = yield* build(given.computeUnitLimit ?? (yield* estimate))
+          const compiled = yield* build(signer.address, lifetime, instructions, budget)
           const message = Uint8Array.from(compiled.messageBytes)
           const required = Object.keys(compiled.signatures)
           const signatures = yield* Effect.forEach(required, (account) => {
@@ -518,10 +596,16 @@ export const layer = (options: {
             sigVerify: true
           })
           if (err === null) return yield* cause
-          if (err === "AlreadyProcessed") {
-            return SolanaTransactionHash.make(
-              getSignatureFromTransaction(getTransactionDecoder().decode(getBase64Encoder().encode(signed)))
-            )
+          const hash = SolanaTransactionHash.make(
+            getSignatureFromTransaction(getTransactionDecoder().decode(getBase64Encoder().encode(signed)))
+          )
+          if (err === "AlreadyProcessed") return hash
+          if (err === "BlockhashNotFound") {
+            // the blockhash is checked before the status cache (`check_transactions` in
+            // https://github.com/anza-xyz/agave/blob/v3.1.10/runtime/src/bank/check_transactions.rs): a transaction
+            // that landed answers `BlockhashNotFound` once its blockhash has expired, and only its status tells
+            const { value } = yield* rpc.getSignatureStatuses({ signatures: [hash], searchTransactionHistory: true })
+            if ((value[0] ?? null) !== null) return hash
           }
           const reason = err === "BlockhashNotFound"
             ? new BlockhashNotFound()
@@ -569,6 +653,7 @@ export const layer = (options: {
         }
       )
       return SolanaRelayer.of({
+        estimateFees,
         sign: (options) => sign(options).pipe(recordSign),
         broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,

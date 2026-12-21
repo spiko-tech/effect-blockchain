@@ -189,6 +189,27 @@ describe.skipIf(url === "")("SolanaRelayer on solana-test-validator", { timeout:
       expect((yield* rpc.getBalance({ address: other.address })).value).toBe(SOL / BigInt(20))
     }).pipe(Effect.provide(layer)))
 
+  it.live("estimates the fees from an address, signs with them and a blockhash, and broadcasts twice", () =>
+    Effect.gen(function*() {
+      const relayer = yield* SolanaRelayer.SolanaRelayer
+      const rpc = yield* SolanaRpc.SolanaRpc
+      const payer = yield* funded
+      const instructions = [transfer(payer.address, (yield* generate).address, SOL / BigInt(10))] as const
+      // no signature and no blockhash: the validator simulates with its own
+      const budget = yield* relayer.estimateFees({ address: payer.address, instructions })
+      expect(budget.computeUnitLimit > 0 && budget.computeUnitLimit < 10_000).toBe(true)
+      expect(budget.fees.computeUnitPrice >= BigInt(1)).toBe(true)
+      expect(budget).toStrictEqual(yield* relayer.estimateFees({ signer: payer, instructions }))
+      const blockhash = yield* rpc.getLatestBlockhash({ commitment: "confirmed" })
+      const sent = yield* relayer.sign({ signer: payer, instructions, ...budget, blockhash })
+      expect(sent.lastValidBlockHeight).toBe(blockhash.lastValidBlockHeight)
+      // the second copy reaches a validator that has the first in its queue or in a block
+      expect(yield* relayer.broadcast(sent)).toBe(sent.hash)
+      expect(yield* relayer.broadcast(sent)).toBe(sent.hash)
+      // the estimated limit was enough: a transaction out of compute units would be `Failed`
+      expect(yield* relayer.awaitConfirmation({ ...sent, poll })).toMatchObject({ _tag: "Confirmed" })
+    }).pipe(Effect.provide(layer)))
+
   it.live("reads the status of a transaction the validator knows, with and without its history", () =>
     Effect.gen(function*() {
       const relayer = yield* SolanaRelayer.SolanaRelayer
@@ -225,6 +246,10 @@ describe.skipIf(url === "")("SolanaRelayer on solana-test-validator", { timeout:
       const error = { InstructionError: [2, { Custom: 1 }] }
       const estimated = yield* Effect.flip(relayer.sign({ signer: payer, instructions }))
       expect(estimated).toMatchObject({ _tag: "SolanaSimulationError", reason: { _tag: "SimulationFailed", error } })
+      expect(yield* Effect.flip(relayer.estimateFees({ address: payer.address, instructions }))).toMatchObject({
+        _tag: "SolanaSimulationError",
+        reason: { _tag: "SimulationFailed", error }
+      })
       const sent = yield* relayer.sign({
         signer: payer,
         instructions,
