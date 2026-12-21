@@ -49,8 +49,8 @@
   },
   "devDependencies": {
     "@effect-blockchain/workflow": "workspace:*",
-    "@effect/vitest": "4.2.0",
-    "effect": "4.2.0",
+    "@effect/vitest": "4.2.1",
+    "effect": "4.2.1",
     "starknet": "^10.8.0"
   },
   "peerDependencies": {
