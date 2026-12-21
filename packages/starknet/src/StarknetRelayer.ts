@@ -140,7 +140,10 @@ export interface StarknetSignedTransaction {
 }
 
 /**
- * The nonce is not the account's next one: it is already used, or too far ahead of it (`INVALID_TRANSACTION_NONCE`).
+ * The node refuses the nonce (`INVALID_TRANSACTION_NONCE`): it is already used, or too far ahead of the account's next
+ * one. A node in front of the Starknet sequencer also answers this, where the spec has
+ * {@link ReplacementUnderpriced}, when its mempool holds another transaction at this nonce that this one does not
+ * replace.
  *
  * @since 0.2.0
  * @category reasons
@@ -173,8 +176,14 @@ export class InsufficientResources extends Schema.TaggedError<InsufficientResour
 export class ValidationFailure extends Schema.TaggedError<ValidationFailure>()("ValidationFailure", {}) {}
 
 /**
- * The node's mempool holds another transaction at this nonce and the tip does not exceed its tip enough to replace it
- * (`REPLACEMENT_TRANSACTION_UNDERPRICED`).
+ * The node's mempool holds another transaction at this nonce, which this one does not pay enough to replace
+ * (`REPLACEMENT_TRANSACTION_UNDERPRICED`). The Starknet sequencer replaces a transaction of its mempool when both the
+ * `tip` and the `maxPricePerUnit` of `l2Gas` are at least 10% above its own, each rounded up: a `tip` of 0 needs no
+ * raise, and the other resource bounds do not count
+ * ([`should_replace_tx`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_mempool/src/mempool.rs#L808-L837),
+ * Starknet 0.14.4). That sequencer reports a refused replacement as {@link InvalidNonce}
+ * ([`mempool_client_err_to_deprecated_gw_err`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_gateway/src/errors.rs#L241-L243)),
+ * and so does starknet-devnet 0.7.1, which has no mempool and refuses every second transaction at a nonce.
  *
  * @since 0.2.0
  * @category reasons
@@ -247,7 +256,8 @@ export class StarknetRelayer extends Context.Service<StarknetRelayer, {
   /**
    * Signs an `INVOKE` running `calls` in order from the account at `signer.address`, without sending it. A missing
    * `nonce` is the account's nonce at the pre-confirmed block, and missing `fees` come from the layer's fee strategy
-   * over `starknet_estimateFee`: calls that revert fail with a {@link StarknetSimulationError}.
+   * over `starknet_estimateFee`: calls that revert fail with a {@link StarknetSimulationError}. With a `nonce` and
+   * the `fees` of `estimateFees`, it sends no request.
    */
   readonly sign: (options: {
     readonly signer: StarknetSigner
@@ -305,8 +315,31 @@ export class StarknetRelayer extends Context.Service<StarknetRelayer, {
     StarknetRpc.StarknetRpcError | StarknetSignerError | StarknetSimulationError
   >
   /**
+   * The nonce of the next transaction of the account at `address`, at the pre-confirmed block: the one `sign` uses
+   * for a missing `nonce`, and the lowest one the sequencer accepts. It counts the transactions of the block being
+   * built, not the ones still waiting in the mempool. An address without a contract has the nonce 0, the one of its
+   * `DEPLOY_ACCOUNT`.
+   *
+   * @since 0.12.0
+   */
+  readonly fetchNonce: (options: {
+    readonly address: StarknetAddress
+  }) => Effect.Effect<bigint, StarknetRpc.StarknetRpcError>
+  /**
+   * The nonce of the next transaction of the account at `address`, at the end of the last confirmed block `block`:
+   * the head minus the layer's `confirmations`, as for the `Confirmed` status. A transaction of the account at a
+   * lower nonce is in `block` or below it. An address without a contract at `block` has the nonce 0.
+   *
+   * @since 0.12.0
+   */
+  readonly fetchConfirmedNonce: (options: {
+    readonly address: StarknetAddress
+  }) => Effect.Effect<{ readonly nonce: bigint; readonly block: bigint }, StarknetRpc.StarknetRpcError>
+  /**
    * Sends a signed transaction and returns its hash. Sending the same transaction again is safe: a node answering
-   * `DUPLICATE_TX`, or that the nonce is invalid while it knows this hash, is a success.
+   * `DUPLICATE_TX`, or that the nonce is invalid while it knows this hash, is a success. A transaction signed at the
+   * nonce of another one that waits in the mempool replaces it under the rule of {@link ReplacementUnderpriced}, and
+   * fails with an {@link InvalidNonce} or a `ReplacementUnderpriced` otherwise.
    */
   readonly broadcast: (options: {
     readonly signed: StarknetTransaction
@@ -382,8 +415,11 @@ const executeCalldata = (calls: ReadonlyArray<StarknetCall>): ReadonlyArray<stri
   ])
 ]
 
+// `CONTRACT_NOT_FOUND` of `starknet_getNonce` in the Starknet JSON-RPC spec v0.10 (starknet_api_openrpc.json)
+const CONTRACT_NOT_FOUND = 20
+
 // error codes of `starknet_addInvokeTransaction` and `starknet_addDeployAccountTransaction` in the Starknet JSON-RPC
-// spec v0.9 (starknet_write_api.json)
+// spec v0.10 (starknet_write_api.json)
 const INVALID_TRANSACTION_NONCE = 52
 const DUPLICATE_TX = 59
 const refusals: ReadonlyMap<number | undefined, () => StarknetBroadcastReason> = new Map<
@@ -497,6 +533,25 @@ export const layer = (options: {
         }
         return draft
       })
+      // an account that is not deployed yet has sent nothing
+      const nonceAt = (address: StarknetAddress, block: StarknetRpc.StarknetBlockId) =>
+        rpc.getNonce({ address, ...block }).pipe(
+          Effect.catchIf(
+            (error) => codesOf(error).includes(CONTRACT_NOT_FOUND),
+            () => Effect.succeed(BigInt(0))
+          )
+        )
+      const fetchNonce = Effect.fn("StarknetRelayer.fetchNonce")(
+        function*({ address }: { readonly address: StarknetAddress }) {
+          return yield* nonceAt(address, { blockTag: "pre_confirmed" })
+        }
+      )
+      const fetchConfirmedNonce = Effect.fn("StarknetRelayer.fetchConfirmedNonce")(
+        function*({ address }: { readonly address: StarknetAddress }) {
+          const block = Confirmations.lastConfirmedBlock(yield* rpc.blockNumber, confirmations)
+          return { nonce: yield* nonceAt(address, { blockNumber: block }), block }
+        }
+      )
       const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("StarknetRelayer.sign")(
@@ -564,6 +619,8 @@ export const layer = (options: {
         signDeployAccount: (options) => signDeployAccount(options).pipe(recordSign),
         estimateFees,
         estimateDeployAccountFees,
+        fetchNonce,
+        fetchConfirmedNonce,
         broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ hash, poll }) =>

@@ -504,13 +504,27 @@ describe("StarknetRpc", () => {
     }))
   })
 
-  it.effect("getNonce reads the nonce at a block tag", () => {
-    let params: Schema.Json = null
-    const { run } = setup({ a: { starknet_getNonce: (p) => (params = p, { result: "0x1f" }) } })
-    return run((rpc) => rpc.getNonce({ address: TOKEN, blockTag: "pre_confirmed" })).pipe(Effect.map((nonce) => {
-      expect(nonce).toBe(BigInt(31))
-      expect(params).toStrictEqual({ block_id: "pre_confirmed", contract_address: TOKEN })
-    }))
+  it.effect("getNonce reads the nonce at a block tag, hash or number", () => {
+    const params: Array<Schema.Json> = []
+    const { run } = setup({
+      a: { starknet_blockNumber: head(12), starknet_getNonce: (p) => (params.push(p), { result: "0x1f" }) }
+    })
+    return run((rpc) =>
+      Effect.gen(function*() {
+        expect(yield* rpc.getNonce({ address: TOKEN, blockTag: "pre_confirmed" })).toBe(BigInt(31))
+        expect(yield* rpc.getNonce({ address: TOKEN, blockHash: "0xab" })).toBe(BigInt(31))
+        expect(yield* rpc.getNonce({ address: TOKEN, blockNumber: BigInt(12) })).toBe(BigInt(31))
+        expect(params).toStrictEqual([
+          { block_id: "pre_confirmed", contract_address: TOKEN },
+          { block_id: { block_hash: "0xab" }, contract_address: TOKEN },
+          { block_id: { block_number: 12 }, contract_address: TOKEN }
+        ])
+        // a block number is only asked to an endpoint whose head has reached it
+        const lagging = yield* Effect.flip(rpc.getNonce({ address: TOKEN, blockNumber: BigInt(13) }))
+        expect(lagging).toMatchObject({ reason: { _tag: "Lagging" }, method: "starknet_getNonce" })
+        expect(params).toHaveLength(3)
+      })
+    )
   })
 
   it.effect("getClassHashAt reads the class hash at a block tag, and an address without a contract is Rejected", () => {

@@ -403,16 +403,15 @@ export class StarknetRpc extends Context.Service<StarknetRpc, {
     options: { readonly transactionHash: StarknetTransactionHash }
   ) => Effect.Effect<StarknetTransactionStatusResult | null, StarknetRpcError>
   /**
-   * `starknet_getNonce`: the nonce of the next transaction of the account at `address`. `pre_confirmed` counts the
-   * transactions of the block being built, not the ones still waiting in the mempool. An address without a contract
-   * is `Rejected` with the code 20 (`CONTRACT_NOT_FOUND`).
+   * `starknet_getNonce`: the nonce of the next transaction of the account at `address`, at the end of a block.
+   * `pre_confirmed` counts the transactions of the block being built, not the ones still waiting in the mempool. An
+   * address without a contract at that block is `Rejected` with the code 20 (`CONTRACT_NOT_FOUND`).
    *
    * @since 0.2.0
    */
-  readonly getNonce: (options: {
-    readonly address: StarknetAddress
-    readonly blockTag: StarknetBlockTag
-  }) => Effect.Effect<bigint, StarknetRpcError>
+  readonly getNonce: (
+    options: { readonly address: StarknetAddress } & StarknetBlockId
+  ) => Effect.Effect<bigint, StarknetRpcError>
   /**
    * `starknet_getClassHashAt`: the hash of the class of the contract at `address`, as a 64-digit felt. An address
    * without a contract is `Rejected` with the code 20 (`CONTRACT_NOT_FOUND`), as in `getNonce`.
@@ -840,8 +839,8 @@ export const layer = (options: {
                 errors.every((each) => JsonRpc.isTransient(each.reason))
             }, () => Effect.succeed(null))
           ),
-        getNonce: ({ address, blockTag }) =>
-          rpc.request(RpcMethods.getNonce, { block_id: blockTag, contract_address: address }),
+        getNonce: (options) =>
+          atBlock(RpcMethods.getNonce, { block_id: blockIdOf(options), contract_address: options.address }, options),
         getClassHashAt: ({ address, blockTag }) =>
           rpc.request(RpcMethods.getClassHashAt, { block_id: blockTag, contract_address: address }),
         estimateFee: ({ blockTag, skipValidate, transactions }) =>

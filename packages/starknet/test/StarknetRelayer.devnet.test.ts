@@ -87,6 +87,48 @@ describe.skipIf(url === "")("StarknetRelayer on starknet-devnet", { concurrent: 
       )
       // the transaction is in a block: its second copy is a success
       expect(yield* relayer.broadcast({ signed })).toBe(hash)
+      // the nonce at each block around the transfer
+      expect(yield* rpc.getNonce({ address: ADDRESS, ...block })).toBe(next + BigInt(1))
+      expect(yield* rpc.getNonce({ address: ADDRESS, blockHash: receipt.blockHash })).toBe(next + BigInt(1))
+      expect(yield* rpc.getNonce({ address: ADDRESS, blockNumber: receipt.blockNumber - BigInt(1) })).toBe(next)
+      expect(yield* relayer.fetchNonce({ address: ADDRESS })).toBe(next + BigInt(1))
+      const confirmed = yield* relayer.fetchConfirmedNonce({ address: ADDRESS })
+      expect(confirmed.nonce).toBe(next + BigInt(1))
+      expect(confirmed.block >= receipt.blockNumber).toBe(true)
+    }).pipe(Effect.provide(layer)))
+
+  it.live("signs the prepared fees at a given nonce, and refuses a second transaction at that nonce", () =>
+    Effect.gen(function*() {
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      const signer = yield* StarknetSigner.fromPrivateKey({ address: ADDRESS, key: Redacted.make(KEY) })
+      const calls = [transfer(TO, BigInt(1))] as const
+      // prepare, take the nonce, then sign: the workflow's order
+      const fees = yield* relayer.estimateFees({ address: ADDRESS, calls })
+      const nonce = yield* relayer.fetchNonce({ address: ADDRESS })
+      const first = yield* relayer.sign({ signer, calls, nonce, fees })
+      expect(first.signed).toMatchObject({ nonce, resourceBounds: fees.resourceBounds, tip: fees.tip })
+      // twice the tip and the L2 gas price: enough for the sequencer's mempool to replace the first one
+      const { l2Gas } = fees.resourceBounds
+      const raised = {
+        resourceBounds: {
+          ...fees.resourceBounds,
+          l2Gas: { ...l2Gas, maxPricePerUnit: l2Gas.maxPricePerUnit * BigInt(2) }
+        },
+        tip: fees.tip * BigInt(2) + BigInt(1)
+      }
+      const replacement = yield* relayer.sign({ signer, calls, nonce, fees: raised })
+      expect(replacement.hash).not.toBe(first.hash)
+      expect(yield* relayer.broadcast(first)).toBe(first.hash)
+      // devnet has no mempool: the first one is executed at once, and its nonce is used
+      expect(yield* Effect.flip(relayer.broadcast(replacement))).toMatchObject({
+        _tag: "StarknetBroadcastError",
+        reason: { _tag: "InvalidNonce" },
+        cause: { code: 52 }
+      })
+      expect(yield* relayer.broadcast(first)).toBe(first.hash)
+      expect(yield* relayer.awaitConfirmation({ hash: first.hash, poll })).toMatchObject({ _tag: "Confirmed" })
+      expect(yield* relayer.fetchTransactionStatus({ hash: replacement.hash })).toStrictEqual({ _tag: "NotFound" })
+      expect(yield* relayer.fetchConfirmedNonce({ address: ADDRESS })).toMatchObject({ nonce: nonce + BigInt(1) })
     }).pipe(Effect.provide(layer)))
 
   it.live("reports a reverted call as Failed", () =>
@@ -162,6 +204,9 @@ describe.skipIf(url === "")("StarknetRelayer on starknet-devnet", { concurrent: 
         reason: { _tag: "Rejected" },
         code: 20
       })
+      // an address without a contract has sent nothing
+      expect(yield* relayer.fetchNonce({ address })).toBe(BigInt(0))
+      expect((yield* relayer.fetchConfirmedNonce({ address })).nonce).toBe(BigInt(0))
       const fees = yield* relayer.estimateDeployAccountFees({ signer, ...account })
       const deployment = yield* relayer.signDeployAccount({ signer, ...account })
       expect(deployment.nonce).toBe(BigInt(0))
