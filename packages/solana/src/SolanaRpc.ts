@@ -38,6 +38,7 @@ import {
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE
 } from "@solana/kit"
 import type * as Arr from "effect/Array"
+import * as BigInt_ from "effect/BigInt"
 import * as Config from "effect/Config"
 import * as Context from "effect/Context"
 import type * as Duration from "effect/Duration"
@@ -437,6 +438,31 @@ export interface SolanaSignatureStatus {
 export interface SolanaSignatureStatuses {
   readonly slot: bigint
   readonly value: ReadonlyArray<SolanaSignatureStatus | null>
+}
+
+/**
+ * What one endpoint knows of a signature at the context `slot`. `value` is its status, `null` when the endpoint does
+ * not know it. `lowestSlot` is then the highest of `getFirstAvailableBlock` and `minimumLedgerSlot`, both read after
+ * the status: the endpoint's own ledger held every slot from `lowestSlot` to `slot` when it answered `null`. It is
+ * `undefined` with a status.
+ *
+ * `finalizedSlot` is the endpoint's finalized slot, read before the status. `slot` is the slot of a processed bank,
+ * which can sit on a fork that is later dropped: only `finalizedSlot` proves which blocks the endpoint had searched
+ * on the chain that stays.
+ *
+ * Agave searches a signature from its first available block on (`get_transaction_status_with_counter` in
+ * https://github.com/anza-xyz/agave/blob/v3.1.10/ledger/src/blockstore.rs). `getFirstAvailableBlock` alone can be
+ * the first block of a long-term storage, whose failed lookup reads as an unknown signature (`get_signature_statuses`
+ * in https://github.com/anza-xyz/agave/blob/v3.1.10/rpc/src/rpc.rs), so `minimumLedgerSlot` bounds it to the ledger.
+ *
+ * @since 0.14.0
+ * @category models
+ */
+export interface SolanaRetainedSignatureStatus {
+  readonly slot: bigint
+  readonly finalizedSlot: bigint
+  readonly value: SolanaSignatureStatus | null
+  readonly lowestSlot: bigint | undefined
 }
 
 /**
@@ -866,6 +892,17 @@ export class SolanaRpc extends Context.Service<SolanaRpc, {
     readonly signatures: ReadonlyArray<SolanaTransactionHash>
     readonly searchTransactionHistory?: boolean | undefined
   }) => Effect.Effect<SolanaSignatureStatuses, SolanaRpcError>
+  /**
+   * The status of `signature` over the transaction history and, when it is unknown, the lowest slot the answering
+   * endpoint searched from, all read on one endpoint: `getSlot` at the finalized commitment, `getSignatureStatuses`,
+   * then `getFirstAvailableBlock` and `minimumLedgerSlot`. An endpoint failing one of them is left for the next one. See
+   * {@link SolanaRetainedSignatureStatus}.
+   *
+   * @since 0.14.0
+   */
+  readonly getRetainedSignatureStatus: (options: {
+    readonly signature: SolanaTransactionHash
+  }) => Effect.Effect<SolanaRetainedSignatureStatus, SolanaRpcError>
   /**
    * `getAccountInfo`: the account at `address` with its data in `encoding`. `minContextSlot` works as in
    * {@link SolanaSignaturesQuery}.
@@ -1348,6 +1385,27 @@ export const layer = (options: {
           rpc.request(RpcMethods.getSignatureStatuses, [signatures, { searchTransactionHistory }]).pipe(
             Effect.map(({ context, value }) => ({ slot: context.slot, value }))
           ),
+        getRetainedSignatureStatus: ({ signature }) =>
+          rpc.withFallback(Effect.fnUntraced(function*(endpoint) {
+            // read before the status: the finalized slot only rises, so the status covers every block up to it
+            const finalizedSlot = yield* rpc.call(endpoint, RpcMethods.getSlot, [{ commitment: "finalized" }])
+            const { context, value } = yield* rpc.call(endpoint, RpcMethods.getSignatureStatuses, [[signature], {
+              searchTransactionHistory: true
+            }])
+            const status = value[0] ?? null
+            if (status !== null) return { slot: context.slot, finalizedSlot, value: status, lowestSlot: undefined }
+            // read after the status: both slots only rise, so the ledger held them when the status was answered
+            const [firstAvailableBlock, minimumLedgerSlot] = yield* Effect.all([
+              rpc.call(endpoint, RpcMethods.getFirstAvailableBlock, []),
+              rpc.call(endpoint, RpcMethods.minimumLedgerSlot, [])
+            ], { concurrency: "unbounded" })
+            return {
+              slot: context.slot,
+              finalizedSlot,
+              value: null,
+              lowestSlot: BigInt_.max(firstAvailableBlock, minimumLedgerSlot)
+            }
+          })),
         getAccountInfo,
         getBalance: ({ address }) =>
           rpc.request(RpcMethods.getBalance, [address, { commitment: "finalized" }]).pipe(

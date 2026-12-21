@@ -29,6 +29,7 @@ const WIRE = SolanaWireTransaction.make("AQ==")
 const unused = {
   request: () => Effect.die("unused"),
   getFirstAvailableBlock: Effect.die("unused"),
+  getRetainedSignatureStatus: () => Effect.die("unused"),
   minimumLedgerSlot: Effect.die("unused"),
   getHighestSnapshotSlot: Effect.die("unused"),
   getMaxRetransmitSlot: Effect.die("unused"),
@@ -219,6 +220,8 @@ describe("SolanaRelayer sign and broadcast", () => {
         const sent = yield* relayer.sign({ signer, instructions: [transfer(signer.address, TO)] })
         const { blockhash, instructions, messageBytes, signatures } = decode(sent.signed)
         expect(sent.lastValidBlockHeight).toBe(BigInt(900))
+        // the slot the blockhash was read at
+        expect(sent.blockhashSlot).toBe(BigInt(7))
         expect(blockhash).toBe(BLOCKHASH)
         expect(instructions).toStrictEqual([
           { program: COMPUTE_BUDGET, data: [2, ...u32(1200)] },
@@ -263,6 +266,8 @@ describe("SolanaRelayer sign and broadcast", () => {
         })
         const { instructions } = decode(sent.signed)
         expect(sent.lastValidBlockHeight).toBe(BigInt(42))
+        // a blockhash given without its slot
+        expect(sent.blockhashSlot).toBeUndefined()
         expect(instructions[0]?.data).toStrictEqual([2, ...u32(5000)])
         expect(instructions[1]?.data).toStrictEqual([3, ...u64(BigInt(7))])
         expect(state.calls).toStrictEqual([])
