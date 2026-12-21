@@ -3,9 +3,14 @@
  * {@link EvmRpc.EvmRpc}. The relayer keeps no state and `broadcast` is idempotent, as described in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#stateless-relayer).
  *
- * Fees come from `eth_feeHistory` and cover execution only: a rollup charges its L1 data fee on top. To replace a
- * pending transaction, call `sign` with the same nonce and with both fees at least 10% higher, the smallest bump
- * nodes accept.
+ * Fees come from `eth_feeHistory` and cover execution only: a rollup charges its L1 data fee on top. `estimateFees`
+ * returns the `gas` and `fees` that `sign` takes, and `sign` given `nonce`, `gas` and `fees` sends no request.
+ *
+ * To replace a pending transaction, call `sign` with its `nonce` and `gas`, and with `maxFeePerGas` and
+ * `maxPriorityFeePerGas` each at least 10% above its own, rounded up, and at least 1 wei above: a node refuses less
+ * with `ReplacementUnderpriced` (geth's default `txpool.pricebump`, `core/txpool/legacypool/list.go`). Take the fees
+ * of a new `estimateFees` where they are higher. Either transaction can land until one is `Confirmed` or `Failed`, so
+ * keep following both hashes.
  *
  * | status | meaning | final |
  * |---|---|---|
@@ -226,7 +231,7 @@ export class EvmRelayer extends Context.Service<EvmRelayer, {
    * Signs an EIP-1559 call of `to` from `signer.address` without sending it. A missing `nonce` is the sender's pending
    * transaction count, a missing `gas` is `eth_estimateGas` times the layer's `gasMultiplier` (a call the node
    * refuses to estimate, as one that reverts, fails with an {@link EvmSimulationError}), and missing `fees` come from
-   * the layer's fee strategy.
+   * the layer's fee strategy. Given the three, it sends no request.
    */
   readonly sign: (options: {
     readonly signer: EvmSigner
@@ -237,6 +242,38 @@ export class EvmRelayer extends Context.Service<EvmRelayer, {
     readonly gas?: bigint | undefined
     readonly fees?: EvmFees | undefined
   }) => Effect.Effect<EvmSignedTransaction, EvmRpc.EvmRpcError | EvmSignerError | EvmSimulationError>
+  /**
+   * The `gas` and `fees` `sign` would use for the same call from `signer.address` or `address`: `eth_estimateGas`
+   * times the layer's `gasMultiplier`, and the layer's fee strategy. Pass them to `sign` to skip its own estimates. A
+   * call the node refuses to estimate, as one that reverts, fails with an {@link EvmSimulationError}.
+   *
+   * @since 0.14.0
+   */
+  readonly estimateFees: (
+    options: ({ readonly signer: EvmSigner } | { readonly address: EvmAddress }) & {
+      readonly to: EvmAddress
+      readonly data?: EvmHexData | undefined
+      readonly value?: bigint | undefined
+    }
+  ) => Effect.Effect<{ readonly gas: bigint; readonly fees: EvmFees }, EvmRpc.EvmRpcError | EvmSimulationError>
+  /**
+   * The nonce `sign` uses for `address` when none is given: its pending transaction count, which counts the
+   * transactions of the answering node's pool.
+   *
+   * @since 0.14.0
+   */
+  readonly fetchNonce: (options: { readonly address: EvmAddress }) => Effect.Effect<bigint, EvmRpc.EvmRpcError>
+  /**
+   * The transaction count of `address` at the end of the last confirmed block, with that `block`: every nonce below
+   * `nonce` is used by a transaction in a block that {@link fetchTransactionStatus} reports as `Confirmed` or
+   * `Failed`. A `block` older than the endpoint's state history, as with a large `confirmations`, needs an archive
+   * endpoint.
+   *
+   * @since 0.14.0
+   */
+  readonly fetchConfirmedNonce: (options: {
+    readonly address: EvmAddress
+  }) => Effect.Effect<{ readonly nonce: bigint; readonly block: bigint }, EvmRpc.EvmRpcError>
   /**
    * Sends a signed transaction with `eth_sendRawTransaction` and returns its hash. Sending the same bytes again is
    * safe: a node answering that it already has the transaction, or that the nonce is used while it knows this hash,
@@ -335,38 +372,52 @@ export const layer = (options: {
       const chainId = rpc.network.chainId
       const confirmations = options.confirmations ?? rpc.network.confirmations
       const gasPercent = BigInt(Math.round((options.gasMultiplier ?? 1.2) * 100))
-      const estimateFees = Effect.map(rpc.feeHistory(FEE_HISTORY), (history) =>
+      const strategyFees = Effect.map(rpc.feeHistory(FEE_HISTORY), (history) =>
         (options.fees ?? defaultFees)({
           baseFeePerGas: Arr.lastNonEmpty(history.baseFeePerGas),
           rewards: history.reward ?? []
         }))
+      const estimateGas = (call: EvmRpc.EvmCallRequest) =>
+        rpc.estimateGas(call).pipe(
+          Effect.map((estimate) => estimate * gasPercent / BigInt(100)),
+          Effect.catchIf(
+            (cause) => cause.reason._tag === "Rejected",
+            (cause) =>
+              Effect.fail(
+                new EvmSimulationError({ reason: new SimulationFailed({ error: messagesOf(cause.cause) }), cause })
+              )
+          )
+        )
+      const fetchNonce = ({ address }: { readonly address: EvmAddress }) =>
+        rpc.getTransactionCount({ address, blockTag: "pending" })
       const recordSign = Confirmations.recordOutcome(Confirmations.signsMetric, rpc.network.name)
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("EvmRelayer.sign")(
         function*({ signer, to, data, value, ...given }: Parameters<EvmRelayer["Service"]["sign"]>[0]) {
           const { fees, gas, nonce } = yield* Effect.all({
-            nonce: given.nonce === undefined
-              ? rpc.getTransactionCount({ address: signer.address, blockTag: "pending" })
-              : Effect.succeed(given.nonce),
+            nonce: given.nonce === undefined ? fetchNonce({ address: signer.address }) : Effect.succeed(given.nonce),
             gas: given.gas === undefined
-              ? rpc.estimateGas({ from: signer.address, to, value, data }).pipe(
-                Effect.map((estimate) => estimate * gasPercent / BigInt(100)),
-                Effect.catchIf(
-                  (cause) => cause.reason._tag === "Rejected",
-                  (cause) =>
-                    Effect.fail(
-                      new EvmSimulationError({
-                        reason: new SimulationFailed({ error: messagesOf(cause.cause) }),
-                        cause
-                      })
-                    )
-                )
-              )
+              ? estimateGas({ from: signer.address, to, value, data })
               : Effect.succeed(given.gas),
-            fees: given.fees === undefined ? estimateFees : Effect.succeed(given.fees)
+            fees: given.fees === undefined ? strategyFees : Effect.succeed(given.fees)
           }, { concurrency: "unbounded" })
           const signed = yield* signer.signTransaction({ chainId, nonce, to, value, data, gas, ...fees })
           return { hash: EvmTransactionHash.make(keccak256(signed)), signed, nonce }
+        }
+      )
+      const estimateFees = Effect.fn("EvmRelayer.estimateFees")(
+        function*({ to, data, value, ...sender }: Parameters<EvmRelayer["Service"]["estimateFees"]>[0]) {
+          const from = "signer" in sender ? sender.signer.address : sender.address
+          return yield* Effect.all({
+            gas: estimateGas({ from, to, value, data }),
+            fees: strategyFees
+          }, { concurrency: "unbounded" })
+        }
+      )
+      const fetchConfirmedNonce = Effect.fn("EvmRelayer.fetchConfirmedNonce")(
+        function*({ address }: { readonly address: EvmAddress }) {
+          const block = Confirmations.lastConfirmedBlock(yield* rpc.blockNumber, confirmations)
+          return { nonce: yield* rpc.getTransactionCount({ address, blockNumber: block }), block }
         }
       )
       const broadcast = Effect.fn("EvmRelayer.broadcast")(
@@ -402,6 +453,9 @@ export const layer = (options: {
       )
       return EvmRelayer.of({
         sign: (options) => sign(options).pipe(recordSign),
+        estimateFees,
+        fetchNonce: (options) => fetchNonce(options).pipe(Effect.withSpan("EvmRelayer.fetchNonce")),
+        fetchConfirmedNonce,
         broadcast: (options) => broadcast(options).pipe(recordBroadcast),
         fetchTransactionStatus,
         awaitConfirmation: ({ hash, poll }) =>

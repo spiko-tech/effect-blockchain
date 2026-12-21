@@ -48,7 +48,7 @@ const main = program.pipe(
 
 ## Sending a transaction
 
-`EvmRelayer` signs a transaction, broadcasts it and follows it until it is final. `EvmSigner.fromPrivateKey({ key })` builds a signer from a `Redacted` private key, and `EvmSigner.fromHashSigner` adapts a custody API that signs a hash.
+`EvmRelayer` signs a transaction, broadcasts it and follows it until it is final. `estimateFees` returns the gas and fees of a call before a nonce is taken, and `sign` given them and a nonce sends no request. `EvmSigner.fromPrivateKey({ key })` builds a signer from a `Redacted` private key, and `EvmSigner.fromHashSigner` adapts a custody API that signs a hash.
 `EvmSigner.layerConfig(service, options)` provides a signer to the application, under a `Context.Service` it declares per account, with its key read from `Config`.
 
 ```ts

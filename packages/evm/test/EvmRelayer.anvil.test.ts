@@ -89,6 +89,47 @@ describe.skipIf(url === "")("EvmRelayer on Anvil", { concurrent: false }, () => 
       expect(yield* relayer.broadcast({ signed })).toBe(hash)
     }).pipe(Effect.provide(layer)))
 
+  it.live("signs with the values of estimateFees and replaces with both fees 10% higher", () =>
+    Effect.gen(function*() {
+      const relayer = yield* EvmRelayer.EvmRelayer
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      const { address } = signer
+      yield* anvil("anvil_setCode", [REVERTING, "0x60006000fd"])
+      const reverted = yield* Effect.flip(relayer.estimateFees({ address, to: REVERTING }))
+      expect(reverted).toMatchObject({ _tag: "EvmSimulationError", reason: { _tag: "SimulationFailed" } })
+
+      const call = { to: TO, value: BigInt(1) }
+      const { fees, gas } = yield* relayer.estimateFees({ address, ...call })
+      // a value transfer costs 21000 gas, times the default multiplier of 1.2
+      expect(gas).toBe(BigInt(25200))
+      yield* anvil("evm_setAutomine", [false])
+      const nonce = yield* relayer.fetchNonce({ address })
+      const before = yield* relayer.fetchConfirmedNonce({ address })
+      expect(before.nonce).toBe(nonce)
+      const first = yield* relayer.sign({ signer, ...call, nonce, gas, fees })
+      yield* relayer.broadcast({ signed: first.signed })
+      // the pool counts for the pending nonce only
+      expect(yield* relayer.fetchNonce({ address })).toBe(nonce + BigInt(1))
+      expect(yield* relayer.fetchConfirmedNonce({ address })).toStrictEqual(before)
+
+      const bump = (fee: bigint) => (fee * BigInt(110) + BigInt(99)) / BigInt(100)
+      const replacement = yield* relayer.sign({
+        signer,
+        ...call,
+        nonce,
+        gas,
+        fees: { maxFeePerGas: bump(fees.maxFeePerGas), maxPriorityFeePerGas: bump(fees.maxPriorityFeePerGas) }
+      })
+      yield* relayer.broadcast({ signed: replacement.signed })
+      yield* anvil("evm_mine", [])
+      const status = yield* relayer.awaitConfirmation({ hash: replacement.hash, poll })
+      expect(yield* relayer.fetchTransactionStatus({ hash: first.hash })).toStrictEqual({ _tag: "NotFound" })
+      // Anvil confirms at the head: the nonce is used at the block of the replacement
+      const after = yield* relayer.fetchConfirmedNonce({ address })
+      expect(after.nonce).toBe(nonce + BigInt(1))
+      expect(status).toStrictEqual({ _tag: "Confirmed", block: after.block })
+    }).pipe(Effect.ensuring(anvil("evm_setAutomine", [true])), Effect.provide(layer)))
+
   it.live("reports a reverted call as Failed", () =>
     Effect.gen(function*() {
       const relayer = yield* EvmRelayer.EvmRelayer
