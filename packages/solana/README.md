@@ -48,7 +48,7 @@ const main = program.pipe(
 
 ## Sending a transaction
 
-`SolanaRelayer` signs a transaction, broadcasts it and follows it until it is final. `SolanaSigner.fromPrivateKey({ key })` builds a signer from a `Redacted` base58 secret key, and `SolanaSigner.fromMessageSigner` adapts a custody API that signs the message bytes.
+`SolanaRelayer` signs a transaction, broadcasts it and follows it until it is final. `estimateFees` simulates the instructions from the fee payer's address, without a signature, and returns the compute unit limit and price that `sign` then takes instead of estimating them. `SolanaSigner.fromPrivateKey({ key })` builds a signer from a `Redacted` base58 secret key, and `SolanaSigner.fromMessageSigner` adapts a custody API that signs the message bytes.
 `SolanaSigner.layerConfig(service, options)` provides a signer to the application, under a `Context.Service` it declares per account, with its key read from `Config`.
 
 ```ts
