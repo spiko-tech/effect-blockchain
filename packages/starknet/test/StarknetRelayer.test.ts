@@ -232,6 +232,8 @@ const sender = (
     readonly add?: Effect.Effect<StarknetTransactionHash, StarknetRpc.StarknetRpcError> | undefined
     readonly known?: boolean | undefined
     readonly estimate?: StarknetRpc.StarknetRpcError | undefined
+    readonly head?: number | undefined
+    readonly nonce?: StarknetRpc.StarknetRpcError | undefined
   } = {},
   options?: Parameters<typeof StarknetRelayer.layer>[0]
 ) => {
@@ -251,12 +253,16 @@ const sender = (
       network: StarknetNetwork.make("StarknetSepolia"),
       ...unused,
       chainId: Effect.die("unused"),
-      blockNumber: Effect.die("unused"),
+      blockNumber: node.head === undefined ? Effect.die("unused") : Effect.succeed(BigInt(node.head)),
       getBlockWithTxHashes: () => Effect.die("unused"),
       getEvents: () => Effect.die("unused"),
       call: () => Effect.die("unused"),
       getTransactionReceipt: () => Effect.die("unused"),
-      getNonce: (options) => Effect.sync(() => (seen.nonces.push(options), BigInt(7))),
+      getNonce: (options) =>
+        Effect.suspend(() => {
+          seen.nonces.push(options)
+          return node.nonce === undefined ? Effect.succeed(BigInt(7)) : Effect.fail(node.nonce)
+        }),
       getClassHashAt: () => Effect.die("unused"),
       estimateFee: (options) =>
         Effect.suspend(() => {
@@ -426,6 +432,71 @@ describe("StarknetRelayer sending", () => {
       expect(priced.signed.resourceBounds.l1Gas).toStrictEqual({ maxAmount: BigInt(3000), maxPricePerUnit: BigInt(1) })
       expect(priced.signed.tip).toBe(BigInt(4))
       expect(priced.hash).not.toBe(explicit.hash)
+    })
+  })
+
+  it.effect("sign with a nonce and the fees of estimateFees sends no request", () => {
+    const { run, seen } = sender()
+    const { signer } = hashSigner()
+    return run((relayer) =>
+      Effect.gen(function*() {
+        const fees = yield* relayer.estimateFees({ address: ADDRESS, calls, nonce: BigInt(3) })
+        const prepared = { nonces: [], estimates: [expect.anything()], added: [] }
+        expect(seen).toStrictEqual(prepared)
+        // every other method of the fake node dies
+        const { hash, nonce, signed } = yield* relayer.sign({ signer, calls, nonce: BigInt(3), fees })
+        expect(seen).toStrictEqual(prepared)
+        expect(nonce).toBe(BigInt(3))
+        expect(signed).toStrictEqual({ ...seen.estimates[0].transactions[0], ...FEES, signature: ["0xa", "0xb"] })
+        // signing the same attempt again gives the same transaction
+        expect((yield* relayer.sign({ signer, calls, nonce: BigInt(3), fees })).hash).toBe(hash)
+        expect(seen).toStrictEqual(prepared)
+      })
+    )
+  })
+
+  it.effect("fetchNonce reads the nonce at the pre-confirmed block", () => {
+    const { run, seen } = sender()
+    return run((relayer) => relayer.fetchNonce({ address: ADDRESS })).pipe(Effect.map((nonce) => {
+      expect(nonce).toBe(BigInt(7))
+      expect(seen.nonces).toStrictEqual([{ address: ADDRESS, blockTag: "pre_confirmed" }])
+    }))
+  })
+
+  it.effect("fetchConfirmedNonce reads the nonce at the head minus the layer's confirmations", () => {
+    // Starknet Sepolia confirms at the head
+    const atHead = sender({ head: 10 })
+    const behind = sender({ head: 10 }, { confirmations: 3 })
+    const early = sender({ head: 2 }, { confirmations: 3 })
+    const confirmedNonce = (relayer: StarknetRelayer.StarknetRelayer["Service"]) =>
+      relayer.fetchConfirmedNonce({ address: ADDRESS })
+    return Effect.gen(function*() {
+      expect(yield* atHead.run(confirmedNonce)).toStrictEqual({ nonce: BigInt(7), block: BigInt(10) })
+      expect(atHead.seen.nonces).toStrictEqual([{ address: ADDRESS, blockNumber: BigInt(10) }])
+      expect(yield* behind.run(confirmedNonce)).toStrictEqual({ nonce: BigInt(7), block: BigInt(7) })
+      expect(behind.seen.nonces).toStrictEqual([{ address: ADDRESS, blockNumber: BigInt(7) }])
+      expect(yield* early.run(confirmedNonce)).toStrictEqual({ nonce: BigInt(7), block: BigInt(0) })
+    })
+  })
+
+  it.effect("fetchNonce and fetchConfirmedNonce read 0 for an address without a contract", () => {
+    const unavailable = new JsonRpc.Unavailable({})
+    const missing = refused(20)
+    // the first endpoint is down and the second one has no contract at the address
+    const fallback = refused(20, new JsonRpc.Rejected(), new AggregateError([refused(undefined, unavailable), missing]))
+    const down = refused(undefined, unavailable)
+    return Effect.gen(function*() {
+      for (const nonce of [missing, fallback]) {
+        const { run } = sender({ head: 10, nonce })
+        expect(yield* run((relayer) => relayer.fetchNonce({ address: ADDRESS }))).toBe(BigInt(0))
+        expect(yield* run((relayer) => relayer.fetchConfirmedNonce({ address: ADDRESS }))).toStrictEqual({
+          nonce: BigInt(0),
+          block: BigInt(10)
+        })
+      }
+      const { run } = sender({ head: 10, nonce: down })
+      expect(yield* Effect.flip(run((relayer) => relayer.fetchNonce({ address: ADDRESS })))).toBe(down)
+      expect(yield* Effect.flip(run((relayer) => relayer.fetchConfirmedNonce({ address: ADDRESS })))).toBe(down)
     })
   })
 

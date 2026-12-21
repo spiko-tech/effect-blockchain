@@ -222,7 +222,7 @@ const DeployAccountTransaction = Schema.Struct({
 /** @internal */
 export const getNonce = JsonRpc.method({
   name: "starknet_getNonce",
-  params: Schema.Struct({ block_id: BlockTag, contract_address: StarknetAddress }),
+  params: Schema.Struct({ block_id: AnyBlockId, contract_address: StarknetAddress }),
   result: BigIntFromFelt
 })
 
