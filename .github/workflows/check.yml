@@ -221,12 +221,88 @@ jobs:
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - name: Start solana-test-validator
         run: |
-          solana-test-validator --reset --quiet --ledger "$RUNNER_TEMP/ledger" &
+          # 16 ticks make a slot of 100 milliseconds in place of 400: a story waits about 20 seconds for the 150 blocks
+          # of a blockhash. At that pace the default ledger of 10,000 shreds holds about 430 slots, so the limit is raised
+          solana-test-validator --reset --quiet --ledger "$RUNNER_TEMP/ledger" --ticks-per-slot 16 --limit-ledger-size 50000000 &
           timeout 60 bash -c 'until solana cluster-version --url http://127.0.0.1:8899; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts packages/solana/test/SolanaSubmission.validator.test.ts --no-file-parallelism
+        # the story files wait for the chain most of their time: they run next to each other and to the two suites
+        run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts packages/solana/test/SolanaSubmission.validator.test.ts packages/solana/test/SolanaSubmission.stories.test.ts packages/solana/test/SolanaSubmission.expiry.stories.test.ts packages/solana/test/SolanaSubmission.node.stories.test.ts
         env:
           SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
+
+  solana-alpenglow:
+    name: Solana test validator (Alpenglow)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Install the Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.5.2/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Start solana-test-validator
+        run: |
+          # Agave 4.5.2 runs the Alpenglow consensus, which finalizes a block in the slot that confirms it
+          solana-test-validator --reset --quiet --ledger "$RUNNER_TEMP/ledger" --ticks-per-slot 16 --limit-ledger-size 50000000 &
+          timeout 60 bash -c 'until solana cluster-version --url http://127.0.0.1:8899; do sleep 1; done'
+      - name: Test
+        run: pnpm vitest run packages/solana/test/SolanaSubmission.stories.test.ts packages/solana/test/SolanaSubmission.expiry.stories.test.ts packages/solana/test/SolanaSubmission.node.stories.test.ts
+        env:
+          SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
+
+  solana-rpc-node:
+    name: Solana RPC node
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
+      SOLANA_RPC_NODE_URL: http://127.0.0.1:18899
+      SOLANA_RPC_NODE_CONTAINER: rpc-node
+      # anzaxyz/agave:v3.1.14
+      AGAVE_IMAGE: anzaxyz/agave@sha256:79009453984ae55192f630622980de07fe4e444bc443cb4c7e29d6ac4fb1fdb8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Install the Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v3.1.10/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Start solana-test-validator
+        run: |
+          echo "SOLANA_RPC_NODE_SEED=$RUNNER_TEMP/seed.json" >> "$GITHUB_ENV"
+          docker pull --quiet "$AGAVE_IMAGE" &
+          pull=$!
+          # the second node finds the validator at its gossip port
+          solana-test-validator --reset --quiet --ledger "$RUNNER_TEMP/ledger" --ticks-per-slot 16 --limit-ledger-size 50000000 --gossip-port 8001 --bind-address 127.0.0.1 &
+          timeout 60 bash -c 'until solana cluster-version --url http://127.0.0.1:8899; do sleep 1; done'
+          wait "$pull"
+      - name: Land the seed transfer
+        run: pnpm vitest run packages/solana/test/SolanaSubmission.seed.test.ts
+      - name: Start a second node from a snapshot taken after the seed
+        run: |
+          seeded=$(solana slot --url http://127.0.0.1:8899 --commitment processed)
+          # the validator takes a full snapshot every 100 slots, and redirects to the last one
+          deadline=$((SECONDS + 120))
+          until slot=$(curl --silent --head http://127.0.0.1:8899/snapshot.tar.bz2 | sed -n 's/^location: \/snapshot-\([0-9]*\)-.*/\1/p'); [ -n "$slot" ] && [ "$slot" -gt "$seeded" ]; do
+            [ "$SECONDS" -lt "$deadline" ] || exit 1
+            sleep 1
+          done
+          mkdir "$RUNNER_TEMP/rpc-node"
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$RUNNER_TEMP/rpc-node:/data" --entrypoint solana-keygen "$AGAVE_IMAGE" new --no-passphrase --silent --outfile /data/id.json
+          # a node that does not vote: its ledger starts at the snapshot, and it keeps the history of what it replays.
+          # The validator uses io_uring, which the default seccomp profile of Docker refuses
+          docker run --detach --name "$SOLANA_RPC_NODE_CONTAINER" --network host --security-opt seccomp=unconfined --ulimit nofile=1000000:1000000 --ulimit memlock=-1:-1 --user "$(id -u):$(id -g)" --volume "$RUNNER_TEMP/rpc-node:/data" --entrypoint agave-validator "$AGAVE_IMAGE" --identity /data/id.json --ledger /data/ledger --no-voting --entrypoint 127.0.0.1:8001 --expected-genesis-hash "$(solana genesis-hash --url http://127.0.0.1:8899)" --rpc-port 18899 --full-rpc-api --rpc-bind-address 127.0.0.1 --bind-address 127.0.0.1 --gossip-port 18001 --dynamic-port-range 18010-18040 --allow-private-addr --no-poh-speed-test --no-os-network-limits-test --enable-rpc-transaction-history --log -
+          health='{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
+          timeout 180 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$health' $SOLANA_RPC_NODE_URL | grep --quiet '\"ok\"'; do sleep 1; done"
+      - name: Test
+        run: pnpm vitest run packages/solana/test/SolanaSubmission.rpcnode.stories.test.ts
+      - name: Print the log of the second node
+        if: failure()
+        run: docker logs --tail 200 "$SOLANA_RPC_NODE_CONTAINER"
 
   postgres:
     name: PostgreSQL

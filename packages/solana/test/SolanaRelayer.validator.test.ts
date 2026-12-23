@@ -3,7 +3,32 @@ import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import { funded, generate, layer, poll, SOL, transfer, url } from "./utils/validator.ts"
+
+// A relayer that reads the recent prioritization fees of each list of accounts once. Every transaction a validator
+// takes moves them, the ones of another test included: two estimates agree only when they price the same reading
+const layerOneFeeReading = Layer.unwrap(Effect.gen(function*() {
+  const rpc = yield* SolanaRpc.SolanaRpc
+  const readings = new Map<
+    string,
+    Effect.Effect<ReadonlyArray<SolanaRpc.SolanaPrioritizationFee>, SolanaRpc.SolanaRpcError>
+  >()
+  return SolanaRelayer.layer().pipe(
+    Layer.provide(Layer.succeed(
+      SolanaRpc.SolanaRpc,
+      SolanaRpc.SolanaRpc.of({
+        ...rpc,
+        getRecentPrioritizationFees: Effect.fnUntraced(function*(options) {
+          const key = options.addresses.join()
+          const reading = readings.get(key) ?? (yield* Effect.cached(rpc.getRecentPrioritizationFees(options)))
+          readings.set(key, reading)
+          return yield* reading
+        })
+      })
+    ))
+  )
+}))
 
 describe.skipIf(url === "")("SolanaRelayer on solana-test-validator", { timeout: 120_000 }, () => {
   it.live("reads the standard methods around a confirmed transfer", () =>
@@ -128,7 +153,7 @@ describe.skipIf(url === "")("SolanaRelayer on solana-test-validator", { timeout:
       expect(yield* relayer.broadcast(sent)).toBe(sent.hash)
       // the estimated limit was enough: a transaction out of compute units would be `Failed`
       expect(yield* relayer.awaitConfirmation({ ...sent, poll })).toMatchObject({ _tag: "Confirmed" })
-    }).pipe(Effect.provide(layer)))
+    }).pipe(Effect.provide(layerOneFeeReading), Effect.provide(layer)))
 
   it.live("reads the status of a transaction the validator knows, with and without its history", () =>
     Effect.gen(function*() {
