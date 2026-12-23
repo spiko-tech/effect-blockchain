@@ -75,9 +75,28 @@ jobs:
           anvil --silent &
           timeout 30 bash -c 'until cast block-number --rpc-url http://127.0.0.1:8545; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/evm/test/EvmRelayer.anvil.test.ts packages/evm/test/EvmSubmission.anvil.test.ts packages/evm/test/EvmIndexer.anvil.test.ts packages/evm/test/EvmContract.anvil.test.ts --no-file-parallelism
+        run: pnpm vitest run packages/evm/test/EvmRelayer.anvil.test.ts packages/evm/test/EvmSubmission.anvil.test.ts packages/evm/test/EvmSubmission.stories.test.ts packages/evm/test/EvmIndexer.anvil.test.ts packages/evm/test/EvmContract.anvil.test.ts --no-file-parallelism
         env:
           ANVIL_RPC_URL: http://127.0.0.1:8545
+
+  geth:
+    name: go-ethereum
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start go-ethereum
+        run: |
+          # the period keeps the dev chain from producing a block by itself: the stories commit each block
+          docker run --detach --publish 8545:8545 ethereum/client-go@sha256:0574f31f1fa9b8327b59eea5ec347c4d3e9ea9ec63e958c8ed0c7a2c9d0a31e2 --dev --dev.period 1000000000 --http --http.addr 0.0.0.0 --http.api eth,net,web3,debug,txpool,testing,miner # ethereum/client-go:v1.17.12
+          block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
+          timeout 60 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 1; done"
+      - name: Test
+        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+        env:
+          GETH_RPC_URL: http://127.0.0.1:8545
 
   starknet-devnet:
     name: Starknet Devnet

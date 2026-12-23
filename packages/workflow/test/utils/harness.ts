@@ -10,6 +10,7 @@ import * as WebCrypto from "effect/crypto/WebCrypto"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import type * as Schedule from "effect/Schedule"
 import * as TestClock from "effect/testing/TestClock"
 import * as Tracer from "effect/Tracer"
@@ -34,24 +35,30 @@ export interface HarnessOptions extends SimulatedChain.SimulatedChainOptions {
 
 // The journal key `name/attempt` of every activity the engine was asked for, by run of the workflow body. The engine
 // reads a result back by this key, so a key asked twice in one run is a name used for two steps
-const recordActivities = () => {
+export const recordActivities = () => {
   const runs = new Map<object, Array<string>>()
   let spans = 0
   const native = Tracer.Tracer.defaultValue()
+  // the spans of the activities and the ones opened under them: a chain adapter opens its own inside a step
+  const inside = new WeakSet<object>()
   const tracer = Tracer.make({
     span(options) {
       spans += 1
+      const span = native.span(options)
+      const nested = Option.isSome(options.parent) && inside.has(options.parent.value)
       const context = Fiber.getCurrent()?.context
       const instance = context === undefined
         ? undefined
         : Context.getOrUndefined(context, WorkflowEngine.WorkflowInstance)
       if (context !== undefined && instance !== undefined && !options.name.startsWith("WorkflowEngine.")) {
+        inside.add(span)
+        if (nested) return span
         // one map per run: `WorkflowInstance.initial` builds it, and the copies a race makes share it
         const keys = runs.get(instance.awaitedDeferreds) ?? []
         runs.set(instance.awaitedDeferreds, keys)
         keys.push(`${options.name}/${Context.get(context, Activity.CurrentAttempt)}`)
       }
-      return native.span(options)
+      return span
     }
   })
   return {
@@ -64,11 +71,26 @@ const recordActivities = () => {
 
 // Execution ids and idempotency keys are SHA-256 digests. WebCrypto computes them on another thread, at a time
 // `settle` cannot know: this one answers in the same turn of the event loop
-const hashing = WebCrypto.layer(
+export const hashing = WebCrypto.layer(
   {
     subtle: { digest: async (_: string, data: Uint8Array) => createHash("sha256").update(data).digest() }
   } as unknown as typeof globalThis.crypto
 )
+
+// The workflows run in fibers of the engine: waits, in real time, until they opened no span for a few turns of the
+// event loop, which is when they all sleep on the test clock or are done
+export const settleOf = (spans: () => number) =>
+  Effect.promise(async () => {
+    let seen = -1
+    for (let quiet = 0; quiet < 4;) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      if (spans() === seen) quiet += 1
+      else {
+        quiet = 0
+        seen = spans()
+      }
+    }
+  })
 
 export const make = Effect.fnUntraced(function*(options: HarnessOptions) {
   const chain = yield* SimulatedChain.make(options)
@@ -87,19 +109,7 @@ export const make = Effect.fnUntraced(function*(options: HarnessOptions) {
     const handled = options.onEvent?.(event) ?? Effect.void
     return Effect.tap(handled, () => Effect.sync(() => void events.push(event)))
   })
-  // The workflows run in fibers of the engine: waits, in real time, until they opened no span for a few turns of the
-  // event loop, which is when they all sleep on the test clock or are done
-  const settle = Effect.promise(async () => {
-    let seen = -1
-    for (let quiet = 0; quiet < 4;) {
-      await new Promise((resolve) => setTimeout(resolve, 1))
-      if (activities.spans() === seen) quiet += 1
-      else {
-        quiet = 0
-        seen = activities.spans()
-      }
-    }
-  })
+  const settle = settleOf(activities.spans)
   const until = Effect.fnUntraced(function*(condition: () => boolean) {
     for (let elapsed = 0; elapsed < 600; elapsed++) {
       yield* settle
