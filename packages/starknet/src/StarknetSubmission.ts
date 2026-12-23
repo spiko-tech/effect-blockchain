@@ -444,9 +444,12 @@ export const make = (options: {
       rpc.request(RpcMethods.getBlockSequenceUses, { block_id: { block_number: number } })
     )
     if (block === undefined || block.block_number !== number) return undefined
-    // the block is the proof, whichever node answered it: it holds the one transaction of the account at this nonce
-    const user = block.transactions.find(({ transaction }) =>
-      transaction.sender_address === address && transaction.nonce === sequence
+    // the block is the proof, whichever node answered it: it holds the one transaction of the account at this nonce.
+    // The deployment of the account uses its nonce 0 and has no `sender_address`
+    const user = block.transactions.find(({ receipt, transaction }) =>
+      transaction.nonce === sequence &&
+      (transaction.sender_address === address ||
+        (transaction.type === "DEPLOY_ACCOUNT" && receipt.contract_address === address))
     )
     if (user === undefined) return undefined
     const hash = user.receipt.transaction_hash

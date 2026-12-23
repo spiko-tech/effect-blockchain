@@ -50,6 +50,8 @@ interface BlockTransaction {
   readonly sender?: StarknetAddress
   readonly nonce?: bigint
   readonly revertReason?: string
+  // the account a `DEPLOY_ACCOUNT` deploys
+  readonly deployed?: StarknetAddress
 }
 
 const rpcError = (method: string, reason: JsonRpc.Reason, code?: number) =>
@@ -162,13 +164,15 @@ const setup = Effect.fnUntraced(function*(network: StarknetNetwork.StarknetNetwo
       }
       return Effect.succeed({
         block_number: number,
-        transactions: transactions.map(({ hash, nonce, revertReason, sender }) => ({
+        transactions: transactions.map(({ deployed, hash, nonce, revertReason, sender }) => ({
           transaction: {
+            type: deployed === undefined ? "INVOKE" : "DEPLOY_ACCOUNT",
             ...(sender === undefined ? {} : { sender_address: sender }),
             ...(nonce === undefined ? {} : { nonce })
           },
           receipt: {
             transaction_hash: hash,
+            ...(deployed === undefined ? {} : { contract_address: deployed }),
             execution_status: revertReason === undefined ? "SUCCEEDED" : "REVERTED",
             ...(revertReason === undefined ? {} : { revert_reason: revertReason })
           }
@@ -368,6 +372,28 @@ describe("StarknetSubmission", () => {
       h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(8) : BigInt(7)
       h.node.blocks.set(BigInt(98), transactions)
     }
+
+    scenario(
+      "is SequenceTaken, with the deployment of the account, when an attempt was signed at the nonce 0 it used",
+      (h) =>
+        Effect.gen(function*() {
+          const attempt = yield* h.first
+          h.node.statuses.set(attempt.hash, { _tag: "NotFound" })
+          h.node.confirmed = { nonce: BigInt(1), block: BigInt(100) }
+          h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(1) : BigInt(0)
+          // the deployment of another account in the same block is not the one of this account
+          h.node.blocks.set(BigInt(98), [{ hash: "0x1", deployed: TO, nonce: BigInt(0) }, {
+            hash: FOREIGN,
+            deployed: ADDRESS,
+            nonce: BigInt(0)
+          }])
+          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(0) })).toStrictEqual({
+            _tag: "SequenceTaken",
+            block: BigInt(100),
+            usedBy: FOREIGN
+          })
+        })
+    )
 
     scenario(
       "is SequenceTaken, with the transaction that used the nonce, read in the block that holds it",
