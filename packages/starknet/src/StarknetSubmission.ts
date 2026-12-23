@@ -65,6 +65,7 @@ import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
+import { hash as starknetHash } from "starknet"
 import * as RpcMethods from "./internal/rpcMethods.ts"
 import { transactionHash } from "./internal/transactionHash.ts"
 import { StarknetAddress } from "./StarknetAddress.ts"
@@ -264,8 +265,17 @@ const raisedFees = Effect.fnUntraced(function*(last: Fees, policy: Submission.Po
   return { resourceBounds: { ...last.resourceBounds, l2Gas: { ...l2Gas, maxPricePerUnit: price } }, tip }
 })
 
-// the `__execute__` calldata of an empty `Array<Call>` (SNIP-6): the account runs nothing and its nonce is used
-const NO_CALLS = ["0x0"]
+// The `__execute__` calldata of an `Array<Call>` (SNIP-6). Without a call the account runs nothing and its nonce is
+// used
+const executeCalldata = (calls: ReadonlyArray<StarknetRelayer.StarknetCall>): ReadonlyArray<string> => [
+  `0x${calls.length.toString(16)}`,
+  ...calls.flatMap((call) => [
+    call.contractAddress,
+    starknetHash.getSelectorFromName(call.entrypoint),
+    `0x${call.calldata.length.toString(16)}`,
+    ...call.calldata
+  ])
+]
 
 const NO_BOUND = { maxAmount: BigInt(0), maxPricePerUnit: BigInt(0) }
 
@@ -281,9 +291,10 @@ const TXN_HASH_NOT_FOUND = 29
  * - `prepare`: a `StarknetSimulationError`, as the calls revert. The execution ends with `Rejected`.
  * - `broadcast`: a `StarknetBroadcastError` of reason `ValidationFailure`, as the account contract refuses the
  *   signature of these bytes and no node holds them. The execution ends with `Abandoned`.
- * - No other error is final. `InvalidNonce` at `broadcast` is either a used nonce or a replacement the mempool
- *   refused, and `InsufficientFunds`, `InsufficientResources` and `ReplacementUnderpriced` can pass later: the
- *   attempt stays observed and is sent again. A `StarknetRpcError` and a `StarknetSignerError` can be transient.
+ * - No other error is final. `InvalidNonce` at `broadcast` is a used nonce, or a replacement the mempool refused
+ *   when the node does not tell the two apart, and `InsufficientFunds`, `InsufficientResources` and
+ *   `ReplacementUnderpriced` can pass later: the attempt stays observed and is sent again. A `StarknetRpcError` and a
+ *   `StarknetSignerError` can be transient.
  *
  * @example
  * import * as StarknetRelayer from "@effect-blockchain/starknet/StarknetRelayer"
@@ -318,13 +329,17 @@ export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): 
  * - `sign` signs the prepared fees at the allocated nonce and sends no request. Without a sequence it reads the
  *   account's nonce, as `StarknetRelayer.sign` does.
  * - `broadcast` is the relayer's: a node that already knows the hash is a success.
- * - `fill` signs an `INVOKE` with an empty call list, which only uses the nonce. With attempts it takes the fees
- *   `replace` would offer from the last one, sends no request, and fails with `FeeCapReached` as `replace` does.
- *   Without one it prices the empty `INVOKE` with `starknet_estimateFee` and `StarknetRelayer.defaultFees`, and
- *   `prepared` is not read. OpenZeppelin and Argent accounts run an empty call list. A Braavos account (v1.2.0)
- *   refuses it, as its `__validate__` reads the first call
+ * - `fill` signs an `INVOKE` that runs `fillerCalls`, by default an empty call list, which only uses the nonce. With
+ *   attempts it takes the fees `replace` would offer from the last one, sends no request, and fails with
+ *   `FeeCapReached` as `replace` does: give `fillerCalls` that use no more gas than an attempt. Without an attempt it
+ *   prices its `INVOKE` with `starknet_estimateFee` and `StarknetRelayer.defaultFees`, and `prepared` is not read.
+ *   OpenZeppelin and Argent accounts (0.4.0, 0.5.0) run an empty call list. A Braavos account (v1.2.0) refuses it, as
+ *   its `__validate__` reads the first call
  *   ([`_assert_valid_etd_call`](https://github.com/myBraavos/braavos-account-cairo/blob/v1.2.0/src/presets/braavos_account.cairo#L414)):
- *   the node answers `ValidationFailure` to the broadcast and the nonce stays unused.
+ *   a node that runs `__validate__` before it takes a transaction answers `ValidationFailure` to the broadcast, and
+ *   one that does not, as Madara 0.11.0-alpha.9, takes the filler and drops it when it builds a block. Either way the
+ *   nonce stays unused. For such an account, give `fillerCalls` one call that changes nothing, as a transfer of 0
+ *   STRK to the account itself.
  *
  * **Observations**
  *
@@ -343,8 +358,9 @@ export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): 
  * the protocol can encode, `replace` fails with an `Unreplaceable` of reason `FeeCapReached`. The account must hold
  * the raised bounds in STRK.
  *
- * A node refuses a replacement it does not take with `InvalidNonce`, as it does a used nonce, so this error ends
- * nothing: the attempt is observed with the others, which names the one that lands or answers `SequenceTaken`.
+ * A node refuses a replacement it does not take with `ReplacementUnderpriced`, or with `InvalidNonce` as it does a
+ * used nonce when it does not say that its mempool holds the nonce. Neither error ends anything: the attempt is
+ * observed with the others, which names the one that lands or answers `SequenceTaken`.
  *
  * @since 0.12.0
  * @category constructors
@@ -352,6 +368,12 @@ export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): 
 export const make = (options: {
   readonly network: StarknetNetwork.StarknetNetworkInput
   readonly signer: StarknetSigner
+  /**
+   * The calls of the `INVOKE` that `fill` signs. It defaults to no call.
+   *
+   * @since 0.13.0
+   */
+  readonly fillerCalls?: ReadonlyArray<StarknetRelayer.StarknetCall> | undefined
 }): StarknetSubmission => {
   const { signer } = options
   const address = signer.address
@@ -443,7 +465,7 @@ export const make = (options: {
         type: "INVOKE" as const,
         chainId: rpc.network.chainId,
         senderAddress: address,
-        calldata: NO_CALLS,
+        calldata: executeCalldata(options.fillerCalls ?? []),
         nonce: sequence
       }
       const last = attempts[attempts.length - 1]

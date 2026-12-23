@@ -77,7 +77,10 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
       const outcome = yield* h.execute("payment-1", intentOf(transfer(TO, STRK * STRK)))
       expect(outcome).toMatchObject({
         _tag: "Rejected",
-        error: { _tag: "StarknetSimulationError", reason: { _tag: "SimulationFailed", error: expect.any(String) } }
+        error: {
+          _tag: "StarknetSimulationError",
+          reason: { _tag: "SimulationFailed", error: expect.stringContaining("ERC20: insufficient balance") }
+        }
       })
       expect(h.tags("payment-1")).toStrictEqual(["Rejected"])
       expect(yield* h.nonce).toBe(nonce)

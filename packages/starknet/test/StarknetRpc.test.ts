@@ -164,6 +164,12 @@ describe("StarknetRpc", () => {
     const received = setup({
       a: { starknet_getTransactionStatus: () => ({ result: { finality_status: "RECEIVED" } }) }
     })
+    // Madara answers a null execution status for a transaction it has only received
+    const madara = setup({
+      a: {
+        starknet_getTransactionStatus: () => ({ result: { finality_status: "RECEIVED", execution_status: null } })
+      }
+    })
     // starknet-devnet answers a null reason for a transaction that did not revert
     const devnet = setup({
       a: {
@@ -197,6 +203,7 @@ describe("StarknetRpc", () => {
       })
       expect(known.calls.filter((call) => call.endsWith("starknet_getTransactionStatus"))).toHaveLength(2)
       expect(yield* received.run(status)).toStrictEqual({ finalityStatus: "RECEIVED" })
+      expect(yield* madara.run(status)).toStrictEqual({ finalityStatus: "RECEIVED" })
       expect(yield* devnet.run(status)).toStrictEqual({
         finalityStatus: "ACCEPTED_ON_L2",
         executionStatus: "SUCCEEDED"
