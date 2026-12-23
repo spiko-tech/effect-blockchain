@@ -7,7 +7,9 @@ export const treatsASecondBroadcastOfAnAppliedTransactionAsSuccess = StellarStor
   "treats a second broadcast of a transaction that is in a ledger as a success, whatever the node answers",
   {},
   Effect.gen(function*() {
-    const { then, when } = yield* StellarStory.make()
+    // The ban of an applied hash lasts 10 ledgers, and the node checks `maxLedger` before the sequence number: with
+    // the default validity, `txBadSeq` could be read in one or two ledgers only, before `txTooLate` hides it
+    const { then, when } = yield* StellarStory.make({ validity: 40 })
     yield* when.aTransactionIsSubmitted("payment-1")
     yield* then.itIsSentToTheNode("payment-1")
     yield* when.aBlockIsProduced()

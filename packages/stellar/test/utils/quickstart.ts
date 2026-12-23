@@ -1,8 +1,9 @@
 // What the tests against a local network share: they run with
 // `docker run -p 8000:8000 -p 11626:11626 stellar/quickstart --local --enable rpc`, then
-// `QUICKSTART_RPC_URL=http://127.0.0.1:8000/rpc QUICKSTART_ADMIN_URL=http://127.0.0.1:11626 pnpm vitest run`, and are
-// skipped otherwise. `QUICKSTART_ADMIN_URL` is the admin port of the validator, which `setLedgerLimit` needs: the
-// tests that hold a transaction in the queue of the validator are skipped without it.
+// `QUICKSTART_RPC_URL=http://127.0.0.1:8000/rpc QUICKSTART_ADMIN_URL=http://127.0.0.1:11626 pnpm vitest run
+// packages/stellar/test --no-file-parallelism`, and are skipped otherwise. `QUICKSTART_ADMIN_URL` is the admin port
+// of the validator, which `setLedgerLimit` needs: the tests that hold a transaction in the queue of the validator
+// are skipped without it. The files run one at a time, as two of them change the ledger limit of the one validator.
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
 import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
