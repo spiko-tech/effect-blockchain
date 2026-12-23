@@ -1,0 +1,59 @@
+name: Nightly
+on:
+  workflow_dispatch:
+  schedule:
+    # every night at 02:17 UTC
+    - cron: "17 2 * * *"
+
+# `check.yml` forms its group from the name of the calling workflow: the same group here would cancel this run
+concurrency:
+  group: nightly-run-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    uses: ./.github/workflows/check.yml
+
+  nitro:
+    name: Nitro
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start Nitro
+        run: |
+          docker run --detach --publish 8547:8547 offchainlabs/nitro-node@sha256:5e4898631838d39156613bedaa0ed8aaff246597e113c7f12003f44a63bff608 --dev --http.addr 0.0.0.0 --http.api=net,web3,eth,debug # offchainlabs/nitro-node:v3.13.0-b72783f
+          block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
+          timeout 120 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8547 | grep --quiet result; do sleep 1; done"
+      - name: Test
+        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+        env:
+          NITRO_RPC_URL: http://127.0.0.1:8547
+
+  etherlink:
+    name: Etherlink
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start the Etherlink sandbox
+        run: |
+          # The private server, which has `produceBlock`, listens on the loopback of the container: the host network
+          # gives it to the tests. The sandbox starts from a snapshot of the shadownet it downloads, and `--fund`
+          # credits the faucet of `packages/evm/test/utils/worlds.ts`
+          docker run --detach --network host --entrypoint sh tezos/tezos-bare@sha256:671ebf1170dab2053b42345b4dce57eb68204b1ac9f4f43965685ace7bdfcd25 -c 'octez-evm-node init config --network shadownet --data-dir /tmp/etl --dont-track-rollup-node && octez-evm-node run sandbox --network shadownet --data-dir /tmp/etl --init-from-snapshot --rpc-addr 127.0.0.1 --rpc-port 8545 --private-rpc-port 8546 --fund 0x2cE83785eA09C1E9Bb01aA17e2D88E97B5e70957 --time-between-blocks none' # tezos/tezos-bare:octez-evm-node-v0.69
+          block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
+          timeout 600 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 2; done"
+      - name: Test
+        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+        env:
+          ETHERLINK_RPC_URL: http://127.0.0.1:8545
+          ETHERLINK_PRIVATE_RPC_URL: http://127.0.0.1:8546

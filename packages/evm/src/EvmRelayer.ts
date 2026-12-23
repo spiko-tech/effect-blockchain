@@ -408,8 +408,10 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
     () => new ReplacementUnderpriced()
   ],
   // `Cannot prepay transaction` is the kernel of Etherlink
-  [/insufficient funds|InsufficientFunds|exceeds (transaction sender )?account balance|cannot prepay/i, () =>
-    new InsufficientFunds()],
+  [
+    /insufficient funds|InsufficientFunds|exceeds (transaction sender )?account balance|cannot prepay/i,
+    () => new InsufficientFunds()
+  ],
   // `gas price below minimum` is geth's `ErrTxGasPriceTooLow`, for a priority fee under the node's `miner.gasprice`,
   // and `underpriced` alone is what a full pool answers to a transaction cheaper than all it holds
   [
@@ -421,7 +423,7 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
   // the last one is the 16 transactions octez-evm-node keeps per sender (`--tx-pool-tx-per-addr-limit`)
   [/pool is full|limit of transaction for a user was reached/i, () => new PoolFull()],
   [/exceeds the configured cap|fee cap exceeded/i, () => new FeeTooHigh()],
-  // A wrong chain ID is left out: it tells that the endpoint serves another chain, not that the bytes are invalid.
+  // A wrong chain ID is left out: it tells that the endpoint serves another chain, where the bytes may be valid.
   // `gas limit ... is insufficient` and `Invalid EIP-1559 transaction` are octez-evm-node's
   [
     new RegExp(

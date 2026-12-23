@@ -284,16 +284,16 @@ describe("EvmRelayer", () => {
 
   it.effect("estimateFees offers at least the 25 gwei a Polygon node takes, and gives that floor to a strategy", () =>
     Effect.gen(function*() {
+      // a block without a transaction reports a reward of 0
+      const history: EvmFeeHistory = {
+        oldestBlock: BigInt(7),
+        baseFeePerGas: [BigInt(9)],
+        gasUsedRatio: [0],
+        reward: [[BigInt(0), BigInt(0), BigInt(0)]]
+      }
       const quiet = {
         estimateGas: () => Effect.succeed(BigInt(21000)),
-        // blocks without a transaction report a reward of 0
-        feeHistory: () =>
-          Effect.succeed({
-            oldestBlock: BigInt(7),
-            baseFeePerGas: [BigInt(9)],
-            gasUsedRatio: [0],
-            reward: [[BigInt(0), BigInt(0), BigInt(0)]]
-          })
+        feeHistory: () => Effect.succeed(history)
       }
       const gwei25 = BigInt(25_000_000_000)
       for (const network of ["Polygon", "PolygonAmoy"] as const) {
@@ -302,7 +302,9 @@ describe("EvmRelayer", () => {
         expect(fees).toStrictEqual({ maxFeePerGas: gwei25 + BigInt(18), maxPriorityFeePerGas: gwei25 })
       }
       const estimates: Array<EvmRelayer.EvmFeeEstimate> = []
-      const custom = setup({ head: 100 }, { fees: (estimate) => (estimates.push(estimate), EvmRelayer.defaultFees(estimate)) }, {
+      const custom = setup({ head: 100 }, {
+        fees: (estimate) => (estimates.push(estimate), EvmRelayer.defaultFees(estimate))
+      }, {
         ...quiet,
         network: EvmNetwork.make("Polygon")
       })

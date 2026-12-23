@@ -404,7 +404,9 @@ describe("EvmSubmission", () => {
             for (const feeMultiplier of multipliers) {
               const node = { estimate: Effect.succeed({ gas: prepared.gas, fees: market }) }
               const { replaced } = yield* replace(node, [attempt(1, old)], { feeMultiplier })
-              expect(accepted(old, replaced.fees), `${JSON.stringify({ old, market, feeMultiplier }, String)}`).toBe(true)
+              expect(accepted(old, replaced.fees), `${JSON.stringify({ old, market, feeMultiplier }, String)}`).toBe(
+                true
+              )
               expect(replaced.fees.maxPriorityFeePerGas).toBeLessThanOrEqual(replaced.fees.maxFeePerGas)
               // a cap the multiplied fee stays under lowers the market fee, and never the multiplied one
               const feeCap = replaced.fees.maxFeePerGas - BigInt(1)

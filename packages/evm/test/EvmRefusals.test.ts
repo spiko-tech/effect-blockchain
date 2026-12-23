@@ -121,7 +121,7 @@ const clients: ReadonlyArray<Client> = [
       ["invalid chain ID", "Unclassified"],
       ["failed to decode signed transaction", "InvalidTransaction", -32602]
     ],
-    // reported for reth 2.12.1, not provoked on the dev node
+    // reported for reth 2.12.1 and taken on trust: the dev node never gave it
     trusted: [
       ["max priority fee per gas higher than max fee per gas", "InvalidTransaction", -32003],
       ["txpool is full", "PoolFull", -32003]
@@ -302,7 +302,7 @@ const broadcast = (message: string, code: number, transaction: EvmTransaction | 
     { get: (target, key) => Reflect.get(target, key) ?? (() => Effect.die(`unused: ${String(key)}`)) }
   ) as EvmRpc.EvmRpc["Service"]
   return Effect.flatMap(EvmRelayer.EvmRelayer, (relayer) => relayer.broadcast({ signed: SIGNED })).pipe(
-    Effect.provide(EvmRelayer.layer().pipe(Layer.provide(Layer.succeed(EvmRpc.EvmRpc, rpc)))),
+    Effect.provide(EvmRelayer.layer().pipe(Layer.provide(Layer.succeed(EvmRpc.EvmRpc, rpc)), Layer.orDie)),
     Effect.match({
       onSuccess: () => ({ verdict: "Accepted" as Verdict, final: false }),
       onFailure: (error) => ({
@@ -340,7 +340,9 @@ describe("refusals of eth_sendRawTransaction by client", () => {
   })
 
   it("gives every reason of the relayer to an answer of the table", () => {
-    const given = new Set(clients.flatMap((client) => [...client.measured, ...client.trusted]).map(([, verdict]) => verdict))
+    const given = new Set(
+      clients.flatMap((client) => [...client.measured, ...client.trusted]).map(([, verdict]) => verdict)
+    )
     expect([...given].sort()).toStrictEqual(Object.keys(FINAL).sort())
   })
 })
