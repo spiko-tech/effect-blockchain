@@ -9,7 +9,10 @@ import * as Story from "./stories/Story.ts"
 import * as World from "./stories/World.ts"
 
 // the message a story fails with, and what its reporter received
-const failureOf = (story: Effect.Effect<void, never, World.World | Scope.Scope>, world = SimulatedWorld.layer) =>
+const failureOf = (
+  story: Effect.Effect<void, never, World.World | Scope.Scope>,
+  world = SimulatedWorld.layerOf("Counter")
+) =>
   Effect.gen(function*() {
     const reports: Array<string> = []
     const exit = yield* story.pipe(
@@ -32,7 +35,39 @@ const withoutDrop = Layer.effect(
       capabilities: new Set([...world.capabilities].filter((capability) => capability !== "DropFromPool")),
       absent: { DropFromPool: "its pool cannot be edited" }
     }))
-).pipe(Layer.provide(SimulatedWorld.layer))
+).pipe(Layer.provide(SimulatedWorld.layerOf("Counter")))
+
+describe("World.declare", () => {
+  it("adds the capabilities of the lane, and the reason the other lanes are absent", () => {
+    const { absent, capabilities } = World.declare({
+      lane: "Lease",
+      present: World.capabilities.filter((capability) =>
+        capability !== "CounterLane" && capability !== "LeaseLane" && capability !== "NoneLane" &&
+        capability !== "Sequences" && capability !== "VisiblePool"
+      ),
+      absent: { VisiblePool: "its pool is hidden" }
+    })
+    expect(capabilities.has("LeaseLane") && capabilities.has("Sequences")).toBe(true)
+    expect(absent).toStrictEqual({
+      CounterLane: "the account is on a Lease lane",
+      NoneLane: "the account is on a Lease lane",
+      VisiblePool: "its pool is hidden"
+    })
+  })
+
+  it("refuses a capability that is neither present nor absent with a reason, or both", () => {
+    expect(() => World.declare({ lane: "None", present: ["ManualBlocks"], absent: {} })).toThrow(
+      "VisiblePool is neither present nor absent with a reason"
+    )
+    expect(() =>
+      World.declare({
+        lane: "None",
+        present: ["ManualBlocks"],
+        absent: Object.fromEntries(World.capabilities.map((capability) => [capability, "it has none"]))
+      })
+    ).toThrow("NoneLane is declared both present and absent (it has none)")
+  })
+})
 
 describe("Story", () => {
   it("names each capability a world lacks, with the reason", () => {

@@ -1,0 +1,190 @@
+# Behaviour stories of the transaction workflow
+
+A story tells one behaviour of `TransactionWorkflow` as steps grouped under `given`, `when` and `then`. It is written
+once and runs on every world that has what it requires: the simulated chain with each of its three lanes, and the real
+node of each chain. This guide tells how to run the stories, how to write a world for a chain and how to write a story.
+
+## Two layers
+
+- Story core (`core/Story.ts`, `core/runner.ts`): Steps, the step log, the failure report, end checks, capabilities and
+  the runner. It imports `effect`, `@effect/vitest` and `vitest` only.
+- Transaction layer (every other file of this directory): The `World` service, its `Session`, the capabilities, the
+  vocabulary of steps and the stories.
+
+The core is generic in the world service, in the capability type and in the vocabulary. `StoryCore.test.ts` runs it on
+a domain that has no transaction, and checks its imports. The transaction layer is the only user of the core here.
+
+- `World.ts`: `World`, `Session`, `Capability`, `declare`, and the chain-neutral views of an attempt, an event and an
+  outcome.
+- `Executions.ts`: The part of a session every chain shares: the workflow over the `Submission` of the chain, the hook
+  recorder, and the broadcasts a story withholds or makes fail.
+- `Story.ts`: `Story.story` and `Story.make`, which gives the steps.
+- `SimulatedWorld.ts`: The worlds of the simulated chain, one per lane.
+- `confirmation.ts`, `replacement.ts`, `cancellation.ts`, `expiry.ts`, `failure.ts`, `refusal.ts`, `lanes.ts`: The
+  stories, one file per behaviour family. `all.ts` lists them all.
+- `runner.ts`: `run(worlds, stories)`, typed for this layer.
+
+## Running
+
+```sh
+# the simulated chain, with a Counter, a Lease and a None lane
+pnpm vitest run packages/workflow/test/TransactionWorkflow.stories.test.ts
+
+# Anvil and go-ethereum: a world whose variable is not set is skipped
+ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+GETH_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+```
+
+Add `--reporter=verbose` to read which stories a world skips, and why. A failing story prints its steps:
+
+```
+Steps of the story:
+  + given a transaction of payment-1 whose broadcasts never reach the node
+  + when the chain passes the validity of the attempts of payment-1
+  x then the hooks are told that every attempt of payment-1 expired
+```
+
+## Writing a world for a chain
+
+A world lives in the package of its chain, in two files that this directory never imports:
+
+- `packages/<chain>/test/utils/worlds.ts` exports one `World.Definition` per node.
+- `packages/<chain>/test/<Chain>Submission.stories.test.ts` holds `run([world], stories)`, with `stories` from
+  `@effect-blockchain/workflow/test/stories/all` and `run` from `@effect-blockchain/workflow/test/stories/runner`.
+
+`packages/evm/test/utils/worlds.ts` is the model for a real node, and `SimulatedWorld.ts` for the three lanes. A world
+never edits a story file. When a story cannot run on a node, the world declares the capability absent with its reason.
+When a step asserts something that is false on a chain for a reason no capability names, open an issue or a pull
+request on the vocabulary: do not work around it in the world.
+
+### The interface
+
+`World.World` is a service with `name`, `capabilities`, `absent` and `open(options)`. `open` is scoped and answers one
+`World.Session` per story. A session is a new account with its own `TransactionWorkflow`, memory engine and memory
+sequencer, so that two stories share nothing but the node.
+
+`Executions.make` builds most of the session from the `Submission` of the chain:
+
+- `submission`, `policy`, `pollInterval`, `retry`, `isFinal`: What `TransactionWorkflow.make` takes. Give the `isFinal`
+  of the chain adapter.
+- `intentOf(key, intent)`: The intent of a business key. `intent` is `Succeeds`, `FailsInBlock` or `FailsAtPrepare`. Two
+  keys must sign two different transactions at the same sequence, so vary an amount or a memo by key.
+- `attemptOf(attempt)`: The chain-neutral view: `hash`, `sequence` (`undefined` on a `None` lane) and `fee`, the value a
+  replacement raises.
+- `answerOf(error)`: What a broadcast error says: `ReplacementUnderpriced`, `InvalidSequence`, `FeeTooLow` or `Refused`.
+- `refusals`: The error values of an injected broadcast failure: `retryable` for `RefuseBroadcast`, `final` for
+  `RefuseBroadcastForGood`.
+- `onSigned(key, intent, attempt)`: Runs in the `Signed` hook, before the broadcast. A world uses it to change the state
+  of the chain so that a transaction signed for a `FailsInBlock` intent fails in its block.
+- `layer`: The services of the chain (RPC, relayer).
+- `until(spans)`: The wait of the world: real time with a poll and a timeout on a node.
+
+`Executions.make` answers `start`, `release`, `cancel`, `bump`, `outcome`, `executions`, `attempts`, `filler`,
+`events`, `activities`, `statusOf`, `broadcastAgain`, `nextSequence`, `withhold`, `deliver`, `refuseBroadcasts` and
+`until`. The world adds the methods of its node:
+
+- `produceBlock` (every world): With `ManualBlocks`, close one block with what the node holds and can land. Without it,
+  wait until the head of the node moved by one block.
+- `dropFromPool(attempt)` (`DropFromPool`): Make the node forget the attempt.
+- `raiseMinimumFee(percent)` (`RaiseMinimumFee`): Make the node take into a block only what pays `percent` of the first
+  fee, and make `prepare` answer that fee from then on.
+- `reorganise` (`Reorganise`): Remove the last block, without putting its transactions back in the pool.
+- `outbid(key, percent)` (`ReplaceByFee`): Send, from the same account at the sequence of the last attempt of `key`,
+  another transaction paying `percent` of its fee.
+- `passValidity(key)` (`Expiry`): Return once no attempt signed so far for `key` can enter a block, and none did. With
+  `ManualBlocks`, close blocks without them. Without it, wait for the chain: the story withheld these attempts.
+- `useSequence(key)` (`ForeignTransaction`): Land, in a confirmed block, a transaction of the account that is no
+  attempt, at the sequence of the first attempt of `key`. The story withheld that attempt.
+
+For a capability the world lacks, the method is `() => World.lacking("<Capability>")`: a step checks the capability
+before it calls the method.
+
+### What each capability promises
+
+A world declares its capabilities with `World.declare({ lane, present, absent })`. It throws when a capability is
+neither in `present` nor in `absent`, so a new capability of the vocabulary breaks every world that has not decided
+on it. The lane gives `CounterLane` and `Sequences`, `LeaseLane` and `Sequences`, or `NoneLane`.
+
+- `CounterLane`, `LeaseLane`, `NoneLane`: The lane of `submission.lane`, as in `docs/concepts.md`.
+- `Sequences`: A transaction carries a sequence, and the chain stores one transaction per sequence of an account.
+- `ManualBlocks`: The node closes a block only in `produceBlock`. A transaction sent to it stays out of the chain until
+  then. `open` puts the node in that state, and gives it back when its scope closes.
+- `VisiblePool`: `statusOf` reads `Pending` for an attempt the node holds outside a block.
+- `ReplaceByFee`: Before any expiry, `replace` signs a transaction that pays more at the same sequence, and the node
+  takes it in place of the earlier one.
+- `FillSequence`: The chain has `fill`, and a sequence left unused holds the later ones back.
+- `DropFromPool`, `RaiseMinimumFee`, `Reorganise`: The method of the same name above.
+- `Expiry`: An attempt carries an expiry, `statusOf` reads `Expired` once the chain proves it, and `passValidity` gets
+  the chain there in the time of a test. Choose the shortest validity the chain allows that is longer than a story: the
+  simulated chain uses 10 blocks.
+- `WithholdBroadcast`: The session answers `withhold`, `deliver` and a `Swallowed` refusal. `Executions.make` implements
+  them for every chain, so a world built on it has this capability.
+- `RefuseBroadcast`: `refusals.retryable` is an error of `broadcast` that the `isFinal` of the chain refuses.
+  `Executions.make` fails a broadcast with it, before or after the node took the transaction. A world may produce the
+  error on its node instead, in its own `refuseBroadcasts`.
+- `RefuseBroadcastForGood`: `refusals.final` is an error that the `isFinal` of the chain accepts at the `broadcast`
+  step. Declare it absent when the adapter has no such error.
+- `FailInBlock`: `intentOf(key, "FailsInBlock")`, with `onSigned` when needed, gives a transaction that passes `prepare`
+  and fails in its block, where it uses its sequence.
+- `FailAtPrepare`: `intentOf(key, "FailsAtPrepare")` gives an intent whose `prepare` fails with an error the `isFinal`
+  of the chain accepts.
+- `ForeignTransaction`: `useSequence` above.
+
+An absent capability has a reason that names the cause in the chain or in its node, in one clause, as in
+`Expiry: "an EVM transaction carries no expiry: it is valid until its nonce is used"`. The runner prints it next to
+each story it skips.
+
+### Time and waiting
+
+A live world sets `live: true`, and its stories run in real time, with a timeout of 60 seconds each. `until(what,
+condition)` polls `condition` and dies with `what` after its own timeout, which must cover the longest wait of the
+chain: the finality of a block, and the expiry of an attempt for `passValidity`. Keep `rebroadcastAfter` and
+`replaceAfter` at one hour unless the story gives them, so that only a step of the story moves an attempt.
+
+### A world whose node is not here
+
+Set `disabled` to the reason, as `"SOLANA_RPC_URL is not set"`. The runner skips the suite and prints the reason.
+
+## Writing a story
+
+```ts
+export const signsAgainAfterAnExpiry = Story.story(
+  "signs again at the same sequence once its attempt expired, and the new attempt lands",
+  { requires: ["Expiry", "WithholdBroadcast"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* Story.make()
+    yield* given.aTransactionThatNeverReachesTheNode("payment-1")
+    yield* when.theChainPassesTheValidityOf("payment-1")
+    yield* then.theHooksAreToldItExpired("payment-1")
+    yield* then.aNewAttemptIsSent("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theLastAttemptIsMined("payment-1")
+    yield* then.theHooksWereToldBesideInclusions("payment-1", expired)
+  })
+)
+```
+
+- The name is the behaviour, as a sentence whose subject is the workflow.
+- `requires` lists every capability the steps use. A step whose capability is missing from the world fails and names
+  it. A story never reads the name of a world. A behaviour that differs by lane is told once per lane, with the lane
+  in `requires`, as `lanesWithoutFill` does in `common.ts`.
+- `Story.make(options)` takes `confirmations` and the `policy` of the workflow.
+- A story that must also run where blocks come by themselves keeps its attempt from the node with
+  `given.aTransactionThatNeverReachesTheNode`, and reads the hooks with `then.theHooksWereToldBesideInclusions`. A
+  story that needs a transaction to wait in the node requires `ManualBlocks`.
+- The end check fails a story that leaves an execution running, an outcome no step asserted or an attempt no step
+  observed. End each execution, and assert each outcome.
+- Add the story to the `stories` array of its file.
+
+### Adding a step
+
+A step is one sentence in `Story.ts`, built with `step(kind, sentence, effect)` of the core. Use the terms of
+`docs/concepts.md` (attempt, sequence, lane, filler, replacement, outcome), one term per concept, and name a key in
+the sentence. A step that uses a capability starts with `need("<Capability>")`. A `then` step waits with
+`session.until` for what the workflow does later, and reads once what must already be true. Do not lower an
+expectation to make a world pass: add a capability, and let the world declare it absent.
+
+### Adding a capability
+
+Add it to `World.Capability` and to `World.capabilities`, state its promise in the table above, and give every world
+its decision: `World.declare` fails for a world that has none.
