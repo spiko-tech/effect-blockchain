@@ -9,7 +9,10 @@ import * as Story from "./stories/Story.ts"
 import * as World from "./stories/World.ts"
 
 // the message a story fails with, and what its reporter received
-const failureOf = (story: Effect.Effect<void, never, World.World | Scope.Scope>, world = SimulatedWorld.layer) =>
+const failureOf = (
+  story: Effect.Effect<void, never, World.World | Scope.Scope>,
+  world = SimulatedWorld.layerOf("Counter")
+) =>
   Effect.gen(function*() {
     const reports: Array<string> = []
     const exit = yield* story.pipe(
@@ -32,7 +35,39 @@ const withoutDrop = Layer.effect(
       capabilities: new Set([...world.capabilities].filter((capability) => capability !== "DropFromPool")),
       absent: { DropFromPool: "its pool cannot be edited" }
     }))
-).pipe(Layer.provide(SimulatedWorld.layer))
+).pipe(Layer.provide(SimulatedWorld.layerOf("Counter")))
+
+describe("World.declare", () => {
+  it("adds the capabilities of the lane, and the reason the other lanes are absent", () => {
+    const { absent, capabilities } = World.declare({
+      lane: "Lease",
+      present: World.capabilities.filter((capability) =>
+        capability !== "CounterLane" && capability !== "LeaseLane" && capability !== "NoneLane" &&
+        capability !== "Sequences" && capability !== "VisiblePool"
+      ),
+      absent: { VisiblePool: "its pool is hidden" }
+    })
+    expect(capabilities.has("LeaseLane") && capabilities.has("Sequences")).toBe(true)
+    expect(absent).toStrictEqual({
+      CounterLane: "the account is on a Lease lane",
+      NoneLane: "the account is on a Lease lane",
+      VisiblePool: "its pool is hidden"
+    })
+  })
+
+  it("refuses a capability that is neither present nor absent with a reason, or both", () => {
+    expect(() => World.declare({ lane: "None", present: ["ManualBlocks"], absent: {} })).toThrow(
+      "VisiblePool is neither present nor absent with a reason"
+    )
+    expect(() =>
+      World.declare({
+        lane: "None",
+        present: ["ManualBlocks"],
+        absent: Object.fromEntries(World.capabilities.map((capability) => [capability, "it has none"]))
+      })
+    ).toThrow("NoneLane is declared both present and absent (it has none)")
+  })
+})
 
 describe("Story", () => {
   it("names each capability a world lacks, with the reason", () => {
@@ -106,6 +141,46 @@ describe("Story", () => {
       expect(message).toMatch(/ {2}- no step observed attempt 1 of payment-1 \(0x[0-9a-f]+\)/)
       expect(message).not.toContain("no step asserted")
     }))
+
+  // the story as a test body, on the world of a lane
+  const passes = (
+    story: Effect.Effect<void, never, World.World | Scope.Scope>,
+    world: Layer.Layer<World.World>
+  ) => story.pipe(Effect.scoped, Effect.provide(world))
+
+  it.effect("waits for the cancel of an execution whose activity names another one already used", () =>
+    passes(
+      Effect.gen(function*() {
+        const { given, then, when } = yield* Story.make()
+        yield* given.aTransactionThatNeverReachesTheNode("payment-1")
+        yield* given.aTransactionThatNeverReachesTheNode("payment-2")
+        // each cancel starts `observe/2` in its own execution: the second one adds no name to the session
+        yield* when.theExecutionIsCancelled("payment-2")
+        yield* when.theExecutionIsCancelled("payment-1")
+        yield* when.theChainPassesTheValidityOf("payment-1")
+        yield* then.itEndsCancelledWithoutAFiller("payment-1", "None")
+        yield* then.itEndsCancelledWithoutAFiller("payment-2", "None")
+        yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Broadcast", "Expired", "Cancelled"])
+        yield* then.theHooksWereTold("payment-2", ["Prepared", "Signed", "Broadcast", "Expired", "Cancelled"])
+      }),
+      SimulatedWorld.layerOf("None")
+    ))
+
+  it.effect("accepts a replacement the hooks were told before the step that asserts it", () =>
+    passes(
+      Effect.gen(function*() {
+        const { given, then, when } = yield* Story.make()
+        yield* given.aTransactionPendingInThePool("payment-1")
+        yield* when.theFeeIsBumped("payment-1")
+        // the wait for another transaction leaves the workflow the time to replace: `Replaced` is told by then
+        yield* given.aTransactionPendingInThePool("payment-2")
+        yield* then.aReplacementIsPendingInThePool("payment-1")
+        yield* when.aBlockIsProduced()
+        yield* then.theReplacementIsMined("payment-1")
+        yield* then.theOriginalIsMined("payment-2")
+      }),
+      SimulatedWorld.layerOf("Counter")
+    ))
 
   it.effect("refuses a step whose capability the world lacks", () =>
     Effect.gen(function*() {

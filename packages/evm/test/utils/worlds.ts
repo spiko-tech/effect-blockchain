@@ -5,6 +5,7 @@
 // go-ethereum starts with
 // `geth --dev --dev.period 1000000000 --http --http.api eth,net,web3,debug,txpool,testing,miner`: the period keeps it
 // from producing a block by itself.
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Submission from "@effect-blockchain/core/Submission"
 import type { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
@@ -50,14 +51,12 @@ const callOf = (url: string): Call => (method, params) =>
     return body.result as never
   })
 
-// What differs between two nodes. A capability the node lacks has no method here and a reason in `absent`
+// what differs between two nodes
 interface Node {
   readonly name: string
   readonly url: string
   readonly network: EvmNetwork.EvmNetworkInput
-  readonly capabilities: ReadonlySet<World.Capability>
-  readonly absent: Partial<Record<World.Capability, string>>
-  // Stops the block production of the node and puts its fee floor back, before a story
+  // `ManualBlocks`: stops the block production of the node and puts its fee floor back, before a story
   readonly hold: Effect.Effect<void>
   // gives the node back to the suites that share it, after a story
   readonly restore: Effect.Effect<void>
@@ -69,7 +68,29 @@ interface Node {
   readonly reorganise: Effect.Effect<void>
 }
 
-const every: ReadonlySet<World.Capability> = new Set(World.capabilities)
+// Both nodes hold their blocks, show their pool and take every method the stories need. What they lack comes from the
+// chain and from `EvmSubmission`
+const declaration = World.declare({
+  lane: "Counter",
+  present: [
+    "ManualBlocks",
+    "VisiblePool",
+    "ReplaceByFee",
+    "FillSequence",
+    "DropFromPool",
+    "RaiseMinimumFee",
+    "Reorganise",
+    "WithholdBroadcast",
+    "RefuseBroadcast",
+    "FailAtPrepare",
+    "ForeignTransaction"
+  ],
+  absent: {
+    Expiry: "an EVM transaction carries no expiry: it is valid until its nonce is used",
+    RefuseBroadcastForGood: "`EvmSubmission.isFinal` accepts no error of `broadcast`",
+    FailInBlock: "a transfer between two accounts cannot fail in its block: this world deploys no contract"
+  }
+})
 
 // Anvil 1.9.0: https://getfoundry.sh/anvil/reference
 const anvil = (url: string): Node => {
@@ -79,8 +100,6 @@ const anvil = (url: string): Node => {
     name: "Anvil",
     url,
     network: "Anvil",
-    capabilities: every,
-    absent: {},
     hold: Effect.all([call("evm_setAutomine", [false]), call("anvil_dropAllTransactions", []), baseFee(gwei(1))]),
     restore: Effect.all([call("anvil_dropAllTransactions", []), baseFee(gwei(1)), call("evm_setAutomine", [true])]),
     fund: (address) => call("anvil_setBalance", [address, BALANCE]),
@@ -129,8 +148,6 @@ const geth = (url: string): Node => {
     url,
     // the chain ID of `geth --dev`
     network: { name: "GethDev", chainId: EvmNetwork.EvmChainId.make(1337), confirmations: 0 },
-    capabilities: every,
-    absent: {},
     hold: minimumTip(GETH_MINIMUM_TIP),
     restore: minimumTip(GETH_MINIMUM_TIP),
     fund: (address) =>
@@ -212,6 +229,17 @@ const open = (node: Node) =>
       amounts.set(key, amount)
       return amount
     }
+    // another process signs with the same key at `nonce`, for another amount
+    const rival = Effect.fnUntraced(
+      function*(name: string, nonce: bigint, gas: bigint, fees: EvmRelayer.EvmFees) {
+        const relayer = yield* EvmRelayer.EvmRelayer
+        const rpc = yield* EvmRpc.EvmRpc
+        const signed = yield* relayer.sign({ signer, to: TO, value: amountOf(name), nonce, gas, fees })
+        return yield* rpc.sendRawTransaction({ signed: signed.signed })
+      },
+      Effect.orDie,
+      Effect.provide(chain)
+    )
     const executions = yield* Executions.make({
       name: "EvmTransfers",
       submission: EvmSubmission.make({ signer, network: node.network }),
@@ -224,16 +252,26 @@ const open = (node: Node) =>
       pollInterval: "50 millis",
       retry: Schedule.spaced("50 millis"),
       isFinal: EvmSubmission.isFinal,
-      intentOf: (key): EvmSubmission.EvmIntent => ({ to: TO, value: amountOf(key) }),
+      // a transfer of ten times the balance of the account is one the node refuses to estimate
+      intentOf: (key, intent): EvmSubmission.EvmIntent => ({
+        to: TO,
+        value: intent === "FailsAtPrepare" ? BigInt(BALANCE) * BigInt(10) : amountOf(key)
+      }),
       attemptOf: ({ fees, hash, nonce }) => ({ hash, sequence: nonce, fee: fees.maxFeePerGas }),
       answerOf,
+      refusals: {
+        retryable: new EvmRpc.EvmRpcError({
+          reason: new JsonRpc.Unavailable({}),
+          method: "eth_sendRawTransaction",
+          endpoint: node.name,
+          cause: "a broadcast the story makes fail"
+        })
+      },
       layer: Layer.succeedContext(chain),
       until
     })
     return {
       ...executions,
-      // the node is held when the session opens
-      holdBlocks: Effect.void,
       produceBlock: node.produceBlock,
       dropFromPool: (attempt) => Effect.suspend(() => node.dropFromPool(executions.raw(attempt))),
       raiseMinimumFee: (percent) =>
@@ -241,44 +279,38 @@ const open = (node: Node) =>
           market.current = fees
         }),
       reorganise: node.reorganise,
-      outbid: Effect.fnUntraced(
-        function*(key, percent) {
+      outbid: (key, percent) =>
+        Effect.suspend(() => {
           const attempts = executions.attempts(key)
           const last = attempts[attempts.length - 1]
-          if (last === undefined) return yield* Effect.die(new Error(`no attempt was signed for ${key}`))
+          if (last === undefined) return Effect.die(new Error(`no attempt was signed for ${key}`))
           const { fees, gas, nonce } = executions.raw(last)
-          const relayer = yield* EvmRelayer.EvmRelayer
-          const rpc = yield* EvmRpc.EvmRpc
-          // another process signs with the same key at the same nonce, for another amount
-          const rival = yield* relayer.sign({
-            signer,
-            to: TO,
-            value: amountOf(`rival of ${key}`),
-            nonce,
-            gas,
-            fees: {
-              maxFeePerGas: percentOf(fees.maxFeePerGas, percent),
-              maxPriorityFeePerGas: percentOf(fees.maxPriorityFeePerGas, percent)
-            }
+          return rival(`rival of ${key}`, nonce, gas, {
+            maxFeePerGas: percentOf(fees.maxFeePerGas, percent),
+            maxPriorityFeePerGas: percentOf(fees.maxPriorityFeePerGas, percent)
           })
-          return yield* rpc.sendRawTransaction({ signed: rival.signed })
-        },
-        Effect.orDie,
-        Effect.provide(chain)
-      )
+        }),
+      passValidity: () => World.lacking("Expiry"),
+      // the attempts of the key are withheld, so the node holds no transaction at the nonce
+      useSequence: (key) =>
+        Effect.suspend(() => {
+          const [first] = executions.attempts(key)
+          if (first === undefined) return Effect.die(new Error(`no attempt was signed for ${key}`))
+          const { gas, nonce } = executions.raw(first)
+          return Effect.andThen(rival(`foreign at the nonce of ${key}`, nonce, gas, market.current), node.produceBlock)
+        })
     } satisfies World.Session
   })
 
 const definitionOf = (node: (url: string) => Node, variable: string): World.Definition => {
   const url = process.env[variable] ?? ""
-  const { absent, capabilities, name } = node(url)
+  const { name } = node(url)
   return {
     name,
-    capabilities,
-    absent,
+    ...declaration,
     live: true,
     disabled: url === "" ? `${variable} is not set` : undefined,
-    layer: Layer.succeed(World.World, World.World.of({ name, capabilities, absent, open: open(node(url)) }))
+    layer: Layer.succeed(World.World, World.World.of({ name, ...declaration, open: open(node(url)) }))
   }
 }
 
