@@ -350,11 +350,11 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
   fails with `NotReplaceableYet` before.
 - On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
   sequence number. The minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource
-  fee. `replace` multiplies the last attempt that no node refused, never a refused one, and offers the `feeCharged` of
-  a `txInsufficientFee` refusal when it is higher: the fee that replaces what the validator queues. The answers of
-  the node are kept in memory by the `StellarSubmission` value, so a process that did not send the broadcasts
-  multiplies the last attempt. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the
-  next ledger, and when the fee bump to offer is the one a node refused last, which the workflow sends again.
+  fee. `replace` multiplies the last attempt that no node refused, and offers the `feeCharged` of a
+  `txInsufficientFee` refusal when it is higher: the fee that replaces what the validator queues. The answers of the
+  node are kept in memory by the `StellarSubmission` value, so a process that did not send the broadcasts multiplies
+  the last attempt. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next
+  ledger, and when the fee bump to offer is the one a node refused last, which the workflow sends again.
 
 `fill` exists on the `Counter` lanes:
 

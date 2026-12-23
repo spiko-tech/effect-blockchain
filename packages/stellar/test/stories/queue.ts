@@ -98,7 +98,7 @@ export const raisesAgainAfterAFeeBumpTheNodeRefuses = StellarStory.story(
 )
 
 export const offersTheFeeTheNodeAskedFor = StellarStory.story(
-  "offers the fee the node asked for after a fee bump it refused, and not 10 times the refused fee bump",
+  "offers the fee the node asked for after it refused a fee bump, and the node takes that fee",
   { requires: ["HoldInQueue", "ReplaceByFee"] },
   Effect.gen(function*() {
     const { given, then, when } = yield* StellarStory.make()
@@ -107,7 +107,7 @@ export const offersTheFeeTheNodeAskedFor = StellarStory.story(
     yield* then.itIsSentToTheNode("payment-1")
     // the validator now queues a fee bump another account pays, of 30 times the fee of the transaction
     yield* given.aRivalFeeBumpQueuedInItsPlace("payment-1", RIVAL_FEE)
-    // 10 times the transaction a node took: enough against it, and not against the rival
+    // 10 times the transaction a node took, which the rival outbids
     yield* when.theFeeIsBumped("payment-1")
     yield* then.theNodeRefusesTheReplacement("payment-1", 2, "FeeTooLow")
     yield* then.theFeeBumpOffers("payment-1", 2, FIRST_FEE_BUMP)

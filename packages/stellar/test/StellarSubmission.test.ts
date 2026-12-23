@@ -820,7 +820,7 @@ describe("StellarSubmission", () => {
           const node = setup({})
           expect(yield* Effect.flip(replace([first, second], node))).toMatchObject(unreplaceable)
           expect(node.calls).toStrictEqual(["fetchSequence"])
-          // a higher multiplier still raises from the last attempt a node took, not from the refused one
+          // a higher multiplier still raises from the last attempt a node took
           expect((yield* replace([first, second], setup({}), { feeMultiplier: 20 })).fee).toBe(BigInt(8_000))
         }
         // once a node took the fee bump, it is the one to replace: 10 times 1 000 stroops per operation
@@ -906,7 +906,7 @@ describe("StellarSubmission", () => {
         expect((yield* replace([first, second], setup({}))).fee).toBe(BigInt(40_000))
       }))
 
-    it.effect("reads the answers of the transaction signed again after an expiry, not of the expired one", () =>
+    it.effect("reads only the answers of the transaction signed again after an expiry", () =>
       Effect.gen(function*() {
         const { refusedWith, replace, taken } = make()
         const first = yield* signedAt(BigInt(160), { operations: 3 })
