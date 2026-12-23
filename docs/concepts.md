@@ -512,8 +512,12 @@ Before any broadcast, `cancel` ends the execution with `Cancelled` after `abando
 so the cancel is honoured at most one delay of the `retry` schedule later, 30 seconds by default, and a wait for a
 `Lease` lane ends at once. After a broadcast an attempt can still land: the execution stops replacing and sending its
 attempts, sends the `fill` transaction on a `Counter` lane whose chain has `fill`, keeps observing, and ends with the
-outcome of what landed first, which can be the original attempt. `Workflow.interrupt` is an operator kill switch: it
-runs none of this and leaves the sequence allocated, as `Sequencer.allocations` then shows.
+outcome of what landed first, which can be the original attempt. On a `Counter` lane where no `fill` transaction can be
+signed (the chain has no `fill`, the fee cap is reached, or `fill` failed for good), only an attempt can use the
+sequence, which holds the later ones of the account back: the last attempt is then still sent again after
+`rebroadcastAfter` of `NotFound`, so that a node that dropped it does not leave the execution observing for ever.
+`Workflow.interrupt` is an operator kill switch: it runs none of this and leaves the sequence allocated, as
+`Sequencer.allocations` then shows.
 
 The execution succeeds with an outcome. A failure of the execution is a defect or a bad deploy: the workflow carries
 `Workflow.SuspendOnFailure`, and `workflow.resume` runs the failed activity again. On `ClusterWorkflowEngine` this

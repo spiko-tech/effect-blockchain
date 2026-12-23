@@ -6,8 +6,9 @@ node of each chain. This guide tells how to run the stories, how to write a worl
 
 ## Two layers
 
-- Story core (`core/Story.ts`, `core/runner.ts`): Steps, the step log, the failure report, end checks, capabilities and
-  the runner. It imports `effect`, `@effect/vitest` and `vitest` only.
+- Story core (`core/Story.ts`, `core/Explore.ts`, `core/runner.ts`): Steps, the step log, the failure report, end
+  checks, capabilities, the exploration of sequences of actions and the runner. It imports `effect`, `@effect/vitest`
+  and `vitest` only.
 - Transaction layer (every other file of this directory): The `World` service, its `Session`, the capabilities, the
   vocabulary of steps and the stories.
 
@@ -23,7 +24,9 @@ a domain that has no transaction, and checks its imports. The transaction layer 
   whose chain closes its blocks by itself.
 - `confirmation.ts`, `replacement.ts`, `cancellation.ts`, `expiry.ts`, `failure.ts`, `refusal.ts`, `lanes.ts`: The
   stories, one file per behaviour family. `all.ts` lists them all.
-- `runner.ts`: `run(worlds, stories)`, typed for this layer.
+- `runner.ts`: `run(worlds, stories)`, typed for this layer, with `explore` and `replay`.
+- `exploration/`: [The exploration](#the-exploration) of the workflow: its world, its actions, its invariants and the
+  sequences it found.
 
 ## Running
 
@@ -228,3 +231,73 @@ A chain with many steps of its own gives them a vocabulary, as `packages/stellar
 
 Add it to `World.Capability` and to `World.capabilities`, state its promise in the table above, and give every world
 its decision: `World.declare` fails for a world that has none.
+
+## The exploration
+
+A story tells one behaviour somebody thought of. The exploration plays sequences nobody wrote: it draws actions from
+`exploration/Actions.ts` (submit, produce a block, let time pass, cancel, bump, drop from the pool, raise the minimum
+fee, reorganise, lose or refuse a broadcast, stop the runner in a broadcast, and so on), plays each sequence on a
+fresh simulated chain, and checks the invariants of `exploration/Invariants.ts` after each action and once the chain
+is left alone. A sequence that breaks one is shrunk and reported as a story.
+
+```sh
+# the budget of a pull request: 1000 sequences per lane with seed 1
+pnpm vitest run packages/workflow/test/TransactionWorkflow.exploration.test.ts
+
+# a larger one, as the `Exploration` job of `nightly.yml` runs it with the seed it prints
+STORY_EXPLORE_RUNS=20000 STORY_EXPLORE_SEED=random \
+  pnpm vitest run packages/workflow/test/TransactionWorkflow.exploration.test.ts --reporter=verbose
+```
+
+`STORY_EXPLORE_RUNS` is the number of sequences per lane, `STORY_EXPLORE_SEED` a number or `random`, and
+`STORY_EXPLORE_STEPS` the longest sequence (30). A run is the same for the same seed, runs, steps and code. With
+`--reporter=verbose` a run that passes prints its seed and how many steps it ran.
+
+### A story, an action or an invariant
+
+- Write a story for a behaviour that a reader must find by its name, that a real node must show, or that needs an
+  exact moment: the stories run on every world, the exploration on the simulated chain only.
+- Add an action when the chain, the node, the network or the operator can do something no action does yet. It names
+  the capability it requires, reads its precondition from the observed `State` only, and its sentence reads as a step.
+  List its usual argument first: a failing sequence shrinks towards it.
+- Add an invariant for a promise that holds whatever happened before, as one sentence a product owner can read. Mark
+  it `holds: "atTheEnd"` when it holds only once the chain is left alone. When a sequence breaks it, the sentence was
+  wrong or the code is: do not weaken the sentence to pass.
+
+### Replaying a counterexample
+
+The report of a failing run ends with the three ways to play it again:
+
+```
+Found by sequence 17200 of seed 100, and shrunk 7 times from 16 steps.
+Replay: 30/[0,"100",17199,26,[3,21,12,14,26,30,20],"ReturnedFalse"]
+As a fixed test:
+{
+  config: { confirmations: 0, rebroadcastAfter: 4, replaceAfter: 6, feeMultiplier: 1.1, feeCapPercent: null, maxAttempts: 5 },
+  steps: [
+    ["refuse the next broadcasts", { broadcasts: 2 }],
+    ["submit", { key: "alice/payment-2" }],
+    ["cancel", { key: "alice/payment-2" }]
+  ]
+}
+```
+
+- The fixed test: paste the object into `exploration/found.ts` with a name and what it showed. It then runs as one test
+  per lane, alone with `-t "<its name>"`, and it depends on the names and the arguments of its actions only. A sequence
+  of a bug that is not fixed yet takes a `skip` with the reason in the list given to `replay`.
+- The `Replay` line: `STORY_EXPLORE_REPLAY='<the line>' pnpm vitest run
+  packages/workflow/test/TransactionWorkflow.exploration.test.ts -t "<lane> lane"` plays the shrunk sequence again, on
+  the commit that found it: the line is a path in what the generator draws, and names another sequence once an action
+  is added or changed. It carries the seed and the longest sequence of its run, so no other variable is needed.
+- The seed: `STORY_EXPLORE_SEED=100 STORY_EXPLORE_RUNS=20000` finds the sequence again, on the same commit.
+
+When the bug is in `src`, also write it as a story in the file of its behaviour family: the story runs on the real
+nodes, and the fixed sequence does not.
+
+### What the exploration cannot reach
+
+It runs on the simulated chain and the test clock: a real node, real time, two runners in two processes and the SQL
+sequencer are out of its reach. The runner it stops loses one execution in the middle of a `broadcast` activity, as
+the memory engine can model it. A reorganisation is no deeper than the last confirmed block and forgets the
+transactions of the executions only, and a final refusal is answered only for a transaction the node never received:
+these are the premises of the promises, not faults the workflow survives.
