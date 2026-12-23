@@ -376,6 +376,56 @@ describe("EvmSubmission", () => {
         ).toStrictEqual(fees(BigInt(112), BigInt(1)))
       }))
 
+    // go-ethereum, Bor, reth, Erigon and Nethermind take a replacement whose two fees are each at least 110% of
+    // the fee they replace, rounded down, and above it (`txpool.pricebump`, `core/txpool/legacypool/list.go`)
+    it.effect("offers fees every node takes as a replacement, whatever the fees, the policy and the market", () =>
+      Effect.gen(function*() {
+        const accepted = (old: EvmRelayer.EvmFees, next: EvmRelayer.EvmFees) =>
+          next.maxFeePerGas > old.maxFeePerGas && next.maxPriorityFeePerGas > old.maxPriorityFeePerGas &&
+          next.maxFeePerGas >= old.maxFeePerGas * BigInt(110) / BigInt(100) &&
+          next.maxPriorityFeePerGas >= old.maxPriorityFeePerGas * BigInt(110) / BigInt(100)
+        const olds = [
+          fees(BigInt(1), BigInt(0)),
+          fees(BigInt(1), BigInt(1)),
+          fees(BigInt(7), BigInt(7)),
+          fees(BigInt(9), BigInt(5)),
+          fees(BigInt(10), BigInt(9)),
+          fees(BigInt(11), BigInt(10)),
+          fees(BigInt(101), BigInt(1)),
+          fees(BigInt(1_000_000_007), BigInt(0)),
+          fees(gwei(30) + BigInt(3), gwei(25) + BigInt(9)),
+          fees(gwei(2), gwei(2))
+        ]
+        const markets = [fees(BigInt(0), BigInt(0)), fees(BigInt(12), BigInt(1)), fees(gwei(40), gwei(26))]
+        const multipliers = [1, 1.01, 1.1, 1.105, 1.25, 3]
+        let checked = 0
+        for (const old of olds) {
+          for (const market of markets) {
+            for (const feeMultiplier of multipliers) {
+              const node = { estimate: Effect.succeed({ gas: prepared.gas, fees: market }) }
+              const { replaced } = yield* replace(node, [attempt(1, old)], { feeMultiplier })
+              expect(accepted(old, replaced.fees), `${JSON.stringify({ old, market, feeMultiplier }, String)}`).toBe(true)
+              expect(replaced.fees.maxPriorityFeePerGas).toBeLessThanOrEqual(replaced.fees.maxFeePerGas)
+              // a cap the multiplied fee stays under lowers the market fee, and never the multiplied one
+              const feeCap = replaced.fees.maxFeePerGas - BigInt(1)
+              const capped = yield* Effect.exit(replace(node, [attempt(1, old)], { feeMultiplier, feeCap }))
+              if (Exit.isSuccess(capped)) {
+                expect(accepted(old, capped.value.replaced.fees)).toBe(true)
+                expect(capped.value.replaced.fees.maxFeePerGas).toBeLessThanOrEqual(feeCap)
+              }
+              // the filler of a cancelled submission replaces the last attempt with the same fees
+              const { calls, run } = setup(node)
+              const policy = yield* Submission.makePolicy({ feeMultiplier })
+              yield* run(fill({ intent, prepared, sequence: BigInt(5), attempts: [attempt(1, old)], policy }))
+              const signed = calls.find(([name]) => name === "sign")?.[1] as { readonly fees: EvmRelayer.EvmFees }
+              expect(accepted(old, signed.fees)).toBe(true)
+              checked++
+            }
+          }
+        }
+        expect(checked).toBe(180)
+      }))
+
     it.effect("takes each fee of a new estimate that is higher", () =>
       Effect.gen(function*() {
         const market = (maxFeePerGas: bigint, maxPriorityFeePerGas: bigint) => ({
@@ -482,7 +532,7 @@ describe("EvmSubmission", () => {
       }))
   })
 
-  it("isFinal only accepts a simulation error at prepare", () => {
+  it("isFinal accepts a simulation error at prepare, and bytes no node takes at broadcast", () => {
     const steps: ReadonlyArray<TransactionWorkflow.Step> = ["prepare", "sequence", "sign", "broadcast", "observe"]
     const errors: ReadonlyArray<EvmSubmission.EvmSubmissionError> = [
       simulationError,
@@ -492,12 +542,19 @@ describe("EvmSubmission", () => {
       broadcastError(new EvmRelayer.InvalidNonce()),
       broadcastError(new EvmRelayer.ReplacementUnderpriced()),
       broadcastError(new EvmRelayer.FeeTooLow()),
-      broadcastError(new EvmRelayer.InsufficientFunds())
+      broadcastError(new EvmRelayer.InsufficientFunds()),
+      broadcastError(new EvmRelayer.NonceTooHigh()),
+      broadcastError(new EvmRelayer.PoolFull()),
+      broadcastError(new EvmRelayer.FeeTooHigh()),
+      broadcastError(new EvmRelayer.InvalidTransaction())
     ]
     const final = steps.flatMap((step) =>
-      errors.filter((error) => EvmSubmission.isFinal(error, step)).map((error) => [step, error._tag])
+      errors.filter((error) => EvmSubmission.isFinal(error, step)).map((error) => [
+        step,
+        error._tag === "EvmBroadcastError" ? error.reason._tag : error._tag
+      ])
     )
-    expect(final).toStrictEqual([["prepare", "EvmSimulationError"]])
+    expect(final).toStrictEqual([["prepare", "EvmSimulationError"], ["broadcast", "InvalidTransaction"]])
   })
 
   it("its schemas encode what a workflow stores to JSON and back", () => {

@@ -194,7 +194,8 @@ export interface EvmSubmission extends Base {
   readonly fill: NonNullable<Base["fill"]>
 }
 
-// geth's default `txpool.pricebump` (`core/txpool/legacypool/list.go`): see the header of `EvmRelayer`
+// geth's default `txpool.pricebump` (`core/txpool/legacypool/list.go`), which Bor, reth, Erigon and Nethermind share:
+// see the header of `EvmRelayer`
 const MINIMUM_REPLACEMENT_PERCENT = BigInt(110)
 
 const raise = (fee: bigint, percent: bigint): bigint =>
@@ -372,14 +373,17 @@ export const make = (options: {
 }
 
 /**
- * Whether `error` proves that `step` can never succeed, for the `isFinal` option of `TransactionWorkflow.make`. Only
- * an `EvmSimulationError` at `prepare` does: the node refused to estimate the call, as for one that reverts.
+ * Whether `error` proves that `step` can never succeed, for the `isFinal` option of `TransactionWorkflow.make`. Two
+ * errors do: an `EvmSimulationError` at `prepare`, when the node refused to estimate the call, as for one that
+ * reverts, and an `EvmBroadcastError` of reason `InvalidTransaction` at `broadcast`, when the signed bytes break a
+ * rule of the chain, so that no node holds them.
  *
- * No other error is final. An `EvmRpcError` and an `EvmSignerError` can be fixed by a later call. A refused
- * broadcast does not prove that no node holds the transaction: `InvalidNonce` is also what a node behind another one
- * answers for an attempt that is in a block, so `observe` settles it as `Confirmed` or `SequenceTaken`, and
- * `InsufficientFunds`, `FeeTooLow` and `ReplacementUnderpriced` depend on the state and the pool of the answering
- * node. An application that knows more, such as one sending through a single node, adds its own cases.
+ * No other error is final. An `EvmRpcError` and an `EvmSignerError` can be fixed by a later call. Any other refused
+ * broadcast does not prove that no node holds the transaction, or is lifted by time: `InvalidNonce` is also what a
+ * node behind another one answers for an attempt that is in a block, so `observe` settles it as `Confirmed` or
+ * `SequenceTaken`. `NonceTooHigh` and `PoolFull` end when earlier transactions land. `InsufficientFunds`, `FeeTooLow`,
+ * `FeeTooHigh` and `ReplacementUnderpriced` depend on the state, the pool and the settings of the answering node. An
+ * application that knows more, such as one sending through a single node, adds its own cases.
  *
  * @example
  * import type * as Submission from "@effect-blockchain/core/Submission"
@@ -394,4 +398,5 @@ export const make = (options: {
  * @category errors
  */
 export const isFinal = (error: EvmSubmissionError, step: Submission.Step): boolean =>
-  step === "prepare" && error._tag === "EvmSimulationError"
+  (step === "prepare" && error._tag === "EvmSimulationError") ||
+  (step === "broadcast" && error._tag === "EvmBroadcastError" && error.reason._tag === "InvalidTransaction")
