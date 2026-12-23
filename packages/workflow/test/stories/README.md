@@ -505,8 +505,10 @@ STORY_CRASH_SEED=1754820862 STORY_CRASH_ROUND=3 ANVIL_RPC_URL=http://127.0.0.1:8
 ```
 
 The run prints its seed, drawn when `STORY_CRASH_SEED` is not set. The seed fixes the keys, the kill points, the
-delays and the order of the actions. A kill from outside lands where the runner is after its delay, so a round
-replayed from its seed can pass: the report of a failing round lists what happened in it, with the times.
+actions and the delays of a round, all drawn before the round runs. What the runners do in real time is not fixed: a
+kill from outside lands where the runner is after its delay, and an action on an execution that ended by then does
+nothing. A round replayed from its seed can therefore pass: the report of a failing round lists what happened in it,
+with the times.
 
 ### A runner for another chain
 

@@ -20,26 +20,29 @@ import * as Quickstart from "./quickstart.ts"
 
 const name = "Stellar quickstart"
 
+// What the stories of a killed runner cannot do on this node. Any other capability of the transaction layer is one
+// its stories get by standing between the workflow and the node, where a runner process leaves no room
+const reasons: Partial<Record<Shared.Capability, string>> = {
+  ManualBlocks:
+    "the local network closes a ledger every second, and a validator behind Stellar RPC has no manual close",
+  VisiblePool: "Stellar RPC only knows the transactions of closed ledgers: `observe` never answers `Pending`",
+  ReplaceByFee: "a fee bump enters the ledger its transaction would have entered: no story can send it in between",
+  FillSequence: "a sequence number no transaction used leaves no gap: `StellarSubmission` has no `fill`",
+  RaiseMinimumFee: "the base fee changes by a network upgrade, which every suite sharing the node would pay",
+  Reorganise: "a closed ledger is never reverted"
+}
+
+const lane: ReadonlyArray<Shared.Capability> = ["LeaseLane", "Sequences"]
+
 const declaration = World.withEngine(Shared.declare({
   lane: "Lease",
   present: [],
-  absent: {
-    ManualBlocks:
-      "the local network closes a ledger every second, and a validator behind Stellar RPC has no manual close",
-    VisiblePool: "Stellar RPC only knows the transactions of closed ledgers: `observe` never answers `Pending`",
-    ReplaceByFee: "a fee bump enters the ledger its transaction would have entered: no story can send it in between",
-    FillSequence: "a sequence number no transaction used leaves no gap: `StellarSubmission` has no `fill`",
-    DropFromPool: "a runner process reaches the node by itself: the story stands between them nowhere",
-    RaiseMinimumFee: "the base fee changes by a network upgrade, which every suite sharing the node would pay",
-    Reorganise: "a closed ledger is never reverted",
-    Expiry: "the story cannot keep an attempt of a runner process from the node until its last ledger",
-    WithholdBroadcast: "a runner process reaches the node by itself",
-    RefuseBroadcast: "a runner process reaches the node by itself",
-    RefuseBroadcastForGood: "a runner process reaches the node by itself",
-    FailInBlock: "the stories of a killed runner submit payments that succeed",
-    FailAtPrepare: "the stories of a killed runner submit payments that succeed",
-    ForeignTransaction: "the stories of a killed runner send no transaction of their own"
-  }
+  absent: Object.fromEntries(
+    Shared.capabilities.filter((capability) => !lane.includes(capability)).map((capability) => [
+      capability,
+      reasons[capability] ?? "a runner process reaches the node by itself: the story stands nowhere between them"
+    ])
+  )
 }))
 
 const stroops = (amount: bigint) => `0.${amount.toString().padStart(7, "0")}`

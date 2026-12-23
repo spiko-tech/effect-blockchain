@@ -3,8 +3,9 @@
 // cancels and bumps are drawn too. Once the kills of a round are done, a last runner ends every execution and the
 // invariants of `Invariants.ts` are checked.
 //
-// The seed fixes what is drawn: the keys, the kill points, the delays and the order of the actions. A kill from
-// outside lands where the runner is after its delay, which the seed does not fix.
+// The seed fixes what is drawn, before a round runs: the keys, the kill points, the actions and the delays. What the
+// runners do in real time is not fixed: a kill from outside lands where the runner is after its delay, and an action
+// on an execution that ended by then does nothing.
 import { afterAll, describe, expect, layer } from "@effect/vitest"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -62,25 +63,66 @@ interface Round {
   readonly problems: ReadonlyArray<string>
 }
 
+type Action =
+  | { readonly _tag: "Submit" | "Block" | "Nothing" }
+  | { readonly _tag: "Cancel" | "Bump"; readonly key: string }
+
+// one runner of a round: where it dies by itself, what the story does while it runs, and when it is killed otherwise
+interface Life {
+  readonly killAt: World.KillAt | undefined
+  readonly steps: ReadonlyArray<{ readonly action: Action; readonly pauseMillis: number }>
+  readonly lastPauseMillis: number
+}
+
+interface Plan {
+  readonly keys: ReadonlyArray<string>
+  // the executions stored before any runner is alive
+  readonly submittedFirst: number
+  readonly lives: ReadonlyArray<Life>
+}
+
+// Draws a round. Every number is drawn here, before the round runs: what the runners do changes which actions have
+// an effect, and never what is drawn
+const draw = (layout: Layout, random: () => number, has: (capability: World.Capability) => boolean): Plan => {
+  const below = (limit: number) => Math.floor(random() * limit)
+  const pick = <A>(values: ReadonlyArray<A>): A => values[below(values.length)] as A
+  const keys = Array.from(
+    { length: 3 + below(4) },
+    (_, index) => `${layout === "two accounts" && index % 2 === 1 ? "bob/" : ""}payment-${index + 1}`
+  )
+  const action = (): Action => {
+    const drawn = random()
+    const key = pick(keys)
+    if (drawn < 0.3) return { _tag: "Submit" }
+    if (drawn < 0.5) return { _tag: "Block" }
+    // a cancelled transaction that a node may hold ends on a filler, which only some chains have
+    if (drawn < 0.6) return has("FillSequence") ? { _tag: "Cancel", key } : { _tag: "Nothing" }
+    if (drawn < 0.75) return has("ReplaceByFee") ? { _tag: "Bump", key } : { _tag: "Nothing" }
+    return { _tag: "Nothing" }
+  }
+  const submittedFirst = below(3)
+  const lives = Array.from({ length: 2 + below(4) }, (): Life => ({
+    killAt: random() < 0.6
+      ? { key: pick(keys), activity: pick(KillPoints.activities), side: pick(sides) }
+      : undefined,
+    steps: Array.from({ length: below(6) }, () => ({ action: action(), pauseMillis: below(300) })),
+    lastPauseMillis: below(200)
+  }))
+  return { keys, submittedFirst, lives }
+}
+
 const round = Effect.fnUntraced(function*(
   world: World.World["Service"],
   layout: Layout,
   random: () => number
 ) {
   const session = yield* world.open()
-  const has = (capability: World.Capability) => world.capabilities.has(capability)
-  const below = (limit: number) => Math.floor(random() * limit)
-  const pick = <A>(values: ReadonlyArray<A>): A => values[below(values.length)] as A
-  const pause = (millis: number) => Effect.sleep(Duration.millis(below(millis)))
+  const plan = draw(layout, random, (capability) => world.capabilities.has(capability))
   const started = Date.now()
   const log: Array<string> = []
   const tell = (line: string) => void log.push(`${String(Date.now() - started).padStart(6)} ms  ${line}`)
 
-  const keys = Array.from(
-    { length: 3 + below(4) },
-    (_, index) => `${layout === "two accounts" && index % 2 === 1 ? "bob/" : ""}payment-${index + 1}`
-  )
-  const waiting = [...keys]
+  const waiting = [...plan.keys]
   const submit = Effect.suspend(() => {
     const key = waiting.shift()
     if (key === undefined) return Effect.void
@@ -93,45 +135,45 @@ const round = Effect.fnUntraced(function*(
     return submitted.filter((_, index) => Option.isNone(outcomes[index] as Option.Option<World.Outcome>))
   })
 
-  const act = Effect.fnUntraced(function*() {
-    const drawn = random()
-    if (drawn < 0.3) return yield* submit
-    if (drawn < 0.5) {
-      tell("block")
-      return yield* session.produceBlock
-    }
-    const open = yield* running()
-    if (open.length === 0) return
-    const key = pick(open)
-    // a cancelled transaction that a node may hold ends on a filler, which only some chains have
-    if (drawn < 0.6 && has("FillSequence")) {
-      tell(`cancel ${key}`)
-      return yield* session.cancel(key)
-    }
-    if (drawn < 0.75 && has("ReplaceByFee")) {
-      const attempts = (yield* session.signed(key)).filter((each) => !each.filler).length
-      if (attempts === 0) return
-      tell(`bump ${key} after attempt ${attempts}`)
-      return yield* session.bump(key, attempts)
+  // an action on an execution that is not stored yet, or that ended, does nothing
+  const act = Effect.fnUntraced(function*(action: Action) {
+    switch (action._tag) {
+      case "Nothing":
+        return
+      case "Submit":
+        return yield* submit
+      case "Block":
+        tell("block")
+        return yield* session.produceBlock
+      case "Cancel": {
+        if (!(yield* running()).includes(action.key)) return
+        tell(`cancel ${action.key}`)
+        return yield* session.cancel(action.key)
+      }
+      case "Bump": {
+        if (!(yield* running()).includes(action.key)) return
+        const attempts = (yield* session.signed(action.key)).filter((each) => !each.filler).length
+        if (attempts === 0) return
+        tell(`bump ${action.key} after attempt ${attempts}`)
+        return yield* session.bump(action.key, attempts)
+      }
     }
   })
 
-  // some executions are stored before any runner is alive
-  for (let count = below(3); count > 0; count--) yield* submit
+  for (let count = plan.submittedFirst; count > 0; count--) yield* submit
 
   let kills = 0
-  for (let lives = 2 + below(4); lives > 0; lives--) {
-    const killAt = random() < 0.6
-      ? { key: pick(keys), activity: pick(KillPoints.activities), side: pick(sides) }
-      : undefined
+  for (const life of plan.lives) {
+    const { killAt } = life
     const runner = yield* session.startRunner({ killAt })
     tell(killAt === undefined ? `runner ${runner}` : `runner ${runner}, killed ${Wire.describeKillPoint(killAt)}`)
-    for (let actions = below(6); actions > 0 && session.runners().includes(runner); actions--) {
-      yield* act()
-      yield* pause(300)
+    for (const { action, pauseMillis } of life.steps) {
+      if (!session.runners().includes(runner)) break
+      yield* act(action)
+      yield* Effect.sleep(Duration.millis(pauseMillis))
     }
     if (session.runners().includes(runner)) {
-      yield* pause(200)
+      yield* Effect.sleep(Duration.millis(life.lastPauseMillis))
       yield* session.killRunner(runner)
       tell(`runner ${runner} killed from outside`)
     } else {

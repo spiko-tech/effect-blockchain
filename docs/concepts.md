@@ -631,11 +631,13 @@ dialects were not run.
 A runner that stops running for longer than `shardLockExpiration` without dying, as a process that receives SIGSTOP
 or a virtual machine that is paused, loses its executions to another runner. `ClusterWorkflowEngine` of effect 4.2.0
 does not fence it: when it runs again it still writes to the journal of these executions until it reads that it lost
-them. An activity whose result is stored is not run again, and an activity that both runners run signs or sends the
-same transaction, as after a kill. A step the two runners decided differently is stored twice, and a later replay
-reads both: one `bump` was seen to sign two replacements, the second with its own `Signed` and `Replaced` events. The
-attempts of a business key share one sequence, so one of them lands at most. Keep `shardLockExpiration` above the
-longest pause of a runner.
+them. An activity whose result is stored is not run again. An activity that both runners run is the case of the
+runner killed before the end of its activity, above: `sign` must give the same transaction for the same input, or
+the chain must accept one of the two only. A step the two runners decided differently is stored twice, and a later
+replay reads both: on an EVM chain one `bump` was seen to sign two replacements, the second with its own `Signed`
+and `Replaced` events. On a `Counter` and on a `Lease` lane the attempts of a business key share one sequence, so one
+of them lands at most, and a `None` lane has no such bound. Keep `shardLockExpiration` above the longest pause of a
+runner.
 
 [retention]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/Retention.ts
 

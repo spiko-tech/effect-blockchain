@@ -89,7 +89,8 @@ const watched = (runner: Wire.RunnerOptions<unknown>) =>
               Effect.sync(() => {
                 if (result._tag !== "Complete") return
                 Fs.appendFileSync(runner.stored, `${JSON.stringify([instance.executionId, activity.name])}\n`)
-                if (here) die(runner.deaths, point)
+                // an activity the journal already holds answers without running: it is no `BeforeRecord` point
+                if (here && point.side === "AfterRecord") die(runner.deaths, point)
               }))
           })
       }))
