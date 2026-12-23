@@ -291,8 +291,10 @@ const envelopeOf = (signed: StellarXdr.StellarTransactionEnvelopeXdr) =>
 const MAX_ANSWERS = 256
 
 // a node refused the broadcast of an attempt: `feeCharged` is the fee it asked for with `txInsufficientFee`
+// `taken` is whether a node had taken the attempt before
 interface Refusal {
   readonly feeCharged: bigint | undefined
+  readonly taken: boolean
 }
 
 const FINAL_BROADCAST_CODES: ReadonlySet<StellarRelayer.StellarTransactionResultCode | undefined> = new Set(
@@ -454,8 +456,12 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
  *   accepts, or the one of the transaction itself when a node refused every attempt;
  * - `policy.feeMultiplier` times the one of that attempt;
  * - the `feeCharged` of the last attempt, when a node refused it with `txInsufficientFee`: the fee that replaces what
- *   the validator queues, which can be a fee bump another account pays;
- * - the one of the last attempt, when a node refused it and it is a fee bump.
+ *   the validator queues, which can be a fee bump another account pays. It is kept while the node then answers
+ *   `TRY_AGAIN_LATER`, as a validator bans the envelope it refused;
+ * - the one of the last attempt, when a node refused it and it is a fee bump;
+ * - `policy.feeMultiplier` times the one of the last attempt, and at least 1 stroop more, when it is a fee bump a
+ *   node took and then refused without a `feeCharged`: the validator dropped it and bans its hash for 10 ledgers, so
+ *   only another envelope can be queued.
  *
  * A refused attempt is never multiplied. `policy.feeCap` is compared with the `fee` of the new attempt: its total in
  * stroops, the Soroban resource fee included. A fee bump counts as one more operation than its transaction, so the
@@ -589,14 +595,19 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
       yield* relayer.broadcast({ signed: attempt.signed }).pipe(
         Effect.tap(() => Effect.sync(() => record(attempt, undefined))),
         Effect.tapError((error) =>
-          Effect.sync(() =>
-            error._tag === "StellarBroadcastError"
-              ? record(attempt, {
-                feeCharged: error.reason._tag === "Refused" ? error.reason.feeCharged : undefined
-              })
-              // a request that failed tells nothing: the node may have taken the transaction
-              : forget(attempt)
-          )
+          Effect.sync(() => {
+            // a request that failed tells nothing: the node may have taken the transaction
+            if (error._tag !== "StellarBroadcastError") return forget(attempt)
+            const known = answered === attempt.sequence && answers.has(attempt.hash)
+            const previous = refusalOf(attempt)
+            // A validator bans the envelope it refuses for its fee, and answers the next broadcasts with
+            // `TRY_AGAIN_LATER`: the fee it asked for stays the one to offer
+            record(attempt, {
+              feeCharged: (error.reason._tag === "Refused" ? error.reason.feeCharged : undefined) ??
+                previous?.feeCharged,
+              taken: previous === undefined ? known : previous.taken
+            })
+          })
         )
       )
     }),
@@ -669,7 +680,15 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         ? ceilDiv(signed.fee - signed.resourceFee, signed.operations)
         : BigInt(0)
       const wanted = yield* Submission.bumpFee(rate, { feeMultiplier: policy.feeMultiplier, feeCap: undefined })
-      const fee = [asked, offered, wanted].reduce(BigInt_.max, lowest)
+      // A node took this fee bump and now refuses it without asking for a fee: the validator dropped it and bans its
+      // hash for 10 ledgers, so only another envelope can be queued. It pays more, by the multiplier of the policy
+      const again = refused !== undefined && refused.taken && refused.feeCharged === undefined && signed.bumped
+        ? BigInt_.max(
+          yield* Submission.bumpFee(offered, { feeMultiplier: policy.feeMultiplier, feeCap: undefined }),
+          offered + BigInt(1)
+        )
+        : BigInt(0)
+      const fee = [asked, offered, wanted, again].reduce(BigInt_.max, lowest)
       // the fee of a fee bump envelope: its inclusion fee for each operation and for itself, and the resource fee
       const total = fee * (signed.innerOperations + BigInt(1)) + signed.resourceFee
       // the fee bump the node refused is the one to send: the workflow sends it again by itself

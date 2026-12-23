@@ -880,6 +880,42 @@ describe("StellarSubmission", () => {
         expect(second.fee).toBe(BigInt(1_200))
       }))
 
+    it.effect("keeps the fee a full queue asked for when the node then answers TRY_AGAIN_LATER", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* refusedWith(first, insufficient(BigInt(900)))
+        // the validator bans the envelope it refused: the broadcasts the workflow sends again are answered this way
+        yield* refusedWith(first, later)
+        expect((yield* replace([first], setup({}))).fee).toBe(BigInt(1_200))
+        // once a node took the attempt, nothing is asked any more: 10 times 100 stroops for each of 4 operations
+        yield* taken(first)
+        expect((yield* replace([first], setup({}))).fee).toBe(BigInt(4_000))
+      }))
+
+    it.effect("signs a new fee bump that pays more when the node dropped the one it had taken", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        expect(second.fee).toBe(BigInt(4_000))
+        yield* taken(second)
+        // dropped after 4 ledgers out of a ledger, its hash is banned for 10: sending it again cannot queue it
+        yield* refusedWith(second, later)
+        const node = setup({})
+        const third = yield* replace([first, second], node, { feeMultiplier: 2 })
+        // twice the 1 000 stroops per operation of the dropped fee bump, as a fee bump of the first attempt
+        expect(node.given.feeBump).toMatchObject({ replaces: first.signed, fees: { fee: BigInt(2_000) } })
+        expect(third.fee).toBe(BigInt(8_000))
+        expect(third.hash).not.toBe(second.hash)
+        // a multiplier that raises nothing still gives another envelope
+        expect((yield* replace([first, second], setup({}), { feeMultiplier: 1 })).fee).toBe(BigInt(4_004))
+        // and the cap still holds
+        expect(yield* Effect.flip(replace([first, second], setup({}), { feeMultiplier: 2, feeCap: BigInt(7_999) })))
+          .toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } })
+      }))
+
     it.effect("multiplies the last attempt by 10 when it knows no answer of a node", () =>
       Effect.gen(function*() {
         const { refusedWith, replace, taken } = make()
