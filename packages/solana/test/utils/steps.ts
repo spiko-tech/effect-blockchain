@@ -27,7 +27,7 @@ export const story: (
 
 export const make = Effect.fnUntraced(function*(options?: World.Options) {
   const steps = yield* Story.make(options)
-  const { observe, session, step } = steps
+  const { observe, session, step } = steps.extension
   const node = Worlds.nodeOf(session)
   const validator = {
     rpc: Context.get(node.validator, SolanaRpc.SolanaRpc),

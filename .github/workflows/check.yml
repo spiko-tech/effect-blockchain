@@ -1,6 +1,8 @@
 name: Check
 on:
   workflow_dispatch:
+  # the nightly workflow runs every job again
+  workflow_call:
   pull_request:
     branches: [main]
   push:
@@ -97,6 +99,46 @@ jobs:
         run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
         env:
           GETH_RPC_URL: http://127.0.0.1:8545
+
+  reth:
+    name: reth
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start reth
+        run: |
+          # the dev chain without `--dev` produces no block by itself: the stories commit each block
+          docker run --detach --publish 8545:8545 ghcr.io/paradigmxyz/reth@sha256:196fb068635d1364c58b8a0982ddcb975c6f04a0d74e0c6b47797e1b0e28586c node --chain dev --disable-discovery --http --http.addr 0.0.0.0 --http.api eth,net,web3,debug,txpool,testing,admin # ghcr.io/paradigmxyz/reth:v2.12.1
+          block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
+          timeout 60 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 1; done"
+      - name: Test
+        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+        env:
+          RETH_RPC_URL: http://127.0.0.1:8545
+
+  bor:
+    name: Bor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start Bor
+        run: |
+          # Bor has no method that holds or produces a block: it seals one every second
+          docker run --detach --name bor --publish 8545:8545 ghcr.io/0xpolygon/bor@sha256:8cea070f73ee456011cda1ac68654f385e316768b10be993a063218f4072b2dc server --dev --dev.period 1 --http --http.addr 0.0.0.0 --http.api eth,net,web3,txpool,debug,miner # ghcr.io/0xpolygon/bor:v2.13.2
+          block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
+          timeout 60 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 1; done"
+          # the key file of the developer account, which Bor writes with an empty passphrase and does not unlock
+          echo "BOR_KEYSTORE=$(docker exec bor sh -c 'cat /root/.bor/keystore/UTC--*')" >> "$GITHUB_ENV"
+      - name: Test
+        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+        env:
+          BOR_RPC_URL: http://127.0.0.1:8545
 
   starknet-devnet:
     name: Starknet Devnet

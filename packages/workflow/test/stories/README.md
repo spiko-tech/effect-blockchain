@@ -200,11 +200,6 @@ the sentence. A step that uses a capability starts with `need("<Capability>")`. 
 `session.until` for what the workflow does later, and reads once what must already be true. Do not lower an
 expectation to make a world pass: add a capability, and let the world declare it absent.
 
-A step that only one chain can take, as a read of the status cache of a Solana node, lives in the package of the
-chain: `Story.make` answers the `step` and the `session` it is built with, and `observe`, which tells the end check
-that a step named an attempt. The world gives what it adds to the session. A story made of such steps stays in that
-package, next to its world.
-
 A step must hold on a node that closes its blocks in real time, where the workflow and the chain move between two
 steps:
 
@@ -218,6 +213,15 @@ steps:
   hook event of an execution is emitted after its lease is released.
 - A step that reads a transaction waiting in the node starts with `need("ManualBlocks")`. Without it, read the hooks
   with `then.theHooksWereToldBesideInclusions`, and assert in a step only what no block can change.
+
+### Steps and stories of one chain
+
+A story of what one node does differently lives in the package of its chain, as
+`packages/evm/test/utils/clientStories.ts`, and is given to `run` after the shared ones, for the world of that node
+alone. It is written with the shared steps. `Story.make` also answers `extension`, for the steps that read what only
+the session of that chain has, as the fees of an attempt: `session`, the `step` and `need` of the core, and `observe`,
+which tells the end check that a step named an attempt. The world of the chain gives its own session back from the
+shared one, as `sessionOf` of `packages/evm/test/utils/worlds.ts`. The rules above hold for these steps too.
 
 ### Adding a capability
 

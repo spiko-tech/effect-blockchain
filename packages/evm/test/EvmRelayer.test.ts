@@ -232,6 +232,11 @@ describe("EvmRelayer", () => {
     // empty blocks report zero rewards: the floor of 0.001 gwei applies
     expect(EvmRelayer.defaultFees({ baseFeePerGas: gwei(10), rewards: [[0, 0, 0].map(gwei), [0, 0, 0].map(gwei)] }))
       .toStrictEqual({ maxFeePerGas: gwei(20.001), maxPriorityFeePerGas: gwei(0.001) })
+    // the lowest priority fee the nodes of the network take, as Bor's 25 gwei, is a floor too
+    expect(EvmRelayer.defaultFees({ baseFeePerGas: gwei(10), rewards: [], minimumPriorityFeePerGas: gwei(25) }))
+      .toStrictEqual({ maxFeePerGas: gwei(45), maxPriorityFeePerGas: gwei(25) })
+    expect(EvmRelayer.defaultFees({ baseFeePerGas: gwei(10), rewards, minimumPriorityFeePerGas: gwei(1) }))
+      .toStrictEqual({ maxFeePerGas: gwei(23), maxPriorityFeePerGas: gwei(3) })
     // a node that returns no reward, or one block without the percentiles
     for (const none of [[], [[]]]) {
       expect(EvmRelayer.defaultFees({ baseFeePerGas: gwei(10), rewards: none })).toStrictEqual({
@@ -275,6 +280,41 @@ describe("EvmRelayer", () => {
         maxFeePerGas: BigInt(2_002_000_000),
         maxPriorityFeePerGas: BigInt(2_000_000)
       })
+    }))
+
+  it.effect("estimateFees offers at least the 25 gwei a Polygon node takes, and gives that floor to a strategy", () =>
+    Effect.gen(function*() {
+      // a block without a transaction reports a reward of 0
+      const history: EvmFeeHistory = {
+        oldestBlock: BigInt(7),
+        baseFeePerGas: [BigInt(9)],
+        gasUsedRatio: [0],
+        reward: [[BigInt(0), BigInt(0), BigInt(0)]]
+      }
+      const quiet = {
+        estimateGas: () => Effect.succeed(BigInt(21000)),
+        feeHistory: () => Effect.succeed(history)
+      }
+      const gwei25 = BigInt(25_000_000_000)
+      for (const network of ["Polygon", "PolygonAmoy"] as const) {
+        const { run } = setup({ head: 100 }, undefined, { ...quiet, network: EvmNetwork.make(network) })
+        const { fees } = yield* run((relayer) => relayer.estimateFees({ address: TO, to: TO }))
+        expect(fees).toStrictEqual({ maxFeePerGas: gwei25 + BigInt(18), maxPriorityFeePerGas: gwei25 })
+      }
+      const estimates: Array<EvmRelayer.EvmFeeEstimate> = []
+      const custom = setup({ head: 100 }, {
+        fees: (estimate) => (estimates.push(estimate), EvmRelayer.defaultFees(estimate))
+      }, {
+        ...quiet,
+        network: EvmNetwork.make("Polygon")
+      })
+      yield* custom.run((relayer) => relayer.estimateFees({ address: TO, to: TO }))
+      expect(estimates[0]?.minimumPriorityFeePerGas).toBe(gwei25)
+      // any other network keeps the floor of 0.001 gwei
+      const { run } = setup({ head: 100 }, undefined, quiet)
+      expect((yield* run((relayer) => relayer.estimateFees({ address: TO, to: TO }))).fees.maxPriorityFeePerGas).toBe(
+        BigInt(1_000_000)
+      )
     }))
 
   it.effect("sign uses the layer's fee strategy and gas multiplier, and a history without rewards", () =>
@@ -615,7 +655,7 @@ describe("EvmRelayer", () => {
   it.effect("broadcast keeps any other failure as an EvmRpcError", () =>
     Effect.gen(function*() {
       const causes = [
-        rejected("intrinsic gas too low"),
+        rejected("invalid sender: invalid chain id for signer: have 1338 want 1337"),
         new EvmRpc.EvmRpcError({
           reason: new JsonRpc.Unavailable(),
           method: "eth_sendRawTransaction",

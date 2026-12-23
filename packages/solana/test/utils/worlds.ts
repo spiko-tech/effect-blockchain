@@ -22,6 +22,7 @@ import * as SolanaSubmission from "@effect-blockchain/solana/SolanaSubmission"
 import type * as Core from "@effect-blockchain/workflow/test/stories/core/Story"
 import * as Executions from "@effect-blockchain/workflow/test/stories/Executions"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
+import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -191,17 +192,36 @@ const dockerOrDie = (command: "pause" | "unpause") =>
     (done) => done ? Effect.void : Effect.die(new Error(`docker ${command} ${second.container} failed`))
   )
 
-// Waits in real time. The longest wait of a story is the expiry of an attempt, 150 blocks and the slots that
-// finalize the last one: about 22 seconds on Agave 3.1.10 at 16 ticks per slot
-const until = () => (what: string, condition: Effect.Effect<boolean>) =>
-  condition.pipe(
-    Effect.repeat({ until: (met) => met, schedule: Schedule.spaced("50 millis") }),
-    Effect.timeoutOrElse({
-      duration: "90 seconds",
-      orElse: () => Effect.die(new Error(`${what} did not come within 90 seconds`))
-    }),
-    Effect.asVoid
-  )
+// Waits on the clock of the validator: a wait fails once the validator produced WAIT slots, or no slot for STALL.
+// The longest wait of a story is the expiry of an attempt, 150 blocks and the slots that finalize the last one: about
+// 190 slots, 22 seconds on Agave 3.1.10 at 16 ticks per slot. A machine that slows the validator slows the bound too
+const WAIT = BigInt(600)
+const STALL = 30_000
+const until = (slot: Effect.Effect<bigint>) => () => (what: string, condition: Effect.Effect<boolean>) =>
+  Effect.gen(function*() {
+    const start = yield* slot
+    let head = start
+    let moved = yield* Clock.currentTimeMillis
+    while (!(yield* condition)) {
+      const now = yield* Clock.currentTimeMillis
+      const next = yield* slot
+      if (next > head) {
+        head = next
+        moved = now
+      }
+      if (head - start > WAIT) {
+        return yield* Effect.die(new Error(`${what} did not come within ${WAIT} slots of the validator`))
+      }
+      if (now - moved > STALL) {
+        return yield* Effect.die(new Error(`${what} did not come, and the validator produced no slot for 30 seconds`))
+      }
+      yield* Effect.sleep("50 millis")
+    }
+  })
+
+// The timeout of one story in milliseconds. The waits of a story are bounded in slots, and this one only stops a
+// story that waits on nothing
+export const timeout = 600_000
 
 const open = Effect.fnUntraced(function*(options: World.Options = {}) {
   const validator = yield* Layer.build(
@@ -271,7 +291,7 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
       })
     },
     layer: Layer.succeedContext(validator),
-    until
+    until: until(Effect.orDie(Context.get(validator, SolanaRpc.SolanaRpc).getSlot({ commitment: "confirmed" })))
   })
   const rpc = Context.get(validator, SolanaRpc.SolanaRpc)
   const height = (commitment: SolanaRpc.SolanaCommitment) => Effect.orDie(rpc.getBlockHeight({ commitment }))

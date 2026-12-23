@@ -341,7 +341,8 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 | Stellar  | the inclusion fee per operation, in a fee bump        | 10 times that fee    | the total fee of the fee bump, in stroops |
 
 - On EVM, a replacement keeps the nonce and the gas, and each fee is at least the one of a new estimate, lowered to
-  `feeCap`. The minimum is geth's `txpool.pricebump`.
+  `feeCap`. The minimum is geth's `txpool.pricebump`, which Bor, reth, Erigon and Nethermind share: see
+  [EVM clients](#evm-clients).
 - On Starknet, a replacement keeps the nonce and the other bounds. The minimum is the `fee_escalation_percentage` of
   the sequencer's mempool. A node refuses a replacement it does not take with `InvalidNonce`, as it does a used nonce,
   so that error never ends a submission.
@@ -358,7 +359,84 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
   Braavos account refuses it at its validation: the broadcast fails with `ValidationFailure`, and the sequence of a
   submission that ends without a transaction is a `Gap`.
 
+#### EVM clients
+
+A node answers a refused `eth_sendRawTransaction` with a message of its own client. `EvmRelayer.broadcast` reads it
+as one of the answers below, and `EvmSubmission.isFinal` ends a first broadcast on `InvalidTransaction` only.
+
+| answer of the node                                                    | read as                       | what the workflow does                                    |
+| --------------------------------------------------------------------- | ----------------------------- | --------------------------------------------------------- |
+| it already has the transaction                                        | a success                     | observes the attempt                                      |
+| the nonce is used, and the node knows the hash                        | a success                     | observes the attempt                                      |
+| the nonce is used, and the node does not know the hash                | `InvalidNonce`                | observes the attempt, until `Confirmed` or `SequenceTaken` |
+| the pool holds a transaction at the nonce whose fees are too close    | `ReplacementUnderpriced`      | `replace` raises the fees again                           |
+| the fee is under the base fee, or under the minimum of the node       | `FeeTooLow`                   | `replace` offers the fees of a new estimate               |
+| the balance does not cover the gas and the value                      | `InsufficientFunds`           | sends the attempt again every `rebroadcastAfter`          |
+| the nonce is too far above the next nonce of the account              | `NonceTooHigh`                | sends the attempt again every `rebroadcastAfter`          |
+| the pool is full, or holds the most it keeps for one sender           | `PoolFull`                    | sends the attempt again every `rebroadcastAfter`          |
+| `gas` times `maxFeePerGas` is above the cap of the node               | `FeeTooHigh`                  | sends the attempt again every `rebroadcastAfter`          |
+| the bytes break a rule of the chain                                   | `InvalidTransaction`          | ends with `Abandoned`, and gives the nonce back or fills it |
+| anything else, a wrong chain ID included                              | the `EvmRpcError` of the node | sends the attempt again every `rebroadcastAfter`          |
+
+A final error makes the workflow give the nonce back or fill it, so it must prove that no node holds the attempt.
+
+- `InvalidTransaction` proves it: a gas limit under the intrinsic gas or above the limit of a transaction or of a
+  block, a priority fee above `maxFeePerGas`, a transaction type the chain does not have, and bytes that do not decode
+  are refused by every node of the chain. On Arbitrum and Etherlink the gas limit must also cover the fee of the data
+  posted to the parent chain, which moves: the sequencer that refuses the attempt does not hold it either.
+- `InvalidNonce` is also the answer of a node behind another one for an attempt that is in a block.
+- `NonceTooHigh` and `PoolFull` end when earlier transactions land, and `InsufficientFunds` when the account is funded.
+- `FeeTooHigh` is a setting of the answering node, 1 ether by default on go-ethereum (`rpc.txfeecap`). Another
+  endpoint may take the attempt, or may already hold it when the answer of an earlier broadcast was lost. The
+  attempt stays refused until an operator cancels the submission or sends through a node with a higher cap.
+- A wrong chain ID tells that the endpoint serves another chain, where the bytes may be valid.
+
+The messages of go-ethereum 1.17.12, Bor 2.13.2, reth 2.12.1, Nitro 3.13.0, octez-evm-node 0.69 and Anvil 1.9.0 were
+measured on a node. Those of Erigon 3.8.3 and Besu 26.12.1 were read in their binaries, and those of Nethermind 2.3.0
+were reported. [`EvmRefusals.test.ts`][evm-refusals] lists each message with its reason.
+
+The clients also differ in what their pool does, and the adapter and the workflow account for it:
+
+- **Replacement.** go-ethereum, Bor, reth, Erigon and Nethermind take a replacement whose `maxFeePerGas` and
+  `maxPriorityFeePerGas` are each at least 110% of the fee they replace, rounded down, and above it. `replace` and
+  the filler of `fill` multiply each fee by at least 1.1, round up and add at least 1 wei, so a priority fee of 0 or
+  1 wei is replaced too.
+- **Minimum priority fee.** Bor refuses a priority fee under 25 gwei with `FeeTooLow` (`txpool.pricelimit`), and a
+  block without a transaction reports a reward of 0. On `Polygon` and `PolygonAmoy` the relayer gives 25 gwei to the
+  fee strategy as `minimumPriorityFeePerGas`, and `defaultFees` offers at least that. A custom network passes its
+  own `fees` to `EvmRelayer.layer`. An attempt signed under the minimum is replaced by one at the fee of a new
+  estimate.
+- **Transactions behind a nonce gap.** go-ethereum and Bor queue 64 transactions of an account behind a nonce it
+  has not used (`txpool.accountqueue`). They answer a hash for the next ones and drop them. Erigon refuses a nonce
+  more than 64 above the one of the account with `NonceTooHigh`. reth kept the 70 that were sent to it. A dropped
+  attempt is `NotFound`, and the workflow sends it again every `rebroadcastAfter` until the gap is filled.
+- **Pending transaction count.** With nonce n unused and nonce n + 1 in the pool, `eth_getTransactionCount` at the
+  `pending` block answers n on go-ethereum, Bor, reth, Nethermind and Anvil, and n + 2 on Erigon. The `floor` of the
+  lane is that count, and the sequencer allocates the highest of `floor` and of its last allocation plus 1, so no
+  nonce is given twice on either. A gap is known to the sequencer alone: on Erigon, a new sequencer that reads
+  `floor` while a gap is open allocates above the gap and leaves it.
+- **Arbitrum (Nitro).** The sequencer puts a transaction in a block before it answers the broadcast: the receipt
+  exists at once, and an attempt is never `Pending`. A transaction it took cannot be replaced, so `replace` and
+  `fill` only serve an attempt it refused: the replacement lands when it is accepted, and the filler of an attempt
+  that is in a block is refused with `InvalidNonce` while the execution ends `Confirmed`. A nonce above the next
+  one is held for about 1 second, during which the same bytes answer `already known`, then refused with
+  `NonceTooHigh` and dropped: the workflow sends it again every `rebroadcastAfter`, and it lands once a filler or the
+  earlier submission has used the nonce below. A dev node has neither a `safe` nor a `finalized` block.
+- **Etherlink (octez-evm-node).** The node answers a hash to every transaction of a nonce and puts in a block the
+  first one it received, whatever the others pay. A replacement and a filler are therefore accepted and never mined
+  while the attempt they follow is in the pool: `Replaced` is emitted, and the execution ends `Confirmed` with the
+  first attempt, also after a `cancel`. The node keeps 16 transactions per sender (`--tx-pool-tx-per-addr-limit`)
+  and refuses the next one with `PoolFull`. It takes a transaction behind a nonce gap, shows it by hash, and drops
+  it at the next block. In both cases the workflow sends the attempt again every `rebroadcastAfter`. The sandbox
+  also takes a transaction of an account without funds, or under the base fee, and drops it at the next block. The
+  node refuses the `safe` block tag.
+
+The relayer and the adapter count `confirmations` under the head and read no `safe` or `finalized` block, so a node
+without these tags is served as the others.
+
 [submission]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/core/src/Submission.ts
+
+[evm-refusals]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/evm/test/EvmRefusals.test.ts
 
 ## Transaction workflow
 
@@ -474,13 +552,13 @@ Each chain adapter exports the `isFinal` of its errors for the `isFinal` option,
 
 | chain    | `isFinal`                    | final errors                                                                         |
 | -------- | ---------------------------- | ------------------------------------------------------------------------------------ |
-| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`                                                      |
+| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`. `broadcast`: `InvalidTransaction`                   |
 | Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`                |
 | Solana   | `SolanaSubmission.isFinal`   | `prepare`: `SolanaSimulationError`, `SolanaSignerError`. `sign`: `SolanaAttemptNotExpired` of a finalized attempt |
 | Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation` |
 
-No other error is final: a refused broadcast does not prove that no node holds the transaction, so its attempt stays
-observed.
+No other error is final: any other refused broadcast does not prove that no node holds the transaction, so its
+attempt stays observed. [EVM clients](#evm-clients) lists what each refusal of an EVM node means.
 
 `TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
 `idempotencyKey`. A hook that fails or dies is delivered again on the `hookRetry` schedule and the step it guards waits: the
