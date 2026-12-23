@@ -449,6 +449,11 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
   ]
 ]
 
+// octez-evm-node 0.69 refuses an estimate with the code -32005, which `EvmRpc` reads as `Unavailable`: `execution
+// reverted` for a call that reverts, and `Invalid run transaction: transaction validation error: lack of funds` for
+// one the sender cannot pay. The message proves that the node ran the call
+const executionRefused = /execution reverted|transaction validation error/i
+
 const messagesOf = (error: unknown) => JsonRpc.errorsOf(error).map(({ message }) => message).join("\n")
 
 const LayerOptions = Schema.Struct({
@@ -490,7 +495,7 @@ export const layer = (options: {
         rpc.estimateGas(call).pipe(
           Effect.map((estimate) => estimate * gasPercent / BigInt(100)),
           Effect.catchIf(
-            (cause) => cause.reason._tag === "Rejected",
+            (cause) => cause.reason._tag === "Rejected" || executionRefused.test(messagesOf(cause.cause)),
             (cause) =>
               Effect.fail(
                 new EvmSimulationError({ reason: new SimulationFailed({ error: messagesOf(cause.cause) }), cause })
