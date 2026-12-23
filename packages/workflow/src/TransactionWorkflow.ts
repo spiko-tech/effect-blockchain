@@ -642,6 +642,8 @@ export const make = <
     })
 
     const conclude = Effect.fnUntraced(function*(final: Observation) {
+      // before the final hook: a hook that keeps failing would hold the account of a `Lease` lane. The next execution
+      // can therefore emit `Signed` before this one emits its final event
       if (lane._tag !== "None") yield* release
       if (final._tag === "SequenceTaken") {
         if (ending !== undefined) return yield* ended("Taken")

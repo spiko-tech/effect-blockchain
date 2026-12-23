@@ -432,7 +432,9 @@ describe("StellarSubmission", () => {
           reason: new StellarRelayer.TryAgainLater(),
           cause: new Error("sendTransaction answered TRY_AGAIN_LATER")
         })
-        expect(yield* Effect.flip(submission.broadcast(attempt).pipe(Effect.provide(setup({ fail }).layer)))).toBe(fail)
+        // a submission of its own: `replace` reads what a node answered to the broadcasts of its submission
+        const refused = StellarSubmission.make({ network: "StellarTestnet", signer })
+        expect(yield* Effect.flip(refused.broadcast(attempt).pipe(Effect.provide(setup({ fail }).layer)))).toBe(fail)
       }))
   })
 
@@ -685,6 +687,277 @@ describe("StellarSubmission", () => {
       }))
   })
 
+  // What `replace` offers after the answers of a node to the broadcasts of the same submission value. A first
+  // attempt of 3 payments offers 300 stroops, 100 per operation, and its fee bump counts 4 operations.
+  describe("replace after the answer of a node", () => {
+    const make = () => {
+      const own = StellarSubmission.make({ network: "StellarTestnet", signer })
+      const taken = (attempt: StellarSubmission.StellarSubmissionAttempt) =>
+        own.broadcast(attempt).pipe(Effect.provide(setup({}).layer))
+      const refusedWith = (
+        attempt: StellarSubmission.StellarSubmissionAttempt,
+        fail: StellarSubmission.StellarSubmissionError
+      ) => Effect.flip(own.broadcast(attempt).pipe(Effect.provide(setup({ fail }).layer)))
+      const replace = (
+        attempts: Arr.NonEmptyReadonlyArray<StellarSubmission.StellarSubmissionAttempt>,
+        node: ReturnType<typeof setup>,
+        policy: Submission.PolicyOptions = {}
+      ) =>
+        Effect.flatMap(
+          policyOf(policy),
+          (policy) =>
+            own.replace({ intent: intent(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy })
+              .pipe(Effect.provide(node.layer))
+        )
+      return { taken, refusedWith, replace }
+    }
+    const broadcastError = (reason: StellarRelayer.StellarBroadcastReason) =>
+      new StellarRelayer.StellarBroadcastError({ reason, cause: new Error("sendTransaction answered") })
+    const later = broadcastError(new StellarRelayer.TryAgainLater())
+    const insufficient = (feeCharged?: bigint) =>
+      broadcastError(
+        new StellarRelayer.Refused({
+          code: "txInsufficientFee",
+          operations: [],
+          ...(feeCharged === undefined ? {} : { feeCharged })
+        })
+      )
+    const unreplaceable = { _tag: "Unreplaceable", reason: { _tag: "NotReplaceableYet" } }
+
+    it.effect("offers the fee the node asked for when it refused the last fee bump with txInsufficientFee", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        // 10 times 100 stroops, for 3 payments and the fee bump
+        expect(second.fee).toBe(BigInt(4_000))
+        // the validator queues a fee bump of 3 000 stroops per operation, 12 000 in total: it asks for 10 times that
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        const node = setup({})
+        const third = yield* replace([first, second], node)
+        // the fee bump wraps the transaction and replaces the last attempt a node took: 30 000 stroops for each of 4
+        // operations, where 10 times the refused fee bump is 40 000, which the node would refuse again
+        expect(node.given.feeBump).toStrictEqual({
+          signer,
+          signed: first.signed,
+          replaces: first.signed,
+          fees: { fee: BigInt(30_000) }
+        })
+        expect(third).toMatchObject({ fee: BigInt(120_000), inner: first.hash, maxLedger: first.maxLedger })
+        expect(feeOf(third.signed)).toStrictEqual({ fee: BigInt(120_000), bump: true })
+      }))
+
+    it.effect("rounds the fee the node asked for up to a fee per operation", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        yield* refusedWith(second, insufficient(BigInt(120_001)))
+        // 120 001 stroops over 4 operations is 30 000.25: 30 001 each
+        expect((yield* replace([first, second], setup({}))).fee).toBe(BigInt(120_004))
+      }))
+
+    it.effect("takes the multiplier of the policy when it gives more than the node asked for", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        // 500 times the 100 stroops of the last attempt a node took, above the 30 000 the node asked for
+        const node = setup({})
+        const third = yield* replace([first, second], node, { feeMultiplier: 500 })
+        expect(node.given.feeBump?.fees).toStrictEqual({ fee: BigInt(50_000) })
+        expect(third.fee).toBe(BigInt(200_000))
+        // and the fee the node asked for when the multiplier gives less
+        expect((yield* replace([first, second], setup({}), { feeMultiplier: 200 })).fee).toBe(BigInt(120_000))
+      }))
+
+    it.effect("fails with FeeCapReached when the fee the node asked for is above the cap", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        const capped = setup({})
+        expect(yield* Effect.flip(replace([first, second], capped, { feeCap: BigInt(119_999) }))).toMatchObject({
+          _tag: "Unreplaceable",
+          reason: { _tag: "FeeCapReached" }
+        })
+        expect(capped.calls).toStrictEqual(["fetchSequence"])
+        expect(yield* replace([first, second], setup({}), { feeCap: BigInt(120_000) })).toMatchObject({
+          fee: BigInt(120_000)
+        })
+      }))
+
+    it.effect("leaves the Soroban resource fee out of the fee the node asked for", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { fees: { fee: BigInt(200), soroban: soroban() } })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        expect(second.fee).toBe(BigInt(4_000) + RESOURCE_FEE)
+        // `feeCharged` holds the resource fee: 60 000 stroops for each of 2 operations, and 5 000
+        yield* refusedWith(second, insufficient(BigInt(120_000) + RESOURCE_FEE))
+        const node = setup({})
+        const third = yield* replace([first, second], node)
+        expect(node.given.feeBump?.fees).toStrictEqual({ fee: BigInt(60_000) })
+        expect(third.fee).toBe(BigInt(120_000) + RESOURCE_FEE)
+      }))
+
+    it.effect("signs nothing when the fee bump to offer is the one the node refused without a fee", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        for (const refusal of [later, insufficient()]) {
+          yield* refusedWith(second, refusal)
+          // 10 times the last attempt a node took is the refused fee bump itself, which the workflow sends again
+          const node = setup({})
+          expect(yield* Effect.flip(replace([first, second], node))).toMatchObject(unreplaceable)
+          expect(node.calls).toStrictEqual(["fetchSequence"])
+          // a higher multiplier still raises from the last attempt a node took
+          expect((yield* replace([first, second], setup({}), { feeMultiplier: 20 })).fee).toBe(BigInt(8_000))
+        }
+        // once a node took the fee bump, it is the one to replace: 10 times 1 000 stroops per operation
+        yield* taken(second)
+        const node = setup({})
+        const third = yield* replace([first, second], node)
+        expect(node.given.feeBump).toMatchObject({ replaces: second.signed, fees: { fee: BigInt(10_000) } })
+        expect(third.fee).toBe(BigInt(40_000))
+      }))
+
+    it.effect("never offers less than a fee bump the node refused", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        const third = yield* replace([first, second], setup({}))
+        expect(third.fee).toBe(BigInt(120_000))
+        // refused without a fee: 10 times the first attempt is 4 000, below the 120 000 already offered
+        yield* refusedWith(third, later)
+        const node = setup({})
+        expect(yield* Effect.flip(replace([first, second, third], node))).toMatchObject(unreplaceable)
+        expect(node.calls).toStrictEqual(["fetchSequence"])
+      }))
+
+    it.effect("starts from the fee of the transaction when a node refused every attempt", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        // a validator that dropped the transaction and bans its hash queues nothing to replace
+        yield* refusedWith(first, later)
+        const node = setup({})
+        const second = yield* replace([first], node)
+        // the multiplier of the policy alone, 1.25: 125 stroops for each of 4 operations, and no `replaces`
+        expect(node.given.feeBump).toStrictEqual({
+          signer,
+          signed: first.signed,
+          replaces: undefined,
+          fees: { fee: BigInt(125) }
+        })
+        expect(second).toMatchObject({ fee: BigInt(500), inner: first.hash })
+        // the same fee bump is not signed twice
+        yield* refusedWith(second, later)
+        expect(yield* Effect.flip(replace([first, second], setup({})))).toMatchObject(unreplaceable)
+      }))
+
+    it.effect("offers the fee per operation a full queue asked the transaction for", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        // 900 stroops for 3 operations evict another transaction: 300 for each of the 4 of the fee bump
+        yield* refusedWith(first, insufficient(BigInt(900)))
+        const node = setup({})
+        const second = yield* replace([first], node)
+        expect(node.given.feeBump?.fees).toStrictEqual({ fee: BigInt(300) })
+        expect(second.fee).toBe(BigInt(1_200))
+      }))
+
+    it.effect("keeps the fee a full queue asked for when the node then answers TRY_AGAIN_LATER", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* refusedWith(first, insufficient(BigInt(900)))
+        // the validator bans the envelope it refused: the broadcasts the workflow sends again are answered this way
+        yield* refusedWith(first, later)
+        expect((yield* replace([first], setup({}))).fee).toBe(BigInt(1_200))
+        // once a node took the attempt, nothing is asked any more: 10 times 100 stroops for each of 4 operations
+        yield* taken(first)
+        expect((yield* replace([first], setup({}))).fee).toBe(BigInt(4_000))
+      }))
+
+    it.effect("signs a new fee bump that pays more when the node dropped the one it had taken", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        expect(second.fee).toBe(BigInt(4_000))
+        yield* taken(second)
+        // dropped after 4 ledgers out of a ledger, its hash is banned for 10: sending it again cannot queue it
+        yield* refusedWith(second, later)
+        const node = setup({})
+        const third = yield* replace([first, second], node, { feeMultiplier: 2 })
+        // twice the 1 000 stroops per operation of the dropped fee bump, as a fee bump of the first attempt
+        expect(node.given.feeBump).toMatchObject({ replaces: first.signed, fees: { fee: BigInt(2_000) } })
+        expect(third.fee).toBe(BigInt(8_000))
+        expect(third.hash).not.toBe(second.hash)
+        // a multiplier that raises nothing still gives another envelope
+        expect((yield* replace([first, second], setup({}), { feeMultiplier: 1 })).fee).toBe(BigInt(4_004))
+        // and the cap still holds
+        expect(yield* Effect.flip(replace([first, second], setup({}), { feeMultiplier: 2, feeCap: BigInt(7_999) })))
+          .toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } })
+      }))
+
+    it.effect("multiplies the last attempt by 10 when it knows no answer of a node", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        // a request that failed may have reached the node: the refusal before it tells nothing any more
+        const lost = new StellarRpc.StellarRpcError({
+          reason: new JsonRpc.Unavailable({ status: 503 }),
+          method: "sendTransaction",
+          endpoint: "main",
+          code: 503,
+          cause: new Error("unavailable")
+        })
+        yield* refusedWith(second, lost)
+        expect((yield* replace([first, second], setup({}))).fee).toBe(BigInt(40_000))
+        // another process, which broadcast nothing, reads the attempts alone
+        const other = make()
+        expect((yield* other.replace([first, second], setup({}))).fee).toBe(BigInt(40_000))
+        // the answers of a sequence number are dropped with the first broadcast at another one
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        yield* taken({ ...first, sequence: SEQUENCE + BigInt(1) })
+        expect((yield* replace([first, second], setup({}))).fee).toBe(BigInt(40_000))
+      }))
+
+    it.effect("reads only the answers of the transaction signed again after an expiry", () =>
+      Effect.gen(function*() {
+        const { refusedWith, replace, taken } = make()
+        const first = yield* signedAt(BigInt(160), { operations: 3 })
+        yield* taken(first)
+        const second = yield* replace([first], setup({}))
+        yield* refusedWith(second, insufficient(BigInt(120_000)))
+        const again = yield* signedAt(BigInt(260), { operations: 3 })
+        yield* taken(again)
+        const node = setup({})
+        const bump = yield* replace([first, second, again], node)
+        expect(node.given.feeBump).toMatchObject({ signed: again.signed, replaces: again.signed })
+        expect(bump).toMatchObject({ fee: BigInt(4_000), inner: again.hash, maxLedger: BigInt(260) })
+      }))
+  })
+
   describe("isFinal", () => {
     const rpc = new StellarRpc.StellarRpcError({
       reason: new JsonRpc.Rejected(),
@@ -710,6 +983,74 @@ describe("StellarSubmission", () => {
       for (const code of ["txMalformed", "txMissingOperation"] as const) {
         expect(finalAt(refused(new StellarRelayer.Refused({ code, operations: [] })))).toStrictEqual(["broadcast"])
       }
+    })
+
+    // the codes `doCheckValid` gives from the envelope alone: see the table of `isFinal`
+    const malformed = [
+      "createAccountMalformed",
+      "paymentMalformed",
+      "pathPaymentStrictReceiveMalformed",
+      "pathPaymentStrictSendMalformed",
+      "setOptionsBadFlags",
+      "setOptionsThresholdOutOfRange",
+      "setOptionsBadSigner",
+      "setOptionsInvalidHomeDomain",
+      "changeTrustMalformed",
+      "allowTrustMalformed",
+      "accountMergeMalformed",
+      "manageDataInvalidName",
+      "bumpSequenceBadSeq",
+      "createClaimableBalanceMalformed",
+      "beginSponsoringFutureReservesMalformed",
+      "revokeSponsorshipMalformed",
+      "clawbackMalformed",
+      "liquidityPoolDepositMalformed",
+      "liquidityPoolWithdrawMalformed",
+      "restoreFootprintMalformed"
+    ] as const
+    const failed = (operations: ReadonlyArray<StellarRelayer.StellarOperationResultCode | undefined>) =>
+      refused(new StellarRelayer.Refused({ code: "txFailed", operations }))
+
+    it.each(malformed)("accepts a broadcast refused with txFailed and %s, which the envelope alone decides", (code) => {
+      expect(finalAt(failed([code]))).toStrictEqual(["broadcast"])
+      // a validator stops at the first operation it refuses, and leaves the others as they were
+      expect(finalAt(failed(["paymentSuccess", code, "paymentSuccess"]))).toStrictEqual(["broadcast"])
+      // the code of an operation only counts in a transaction that failed for its operations
+      expect(finalAt(refused(new StellarRelayer.Refused({ code: undefined, operations: [code] })))).toStrictEqual([])
+      expect(finalAt(refused(new StellarRelayer.Refused({ code: "txBadAuth", operations: [code] })))).toStrictEqual([])
+    })
+
+    it.each(
+      [
+        // the signers and the existence of an account, which a ledger changes
+        ["opBadAuth", "opNoAccount"],
+        // the protocol version of the last closed ledger
+        ["opNotSupported", "manageDataNotSupportedYet", "manageSellOfferMalformed", "manageBuyOfferMalformed"],
+        // the flags the protocol version defines
+        ["setOptionsUnknownFlag", "setTrustLineFlagsMalformed"],
+        // the Soroban settings of the network
+        ["extendFootprintTtlMalformed", "invokeHostFunctionMalformed"],
+        // the entries of the ledger
+        ["opTooManySubentries", "opExceededWorkLimit", "opTooManySponsoring"],
+        ["paymentUnderfunded", "paymentNoDestination", "paymentNoTrust", "createAccountAlreadyExist"],
+        ["changeTrustNoIssuer", "setOptionsLowReserve", "accountMergeHasSubEntries", "invokeHostFunctionTrapped"]
+      ] as const
+    )("keeps a broadcast refused with txFailed and %s or %s retryable", (...codes) => {
+      for (const code of codes) {
+        expect(finalAt(failed([code]))).toStrictEqual([])
+        expect(finalAt(failed(["paymentSuccess", code]))).toStrictEqual([])
+      }
+    })
+
+    it("accepts no operation code beside the ones the envelope alone decides", () => {
+      const others = StellarRelayer.StellarOperationResultCode.literals.filter((code) =>
+        !(malformed as ReadonlyArray<string>).includes(code)
+      )
+      expect(others).toHaveLength(StellarRelayer.StellarOperationResultCode.literals.length - malformed.length)
+      for (const code of others) expect(finalAt(failed([code]))).toStrictEqual([])
+      // a code newer than the schemas, and a transaction that failed without the result of an operation
+      expect(finalAt(failed([undefined]))).toStrictEqual([])
+      expect(finalAt(failed([]))).toStrictEqual([])
     })
 
     it("accepts no refusal that depends on what the answering node knows", () => {

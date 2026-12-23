@@ -11,6 +11,14 @@ import * as StellarStory from "./StellarStory.ts"
 const FIRST_FEE_BUMP = BigInt(12_000)
 const SECOND_FEE_BUMP = BigInt(120_000)
 
+// A rival fee bump of 3 000 stroops per operation, 36 000 in total, and what a node asks for to replace it: 10 times
+// that. 10 times the first fee bump of the workflow is 120 000, which the node would refuse again
+const RIVAL_FEE = BigInt(3_000)
+const FEE_ASKED_FOR = BigInt(360_000)
+
+// The first fee bump of a transaction no validator queues: the 1.25 of the policy, 125 stroops for each of 12
+const FEE_BUMP_OF_THE_POLICY = BigInt(1_500)
+
 export const replacesAQueuedTransactionByAFeeBump = StellarStory.story(
   "replaces a transaction the ledgers leave out by a fee bump of 10 times its fee, which lands with it",
   { requires: ["HoldInQueue", "ReplaceByFee"] },
@@ -71,10 +79,48 @@ export const raisesAgainAfterAFeeBumpTheNodeRefuses = StellarStory.story(
       feeCharged: SECOND_FEE_BUMP
     })
     yield* then.theAdapterReadsARefusalThatIsNotFinal("payment-1", 2, { _tag: "Refused", code: "txInsufficientFee" })
-    // `replace` raises from the last attempt signed, the one the node refused
+    // `replace` offers the fee the node asked for, which is here 10 times the fee bump it refused
     yield* when.theFeeIsBumped("payment-1")
     yield* then.aReplacementIsSent("payment-1")
     yield* then.theFeeBumpOffers("payment-1", 3, SECOND_FEE_BUMP)
+    yield* when.theLedgersHaveRoomAgain()
+    yield* then.theReplacementIsMined("payment-1")
+    yield* then.theHooksWereToldBesideInclusions("payment-1", [
+      "Prepared",
+      "Signed",
+      "Broadcast",
+      "Signed",
+      "Signed",
+      "Replaced",
+      "Confirmed"
+    ])
+  })
+)
+
+export const offersTheFeeTheNodeAskedFor = StellarStory.story(
+  "offers the fee the node asked for after it refused a fee bump, and the node takes that fee",
+  { requires: ["HoldInQueue", "ReplaceByFee"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* StellarStory.make()
+    yield* given.ledgersWithoutRoomForItsTransactions()
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.itIsSentToTheNode("payment-1")
+    // the validator now queues a fee bump another account pays, of 30 times the fee of the transaction
+    yield* given.aRivalFeeBumpQueuedInItsPlace("payment-1", RIVAL_FEE)
+    // 10 times the transaction a node took, which the rival outbids
+    yield* when.theFeeIsBumped("payment-1")
+    yield* then.theNodeRefusesTheReplacement("payment-1", 2, "FeeTooLow")
+    yield* then.theFeeBumpOffers("payment-1", 2, FIRST_FEE_BUMP)
+    yield* then.theNodeAnswersToTheAttempt("payment-1", 2, {
+      status: "ERROR",
+      code: "txInsufficientFee",
+      feeCharged: FEE_ASKED_FOR
+    })
+    // the refused fee bump was never queued: 10 times its fee, 120 000 stroops, would be refused as well
+    yield* when.theFeeIsBumped("payment-1")
+    yield* then.aReplacementIsSent("payment-1")
+    yield* then.theFeeBumpOffers("payment-1", 3, FEE_ASKED_FOR)
+    yield* then.theValidatorQueuesIt("payment-1")
     yield* when.theLedgersHaveRoomAgain()
     yield* then.theReplacementIsMined("payment-1")
     yield* then.theHooksWereToldBesideInclusions("payment-1", [
@@ -142,6 +188,8 @@ export const sendsAFeeBumpForATransactionTheValidatorDropped = StellarStory.stor
     // the ban is on the hash of the envelope: the fee bump has another one
     yield* when.theFeeIsBumped("payment-1")
     yield* then.aReplacementIsSent("payment-1")
+    // the adapter read the refusal: no validator queues the transaction, so the fee bump has nothing to outbid
+    yield* then.theFeeBumpOffers("payment-1", 2, FEE_BUMP_OF_THE_POLICY)
     yield* then.theValidatorQueuesIt("payment-1")
     yield* when.theLedgersHaveRoomAgain()
     yield* then.theReplacementIsMined("payment-1")
@@ -157,7 +205,9 @@ export const sendsAFeeBumpForATransactionTheValidatorDropped = StellarStory.stor
 )
 
 // Measured on stellar-core v30.0.0 behind stellar-rpc v30.0.0: once the ban is over, the node answers `PENDING` to the
-// envelope it dropped, and no ledger takes it. The node queues it for 4 more ledgers and bans it again
+// envelope it dropped, and no ledger takes it. The answer is the one of the captive core of Stellar RPC, which queues
+// the envelope for 4 more ledgers and bans it again. The validator receives nothing meanwhile: asked through its
+// admin port 2 ledgers after the `PENDING`, it answers `PENDING` itself, and the next ledger includes the envelope
 export const signsAgainWhenADroppedTransactionIsSentAgainInVain = StellarStory.story(
   "sends a transaction the validator dropped again until the node takes it, and signs again when no ledger does",
   { requires: ["HoldInQueue", "Expiry"] },
@@ -230,6 +280,7 @@ export const reportsTheQueuedAttemptThatLandsAfterACancel = StellarStory.story(
 export const stories: ReadonlyArray<StellarStory.StellarStory> = [
   replacesAQueuedTransactionByAFeeBump,
   raisesAgainAfterAFeeBumpTheNodeRefuses,
+  offersTheFeeTheNodeAskedFor,
   keepsASecondTransactionOfTheAccountFromTheNode,
   treatsADuplicateOfAQueuedTransactionAsSuccess,
   sendsAFeeBumpForATransactionTheValidatorDropped,

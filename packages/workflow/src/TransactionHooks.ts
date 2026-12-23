@@ -86,6 +86,9 @@ export type AbandonCause<E = unknown> =
  * - `Confirmed`, `Failed`, `SequenceTaken`, `Cancelled`, `Rejected` and `Abandoned` are final and mirror the outcome
  *   of the execution: see {@link isFinal}.
  *
+ * The order holds inside one execution. On a `Lease` lane the lease is released before the final event is emitted, so
+ * the `Signed` event of the next execution of the account can arrive before the final event of the previous one.
+ *
  * @since 0.1.0
  * @category models
  */

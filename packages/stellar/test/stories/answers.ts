@@ -1,5 +1,6 @@
-// Stories of what a Stellar node answers to a transaction it does not queue: one that is in a ledger, and one that
-// is past its `maxLedger`.
+// Stories of what a Stellar node answers to a transaction it does not queue: one that is in a ledger, one that is
+// past its `maxLedger`, and one it refuses for one of its operations.
+import { theNextTransactionLands } from "@effect-blockchain/workflow/test/stories/common"
 import * as Effect from "effect/Effect"
 import * as StellarStory from "./StellarStory.ts"
 
@@ -52,6 +53,51 @@ export const signsAgainAfterABroadcastRefusedAsTooLate = StellarStory.story(
   })
 )
 
+// A validator checks each operation when it receives a transaction, and answers `txFailed` with the code of the
+// first one it refuses. `createAccountMalformed` comes from the bytes of the operation alone: no ledger changes it
+export const abandonsATransactionWithAMalformedOperation = StellarStory.story(
+  "abandons at once a transaction the node refuses for a malformed operation, and the account goes on",
+  { requires: ["LeaseLane"] },
+  Effect.gen(function*() {
+    const steps = yield* StellarStory.make()
+    const { given, then, when } = steps
+    yield* given.aTransactionWithAMalformedOperation("payment-1")
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.itIsAbandoned("payment-1", { _tag: "StepFailed", step: "broadcast" }, "Released")
+    // the fee of 11 operations is not charged: `feeCharged` is what the transaction would pay
+    yield* then.theNodeRefusedItsOnlyBroadcastForGood("payment-1", 1, {
+      _tag: "Refused",
+      code: "txFailed",
+      operations: StellarStory.operationsAround("createAccountMalformed")
+    }, { status: "ERROR", code: "txFailed", feeCharged: BigInt(1_100) })
+    yield* then.nothingWasBroadcast("payment-1")
+    yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Abandoned"])
+    yield* theNextTransactionLands(steps, "payment-2")
+    yield* then.theSequenceIsUsedAgainBy("payment-1", "payment-2")
+  })
+)
+
+// `opBadAuth` depends on the signers of an account, which a ledger changes: the same envelope is refused, then taken
+export const keepsATransactionRefusedForAnAuthorizationALedgerGives = StellarStory.story(
+  "keeps a transaction the node refuses with opBadAuth, and it lands once a ledger gives the authorization",
+  {},
+  Effect.gen(function*() {
+    const { given, then, when } = yield* StellarStory.make({ policy: { rebroadcastAfter: "1 second" } })
+    yield* given.aTransactionWithAnOperationAnotherAccountMustAuthorize("payment-1")
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.theNodeRefusesItsBroadcast("payment-1", 1, {
+      _tag: "Refused",
+      code: "txFailed",
+      operations: StellarStory.operationsAround("opBadAuth")
+    })
+    yield* when.theOtherAccountAuthorizesTheSigner()
+    yield* then.itIsSentAgainAfterRebroadcastAfter("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.theHooksWereToldBesideInclusions("payment-1", ["Prepared", "Signed", "Broadcast", "Confirmed"])
+  })
+)
+
 export const stopsAtTheFeeCapThenSignsAgainAfterTheExpiry = StellarStory.story(
   "stops replacing at the fee cap, then signs again at the same fee once the attempt expired",
   { requires: ["Expiry", "WithholdBroadcast", "ReplaceByFee"] },
@@ -84,5 +130,7 @@ export const stopsAtTheFeeCapThenSignsAgainAfterTheExpiry = StellarStory.story(
 export const stories: ReadonlyArray<StellarStory.StellarStory> = [
   treatsASecondBroadcastOfAnAppliedTransactionAsSuccess,
   signsAgainAfterABroadcastRefusedAsTooLate,
+  abandonsATransactionWithAMalformedOperation,
+  keepsATransactionRefusedForAnAuthorizationALedgerGives,
   stopsAtTheFeeCapThenSignsAgainAfterTheExpiry
 ]

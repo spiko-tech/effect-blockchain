@@ -338,7 +338,7 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 | EVM      | `maxFeePerGas` and `maxPriorityFeePerGas`             | 10% above each fee   | `maxFeePerGas`, in wei per gas            |
 | Starknet | the `tip` and the `maxPricePerUnit` of L2 gas         | 10% above each, and 1 FRI | their sum, in FRI per unit of L2 gas |
 | Solana   | the compute unit price                                | none                 | that price, in micro-lamports per compute unit |
-| Stellar  | the inclusion fee per operation, in a fee bump        | 10 times that fee    | the total fee of the fee bump, in stroops |
+| Stellar  | the inclusion fee per operation, in a fee bump        | 10 times the fee a validator queues | the total fee of the fee bump, in stroops |
 
 - On EVM, a replacement keeps the nonce and the gas, and each fee is at least the one of a new estimate, lowered to
   `feeCap`. The minimum is geth's `txpool.pricebump`, which Bor, reth, Erigon and Nethermind share: see
@@ -350,7 +350,11 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
   fails with `NotReplaceableYet` before.
 - On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
   sequence number. The minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource
-  fee. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next ledger.
+  fee. `replace` multiplies the last attempt that no node refused, and offers the `feeCharged` of a
+  `txInsufficientFee` refusal when it is higher: the fee that replaces what the validator queues. The answers of the
+  node are kept in memory by the `StellarSubmission` value, so a process that did not send the broadcasts multiplies
+  the last attempt. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next
+  ledger, and when the fee bump to offer is the one a node refused last, which the workflow sends again.
 
 `fill` exists on the `Counter` lanes:
 
@@ -557,10 +561,18 @@ Each chain adapter exports the `isFinal` of its errors for the `isFinal` option,
 | EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`. `broadcast`: `InvalidTransaction`                   |
 | Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`                |
 | Solana   | `SolanaSubmission.isFinal`   | `prepare`: `SolanaSimulationError`, `SolanaSignerError`. `sign`: `SolanaAttemptNotExpired` of a finalized attempt |
-| Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation` |
+| Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation`, or with `txFailed` and the code of an operation the envelope alone decides |
 
 No other error is final: any other refused broadcast does not prove that no node holds the transaction, so its
 attempt stays observed. [EVM clients](#evm-clients) lists what each refusal of an EVM node means.
+
+On Stellar, a validator checks each operation when it receives a transaction and answers `txFailed` with the code of
+the first operation it refuses. A code is final when every check that gives it reads the envelope alone, as
+`createAccountMalformed` or `paymentMalformed`: every validator then refuses the same bytes at every ledger. A code
+that reads the ledger, the protocol version or the Soroban settings of the network is not final, as `opBadAuth`,
+`opNoAccount`, `opNotSupported`, `setOptionsUnknownFlag` or `invokeHostFunctionMalformed`: a later ledger or an
+upgrade lets a validator take the same envelope. `StellarSubmission.isFinal` lists each code with the lines of
+[stellar-core v30.0.0](https://github.com/stellar/stellar-core/tree/v30.0.0/src/transactions) that give it.
 
 `TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
 `idempotencyKey`. A hook that fails or dies is delivered again on the `hookRetry` schedule and the step it guards waits: the
@@ -570,6 +582,10 @@ refusal, which cancels the submission on `Prepared` and on `Signed`. `Transactio
 `ClusterWorkflowEngine` with `SqlMessageStorage`, when the hook writes through the same `SqlClient`. The final event
 (`TransactionHooks.isFinal`) is where an application records the outcome: the engine deduplicates a business `key`
 only as long as it keeps the journal of the execution.
+
+The events of one execution arrive in order. On a `Lease` lane the lease is released before the final event is
+emitted, so the `Signed` event of the next execution of the account can arrive before the final event of the previous
+one.
 
 The engine keeps the journal of an execution for ever, and its `MessageRetention` also deletes the journal of
 suspended executions, which then sign again. [`Retention.layer`][retention] deletes the journal of the executions that
