@@ -47,11 +47,25 @@ jobs:
       - name: Start the Etherlink sandbox
         run: |
           # The private server, which has `produceBlock`, listens on the loopback of the container: the host network
-          # gives it to the tests. The sandbox starts from a snapshot of the shadownet it downloads, and `--fund`
-          # credits the faucet of `packages/evm/test/utils/worlds.ts`
-          docker run --detach --network host --entrypoint sh tezos/tezos-bare@sha256:671ebf1170dab2053b42345b4dce57eb68204b1ac9f4f43965685ace7bdfcd25 -c 'octez-evm-node init config --network shadownet --data-dir /tmp/etl --dont-track-rollup-node && octez-evm-node run sandbox --network shadownet --data-dir /tmp/etl --init-from-snapshot --rpc-addr 127.0.0.1 --rpc-port 8545 --private-rpc-port 8546 --fund 0x2cE83785eA09C1E9Bb01aA17e2D88E97B5e70957 --time-between-blocks none' # tezos/tezos-bare:octez-evm-node-v0.69
+          # gives it to the tests. `--fund` credits the faucet of `packages/evm/test/utils/worlds.ts`. The sandbox
+          # starts from the latest rolling snapshot of the shadownet, which it downloads from
+          # https://storage.googleapis.com/nl-sandboxes-etherlink--snapshots/etherlink-shadownet/rolling/etherlink-shadownet-rolling-latest.gz
+          # so the job depends on that bucket, and on a shadownet that octez-evm-node v0.69 can still read
+          docker run --detach --name etherlink --network host --entrypoint sh tezos/tezos-bare@sha256:671ebf1170dab2053b42345b4dce57eb68204b1ac9f4f43965685ace7bdfcd25 -c 'octez-evm-node init config --network shadownet --data-dir /tmp/etl --dont-track-rollup-node && octez-evm-node run sandbox --network shadownet --data-dir /tmp/etl --init-from-snapshot --rpc-addr 127.0.0.1 --rpc-port 8545 --private-rpc-port 8546 --fund 0x2cE83785eA09C1E9Bb01aA17e2D88E97B5e70957 --time-between-blocks none' # tezos/tezos-bare:octez-evm-node-v0.69
           block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
-          timeout 600 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 2; done"
+          answers() { curl --silent --fail --header 'content-type: application/json' --data "$block" http://127.0.0.1:8545 | grep --quiet result; }
+          for _ in $(seq 300); do
+            if answers; then exit 0; fi
+            if [ "$(docker inspect --format '{{.State.Running}}' etherlink)" != "true" ]; then break; fi
+            sleep 2
+          done
+          docker logs --tail 50 etherlink
+          if docker logs etherlink 2>&1 | grep --quiet 'snapshot import is finished'; then
+            echo "::error title=Etherlink sandbox::octez-evm-node imported the shadownet snapshot and did not start: see the log of the container above. The snapshot may be newer than octez-evm-node v0.69 can read."
+          else
+            echo "::error title=Etherlink snapshot::octez-evm-node could not download or import the shadownet snapshot (storage.googleapis.com/nl-sandboxes-etherlink--snapshots, etherlink-shadownet-rolling-latest.gz): see the log of the container above. The stories did not run, and no code of this repository is in cause."
+          fi
+          exit 1
       - name: Test
         run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
         env:
