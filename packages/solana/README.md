@@ -126,7 +126,9 @@ Endpoint fallback, the error reasons, the transaction statuses and confirmations
 
 ## Testnet suite
 
-`test/SolanaSubmission.devnet.test.ts` runs `SolanaSubmission` on Solana devnet, where an endpoint keeps a part of the ledger only. It is run by hand from the root of the repository, is skipped without its variables and is no CI job.
+`test/SolanaSubmission.devnet.test.ts` runs `SolanaSubmission` on Solana devnet, behind the endpoint of a provider. It is run by hand from the root of the repository, is skipped without its variables and is no CI job.
+
+The CI runs the behaviour stories of the workflow on a local validator (`test/SolanaSubmission.*.stories.test.ts`): the real expiry of an attempt, a second node whose ledger starts after a transaction landed, and a second node behind the chain. The devnet suite adds what no local node tells: what the endpoint of a provider answers to the requests of the `Expired` proof, whether its ledger is deep enough for it, and how long the proof takes there.
 
 | variable                   | value                                                                                                                                                                                                                                        |
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -191,7 +191,6 @@ jobs:
     env:
       SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
       SOLANA_RPC_NODE_URL: http://127.0.0.1:18899
-      SOLANA_RPC_NODE_SEED: ${{ runner.temp }}/seed.json
       SOLANA_RPC_NODE_CONTAINER: rpc-node
       # anzaxyz/agave:v3.1.14
       AGAVE_IMAGE: anzaxyz/agave@sha256:79009453984ae55192f630622980de07fe4e444bc443cb4c7e29d6ac4fb1fdb8
@@ -205,6 +204,7 @@ jobs:
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - name: Start solana-test-validator
         run: |
+          echo "SOLANA_RPC_NODE_SEED=$RUNNER_TEMP/seed.json" >> "$GITHUB_ENV"
           docker pull --quiet "$AGAVE_IMAGE" &
           pull=$!
           # the second node finds the validator at its gossip port

@@ -208,7 +208,8 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           )
         })
       ),
-    // the blockhash is read on the second node, at a slot its ledger holds
+    // The blockhash is read on the second node, at a slot its ledger holds. `prepare` simulates on the validator: the
+    // second node may not have replayed the funding of the account yet
     anAttemptIsSignedOnTheSecondNodeAndNeverSent: () =>
       step(
         "when",
@@ -217,10 +218,11 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           yield* need("PartialLedgerNode")
           const { chain } = yield* secondNode
           const intent = node.intentOf("never sent")
-          unsent = yield* Effect.gen(function*() {
-            const prepared = yield* node.submission.prepare(intent)
-            return yield* node.submission.sign({ intent, prepared, sequence: undefined, previous: [] })
-          }).pipe(Effect.provide(chain), Effect.orDie)
+          const prepared = yield* node.submission.prepare(intent).pipe(Effect.provide(node.validator), Effect.orDie)
+          unsent = yield* node.submission.sign({ intent, prepared, sequence: undefined, previous: [] }).pipe(
+            Effect.provide(chain),
+            Effect.orDie
+          )
         })
       ),
     theSecondNodeRunsAgain: () =>
