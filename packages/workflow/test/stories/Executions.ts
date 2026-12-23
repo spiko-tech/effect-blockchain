@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer"
 import type * as Schedule from "effect/Schedule"
 import * as Tracer from "effect/Tracer"
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+import * as Provider from "./Provider.ts"
 import type * as World from "./World.ts"
 
 export interface Options<Intent, Prepared, A extends Submission.Attempt<Hash, unknown>, Hash, Reason, E, R> {
@@ -38,8 +39,12 @@ export interface Options<Intent, Prepared, A extends Submission.Attempt<Hash, un
   // Runs in the `Signed` hook of each attempt of a key, before its broadcast: where a world changes the state of the
   // chain so that a signed transaction fails in its block
   readonly onSigned?: ((key: string, intent: World.Intent, attempt: A) => Effect.Effect<void>) | undefined
-  // the services of the chain, and what the engine needs beside them
+  // The services of the chain, and what the engine needs beside them: what the workflow runs on. In a world behind a
+  // provider it is built on the endpoints of `Provider.Current`
   readonly layer: Layer.Layer<R>
+  // The same services on the node itself, which `statusOf`, `broadcastAgain`, `nextSequence` and `deliver` run on:
+  // `layer` by default, and the layer without the provider in a world that has one
+  readonly direct?: Layer.Layer<R> | undefined
   // waits in the time of the world
   readonly until: (
     spans: () => number
@@ -50,6 +55,7 @@ type Shared = Pick<
   World.Session,
   | "start"
   | "release"
+  | "beforeNextAllocation"
   | "cancel"
   | "bump"
   | "outcome"
@@ -66,6 +72,7 @@ type Shared = Pick<
   | "deliver"
   | "refuseBroadcasts"
   | "until"
+  | "provider"
 >
 
 export interface Executions<A> extends Shared {
@@ -91,6 +98,7 @@ export const make = Effect.fnUntraced(function*<
   type ChainEvent = TransactionHooks.TransactionEvent<A, Hash, Reason, E>
   const { attemptOf, intentOf } = options
   const scope = yield* Effect.scope
+  const provider = yield* Provider.Current
   const activities = recordActivities()
   const until = options.until(activities.spans)
 
@@ -111,6 +119,8 @@ export const make = Effect.fnUntraced(function*<
     { readonly reached: Deferred.Deferred<void>; readonly released: Deferred.Deferred<void> }
   >()
   const intents = new Map<string, World.Intent>()
+  // what `beforeNextAllocation` was given, run once when the sequencer is next asked for a sequence
+  const beforeAllocation: Array<Effect.Effect<void>> = []
   // the attempt numbers of each key whose broadcasts are kept from the node, and the attempts kept so far
   const withheld = new Map<string, Set<number>>()
   const kept = new Map<string, Map<string, A>>()
@@ -184,11 +194,15 @@ export const make = Effect.fnUntraced(function*<
       Sequencer.Sequencer.of({
         ...inner,
         allocate: (allocation) =>
-          Effect.tap(inner.allocate(allocation), (sequence) =>
-            Effect.sync(() => {
-              if (sequence === undefined) return
-              allocations.push({ _tag: "Allocated", executionId: allocation.key, order: recorded++ })
-            })),
+          Effect.suspend(() => Effect.all(beforeAllocation.splice(0), { discard: true })).pipe(
+            Effect.andThen(inner.allocate(allocation)),
+            Effect.tap((sequence) =>
+              Effect.sync(() => {
+                if (sequence === undefined) return
+                allocations.push({ _tag: "Allocated", executionId: allocation.key, order: recorded++ })
+              })
+            )
+          ),
         release: (allocation) =>
           Effect.suspend(() => {
             allocations.push({ _tag: "Released", executionId: allocation.key, order: recorded++ })
@@ -212,6 +226,8 @@ export const make = Effect.fnUntraced(function*<
     ),
     scope
   )
+  // what a step reads the node with
+  const direct = options.direct === undefined ? context : yield* Layer.buildWithScope(options.direct, scope)
 
   type Outcome = TransactionWorkflow.Outcome<A, Hash, Reason, E>
   // the fibers of each key: one per start
@@ -301,6 +317,7 @@ export const make = Effect.fnUntraced(function*<
           yield* until(`the Signed hook of ${key}`, Effect.map(Deferred.isDone(hold.reached), (done) => done))
         }
       }),
+    beforeNextAllocation: (effect) => Effect.sync(() => void beforeAllocation.push(effect)),
     release: (key) =>
       Effect.suspend(() => {
         const hold = holds.get(key)
@@ -363,17 +380,17 @@ export const make = Effect.fnUntraced(function*<
       ).pipe(
         Effect.map((observation) => observation._tag),
         Effect.orDie,
-        Effect.provide(context)
+        Effect.provide(direct)
       ),
     // sent to the node itself: a story reads the answer of the node, not an injected one
     broadcastAgain: (attempt) =>
       Effect.suspend(() => options.submission.broadcast(raw(attempt))).pipe(
         Effect.match({ onSuccess: () => "Accepted" as const, onFailure: options.answerOf }),
-        Effect.provide(context)
+        Effect.provide(direct)
       ),
     nextSequence: lane._tag === "None"
       ? Effect.succeed(undefined)
-      : lane.floor.pipe(Effect.orDie, Effect.provide(context)),
+      : lane.floor.pipe(Effect.orDie, Effect.provide(direct)),
     withhold: (key, attempt) =>
       Effect.sync(() => void withheld.set(key, (withheld.get(key) ?? new Set<number>()).add(attempt))),
     deliver: (key) =>
@@ -382,7 +399,8 @@ export const make = Effect.fnUntraced(function*<
         withheld.delete(key)
         kept.delete(key)
         return Effect.forEach(attempts, (attempt) => options.submission.broadcast(attempt), { discard: true })
-      }).pipe(Effect.orDie, Effect.provide(context)),
+      }).pipe(Effect.orDie, Effect.provide(direct)),
+    provider: provider?.control ?? Provider.none,
     refuseBroadcasts: (count, refusal) =>
       Effect.sync(() => {
         for (let index = 0; index < count; index++) refusals.push(refusal)

@@ -26,6 +26,12 @@ export const run = <Capability extends string, World>(
             it(story.name, (context) => context.skip(reasons.join("; ")))
             continue
           }
+          const failure = Story.knownFailure(story, world)
+          if (failure !== undefined && (process.env.STORIES_KNOWN_FAILURES ?? "") === "") {
+            const reason = `known failure: ${failure}`
+            it(story.name, (context) => context.skip(reason))
+            continue
+          }
           it.effect(
             story.name,
             (context) =>

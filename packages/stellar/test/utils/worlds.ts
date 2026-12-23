@@ -13,6 +13,8 @@ import { StellarTransactionHash } from "@effect-blockchain/stellar/StellarTransa
 import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
 import type * as Core from "@effect-blockchain/workflow/test/stories/core/Story"
 import * as Executions from "@effect-blockchain/workflow/test/stories/Executions"
+import type * as FaultProxy from "@effect-blockchain/workflow/test/stories/FaultProxy"
+import * as Provider from "@effect-blockchain/workflow/test/stories/Provider"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
 import { Asset, Keypair, Operation, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
@@ -22,6 +24,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import { adminUrl, LEDGER_LIMIT, payment, poll, setLedgerLimit, url } from "./quickstart.ts"
 
 // The capabilities of the stories of this package: the ones of the shared stories, and `HoldInQueue`. With it, the
@@ -127,7 +130,8 @@ const declaration = World.declare({
     FillSequence: "a sequence number no transaction used leaves no gap: `StellarSubmission` has no `fill`",
     DropFromPool: "a validator drops a transaction only by itself, 4 ledgers after it queued it, and bans its hash",
     RaiseMinimumFee: "the base fee changes by a network upgrade, which every suite sharing the node would pay",
-    Reorganise: "a closed ledger is never reverted"
+    Reorganise: "a closed ledger is never reverted",
+    ...World.withoutProvider
   }
 })
 
@@ -169,10 +173,17 @@ const nodeAnswerOf = (sent: StellarRpc.StellarSentTransaction): NodeAnswer => {
   return { status: "ERROR", code: result.result.type, feeCharged: BigInt(result.feeCharged.toString()) }
 }
 
-const chainOf = (confirmations: number) =>
+const chainOf = (confirmations: number, provider?: Provider.Provider) =>
   StellarRelayer.layer({ confirmations, fees: () => ({ fee: FEE }) }).pipe(
     Layer.provideMerge(
-      StellarRpc.layer({ network: "StellarStandalone", endpoints: [{ name: "quickstart", url: Redacted.make(url) }] })
+      StellarRpc.layer({
+        network: "StellarStandalone",
+        endpoints: Arr.map(
+          provider?.endpoints ?? Arr.of({ name: "quickstart", url }),
+          (endpoint) => ({ name: endpoint.name, url: Redacted.make(endpoint.url) })
+        ),
+        ...provider?.rpc
+      })
     ),
     Layer.provide(FetchHttpClient.layer),
     Layer.orDie
@@ -224,6 +235,11 @@ const makeAccounts = Effect.gen(function*() {
 const open = (accounts: Effect.Success<typeof makeAccounts>) =>
   Effect.fnUntraced(function*(options: World.Options = {}) {
     const chain = yield* Layer.build(chainOf(options.confirmations ?? 0))
+    // what the workflow runs on: the provider of the world when it has one
+    const provider = yield* Provider.Current
+    const workflowChain = provider === undefined
+      ? chain
+      : yield* Layer.build(chainOf(options.confirmations ?? 0, provider))
     const signer = yield* accounts.take
     const { feeCapPercent, ...policy } = options.policy ?? {}
     // each key pays its own amount: two keys signing the same payments at the same sequence number, one after the
@@ -291,7 +307,8 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
           cause: "a broadcast the story makes fail for good"
         })
       },
-      layer: Layer.succeedContext(chain),
+      layer: Layer.succeedContext(workflowChain),
+      direct: Layer.succeedContext(chain),
       until
     })
     const provided = <A, E>(
@@ -455,6 +472,43 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
     nodes.set(session, node)
     return session
   })
+
+// the hash of no transaction: what the node answers for it is what a node answers for a transaction it never saw
+const NO_TRANSACTION = { hash: "0".repeat(64) }
+
+const latestLedgerOf = async (frozen: FaultProxy.Frozen) =>
+  Schema.decodeUnknownSync(Schema.Struct({ sequence: Schema.Number }))(await frozen("getLatestLedger")).sequence
+
+// What `Provider.withProxy` needs of Stellar RPC: the methods `StellarRelayer` sends for each role, and the reads a
+// node that lags answers from its own latest ledger. Every answer of Stellar RPC that reads the ledger carries the
+// latest ledger of the node, so a lagging node shows its own. The sequence number of an account is read with its
+// ledger entry
+export const provider: Provider.Options = {
+  upstream: url,
+  // the `latestLedger` of `getTransaction` and of `getLedgerEntries`
+  headInAnswers: true,
+  methods: {
+    broadcast: ["sendTransaction"],
+    sequence: ["getLedgerEntries"],
+    prepare: {
+      absent: "`prepare` sends no request for a classic payment at the fee this world sets: the ledger entry of the" +
+        " account, which it shares with the read of the sequence number, is read by `sign`"
+    },
+    transaction: ["getTransaction"],
+    freeze: [{ method: "getLatestLedger" }, { method: "getHealth" }, {
+      method: "getTransaction",
+      params: NO_TRANSACTION
+    }],
+    stale: {
+      getLatestLedger: "Frozen",
+      getHealth: "Frozen",
+      getLedgerEntries: {
+        stamped: async (frozen, result) => ({ ...(result as object), latestLedger: await latestLedgerOf(frozen) })
+      },
+      getTransaction: { unknown: (frozen) => frozen("getTransaction", NO_TRANSACTION) }
+    }
+  }
+}
 
 const name = "Stellar quickstart"
 

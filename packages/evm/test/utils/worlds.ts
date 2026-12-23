@@ -25,7 +25,10 @@ import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
 import * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
 import * as Executions from "@effect-blockchain/workflow/test/stories/Executions"
+import * as FaultProxy from "@effect-blockchain/workflow/test/stories/FaultProxy"
+import * as Provider from "@effect-blockchain/workflow/test/stories/Provider"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
+import * as Arr from "effect/Array"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
@@ -114,7 +117,8 @@ interface Node {
 // What no EVM world has, for the chain and for `EvmSubmission`
 const absent = {
   Expiry: "an EVM transaction carries no expiry: it is valid until its nonce is used",
-  FailInBlock: "a transfer between two accounts cannot fail in its block: this world deploys no contract"
+  FailInBlock: "a transfer between two accounts cannot fail in its block: this world deploys no contract",
+  ...World.withoutProvider
 }
 
 // What every EVM world has: `Executions.make` withholds and refuses the broadcasts, `EvmSubmission.isFinal` accepts
@@ -128,14 +132,25 @@ const shared = [
   "ForeignTransaction"
 ] as const
 
-const chainOf = (node: Pick<Node, "name" | "url" | "network">, options: Parameters<typeof EvmRelayer.layer>[0]) =>
-  EvmRelayer.layer(options).pipe(
+// the relayer and the RPC of the node, or of the provider in front of it
+const chainOf = (
+  node: Pick<Node, "name" | "url" | "network">,
+  options: Parameters<typeof EvmRelayer.layer>[0],
+  provider?: Provider.Provider
+) => {
+  const endpoints: Arr.NonEmptyReadonlyArray<Provider.Endpoint> = provider?.endpoints ?? [node]
+  return EvmRelayer.layer(options).pipe(
     Layer.provideMerge(
-      EvmRpc.layer({ network: node.network, endpoints: [{ name: node.name, url: Redacted.make(node.url) }] })
+      EvmRpc.layer({
+        network: node.network,
+        endpoints: Arr.map(endpoints, ({ name, url }) => ({ name, url: Redacted.make(url) })),
+        ...provider?.rpc
+      })
     ),
     Layer.provide(FetchHttpClient.layer),
     Layer.orDie
   )
+}
 
 // Transfers from the account of `key`, which the node funds at its genesis, with the relayer of the node: it reads
 // the nonce and estimates the gas. It answers once the node has taken the transaction
@@ -533,9 +548,11 @@ const open = (node: Node) =>
     yield* node.fund(signer.address, balance)
     // what the fee strategy answers: a raise of the minimum fee of the node moves it
     const market = { current: MARKET }
-    const chain = yield* Layer.build(
-      chainOf(node, { confirmations: options.confirmations ?? 0, fees: () => market.current })
-    )
+    const relayer = { confirmations: options.confirmations ?? 0, fees: () => market.current }
+    const chain = yield* Layer.build(chainOf(node, relayer))
+    // what the workflow runs on: the provider of the world when it has one
+    const provider = yield* Provider.Current
+    const provided = provider === undefined ? chain : yield* Layer.build(chainOf(node, relayer, provider))
     const call = callOf(node.url)
     const { feeCapPercent, ...policy } = options.policy ?? {}
     // Each key transfers its own amount: two keys signing the same call at the same nonce, one after the other, would
@@ -589,7 +606,8 @@ const open = (node: Node) =>
           cause: "a broadcast the story makes fail for good"
         })
       },
-      layer: Layer.succeedContext(chain),
+      layer: Layer.succeedContext(provided),
+      direct: Layer.succeedContext(chain),
       until
     })
     const session: Session = {
@@ -675,6 +693,42 @@ const definitionOf = (
 export const anvilWorld: World.Definition = definitionOf(anvil, "ANVIL_RPC_URL")
 
 export const gethWorld: World.Definition = definitionOf(geth, "GETH_RPC_URL")
+
+// the params of `eth_getTransactionCount`: the address, then a block number or a tag
+const TransactionCountParams = Schema.Tuple([Schema.String, Schema.String])
+
+// What `Provider.withProxy` needs of an EVM node: the methods `EvmRelayer` sends for each role, and the reads a node
+// that lags answers from its own head. Such a node counts the transactions of an account at that head, holds no
+// receipt and no transaction it has not seen yet, and answers go-ethereum's `header not found` for a later block
+export const providerOf = (variable: string): Provider.Options => ({
+  upstream: process.env[variable] ?? "",
+  headInAnswers: {
+    absent: "`eth_getTransactionReceipt` and `eth_getTransactionByHash` answer `null` for a transaction the node does" +
+      " not know, without the head of that node"
+  },
+  methods: {
+    broadcast: ["eth_sendRawTransaction"],
+    sequence: ["eth_getTransactionCount"],
+    prepare: ["eth_estimateGas"],
+    transaction: ["eth_getTransactionReceipt", "eth_getTransactionByHash"],
+    freeze: [{ method: "eth_blockNumber" }],
+    stale: {
+      eth_blockNumber: "Frozen",
+      eth_getTransactionCount: {
+        atHead: async (frozen, { params }) => {
+          const [address, block] = Schema.decodeUnknownSync(TransactionCountParams)(params)
+          const head = BigInt(String(await frozen("eth_blockNumber")))
+          if (!block.startsWith("0x")) return [address, hex(head)]
+          return BigInt(block) <= head
+            ? [address, block]
+            : new FaultProxy.ErrorReply({ code: -32000, message: "header not found" })
+        }
+      },
+      eth_getTransactionReceipt: { unknown: () => null },
+      eth_getTransactionByHash: { unknown: () => null }
+    }
+  }
+})
 
 export const rethWorld: World.Definition = definitionOf(reth, "RETH_RPC_URL")
 

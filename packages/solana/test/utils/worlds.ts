@@ -21,7 +21,9 @@ import type * as SolanaSigner from "@effect-blockchain/solana/SolanaSigner"
 import * as SolanaSubmission from "@effect-blockchain/solana/SolanaSubmission"
 import type * as Core from "@effect-blockchain/workflow/test/stories/core/Story"
 import * as Executions from "@effect-blockchain/workflow/test/stories/Executions"
+import * as Provider from "@effect-blockchain/workflow/test/stories/Provider"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
+import * as Arr from "effect/Array"
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
@@ -85,6 +87,9 @@ const alpenglow = url === "" ? false : await fetch(url, {
   return account !== null && Buffer.from(account.data[0], "base64")[0] === 1
 })
 
+// the params of `getSignatureStatuses`: the signatures, then the config
+const SignatureStatusesParams = Schema.Tuple([Schema.Array(Schema.String), Schema.Unknown])
+
 const SeedFile = Schema.fromJsonString(Schema.toCodecJson(SolanaSubmission.SolanaAttempt))
 
 // the attempt that landed before the second node took its snapshot
@@ -108,7 +113,8 @@ const shared = World.declare({
     Reorganise: "a validator alone never leaves a block it produced",
     RefuseBroadcastForGood: "`SolanaSubmission.isFinal` accepts no error of `broadcast`",
     FailInBlock: "the preflight of `broadcast` refuses a transaction that would fail in its block",
-    ForeignTransaction: "a transaction carries no sequence that another one could use"
+    ForeignTransaction: "a transaction carries no sequence that another one could use",
+    ...World.withoutProvider
   }
 })
 
@@ -224,12 +230,13 @@ const until = (slot: Effect.Effect<bigint>) => () => (what: string, condition: E
 export const timeout = 600_000
 
 const open = Effect.fnUntraced(function*(options: World.Options = {}) {
-  const validator = yield* Layer.build(
-    layerOf({ name: "validator", url }, {
-      confirmations: options.confirmations ?? 0,
-      fees: () => ({ computeUnitPrice: PRICE })
-    }).pipe(Layer.orDie)
-  )
+  const relayer = { confirmations: options.confirmations ?? 0, fees: () => ({ computeUnitPrice: PRICE }) }
+  const validator = yield* Layer.build(layerOf({ name: "validator", url }, relayer).pipe(Layer.orDie))
+  // what the workflow runs on: the provider of the world when it has one
+  const provider = yield* Provider.Current
+  const provided = provider === undefined
+    ? validator
+    : yield* Layer.build(layerOf({ name: "validator", url }, relayer, provider).pipe(Layer.orDie))
   const signer = yield* funded.pipe(Effect.provide(validator), Effect.orDie)
   const recipient = (yield* Effect.orDie(generate)).address
   const { feeCapPercent, ...policy } = options.policy ?? {}
@@ -290,7 +297,8 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
         cause: "a broadcast the story makes fail"
       })
     },
-    layer: Layer.succeedContext(validator),
+    layer: Layer.succeedContext(provided),
+    direct: Layer.succeedContext(validator),
     until: until(Effect.orDie(Context.get(validator, SolanaRpc.SolanaRpc).getSlot({ commitment: "confirmed" })))
   })
   const rpc = Context.get(validator, SolanaRpc.SolanaRpc)
@@ -357,6 +365,44 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
   })
   return session
 })
+
+// What `Provider.withProxy` needs of a Solana node: the methods `SolanaRelayer` sends for each role, and the reads a
+// node that lags answers at its own slot. Such a node knows no signature it has not processed yet
+export const provider: Provider.Options = {
+  upstream: url,
+  // the `context.slot` of `getSignatureStatuses`
+  headInAnswers: true,
+  methods: {
+    broadcast: ["sendTransaction"],
+    sequence: [],
+    prepare: ["simulateTransaction"],
+    transaction: ["getSignatureStatuses"],
+    freeze: [
+      ...(["processed", "confirmed", "finalized"] as const).map((commitment) => ({
+        method: "getSlot",
+        params: [{ commitment }]
+      })),
+      { method: "getEpochInfo", params: [{ commitment: "finalized" }] },
+      { method: "getLatestBlockhash", params: [{ commitment: "confirmed" }] },
+      { method: "getFirstAvailableBlock" },
+      { method: "minimumLedgerSlot" }
+    ],
+    stale: {
+      getSlot: "Frozen",
+      getBlockHeight: "Frozen",
+      getEpochInfo: "Frozen",
+      getLatestBlockhash: "Frozen",
+      getFirstAvailableBlock: "Frozen",
+      minimumLedgerSlot: "Frozen",
+      getSignatureStatuses: {
+        unknown: async (frozen, { params }) => ({
+          context: { slot: await frozen("getSlot", [{ commitment: "processed" }]) },
+          value: Arr.map(Schema.decodeUnknownSync(SignatureStatusesParams)(params)[0], () => null)
+        })
+      }
+    }
+  }
+}
 
 const name = alpenglow ? "a Solana validator under Alpenglow" : "a Solana validator"
 
