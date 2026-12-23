@@ -266,6 +266,8 @@ describe("SolanaRelayer", () => {
       // its processed slot is past the closing block, on a fork that may be dropped: only its finalized slot counts
       expect(yield* guarded({ lowestSlot: 0, slot: 132, finalizedSlot: 99 })).toStrictEqual(notFound)
       expect(yield* guarded({ lowestSlot: 0, slot: 132, finalizedSlot: 100 })).toStrictEqual(expired)
+      // one URL answers the finalized slot from a node at the closing block and the status from a node behind it
+      expect(yield* guarded({ lowestSlot: 0, slot: 99, finalizedSlot: 100 })).toStrictEqual(notFound)
       // without blockhashSlot the ledger is not read
       expect(yield* statusOf({ head: 100, height: 51, proof: { lowestSlot: 90 } }, undefined, 50)).toStrictEqual(
         expired
@@ -318,6 +320,28 @@ describe("SolanaRelayer", () => {
         "getSignatureStatuses",
         "getRetainedSignatureStatus"
       ])
+    }))
+
+  it.effect("with includedAt, is Included at that slot again while the answering node has not reached it", () =>
+    Effect.gen(function*() {
+      const read = (node: Node, lastValidBlockHeight?: bigint) =>
+        setup(node).run((relayer) =>
+          relayer.fetchTransactionStatus({ hash: HASH, includedAt: BigInt(100), lastValidBlockHeight })
+        )
+      const included = { _tag: "Included", block: BigInt(100) }
+      // the node that answered the status is behind the slot of the transaction
+      expect(yield* read({ head: 99 })).toStrictEqual(included)
+      expect(yield* read({ head: 120, statusSlot: 99 })).toStrictEqual(included)
+      // a node that reached the slot no longer knows the transaction: its block left the chain
+      expect(yield* read({ head: 100 })).toStrictEqual({ _tag: "NotFound" })
+      expect(yield* read({ head: 120 })).toStrictEqual({ _tag: "NotFound" })
+      // a node behind the slot proves no expiry either
+      expect(yield* read({ head: 99, height: 51 }, BigInt(50))).toStrictEqual(included)
+      // a status the node knows is answered as without the option
+      expect(yield* read({ head: 101, status: status(101, "confirmed") })).toStrictEqual({
+        _tag: "Included",
+        block: BigInt(101)
+      })
     }))
 
   it.effect("reads the finalized block before the status, and only with lastValidBlockHeight", () =>

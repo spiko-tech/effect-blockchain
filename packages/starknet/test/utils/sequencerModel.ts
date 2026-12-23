@@ -63,6 +63,7 @@ const INVALID_NONCE = { code: 52, message: "Invalid transaction nonce" }
 const DUPLICATE_TX = { code: 59, message: "A transaction with the same hash already exists in the mempool" }
 const UNEXPECTED = { code: 63, message: "An unexpected error occurred" }
 const TXN_HASH_NOT_FOUND = { code: 29, message: "Transaction hash not found" }
+const BLOCK_NOT_FOUND = { code: 24, message: "Block not found" }
 const VALIDATION_FAILURE = { code: 55, message: "Account validation failed" }
 
 interface WireTransaction {
@@ -111,6 +112,8 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
   const history = new Map<bigint, Array<{ readonly block: bigint; readonly nonce: bigint }>>()
   const pool = new Map<string, Pooled>()
   const landed = new Map<string, bigint>()
+  // the transactions of each block, in their order
+  const blocks = new Map<bigint, Array<Pooled>>()
 
   const nonceOf = (address: bigint) => nonces.get(address) ?? BigInt(0)
   const pooledAt = (address: bigint, nonce: bigint) =>
@@ -210,6 +213,8 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
   const produceBlock = () => {
     evict()
     head += BigInt(1)
+    const block: Array<Pooled> = []
+    blocks.set(head, block)
     for (const address of new Set([...pool.values()].map((each) => each.address))) {
       let nonce = nonceOf(address)
       // a nonce the mempool does not hold, or holds under the price of the block, keeps the later ones waiting
@@ -217,6 +222,7 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
         if (next.l2GasPrice < l2GasPrice) break
         pool.delete(next.hash)
         landed.set(next.hash, head)
+        block.push(next)
         nonce += BigInt(1)
       }
       if (nonce === nonceOf(address)) continue
@@ -231,6 +237,28 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
     return moves[moves.length - 1]?.nonce ?? BigInt(0)
   }
 
+  const numberOf = (block: BlockId) => typeof block === "string" ? head : BigInt(block.block_number)
+  // a block above the head, which a node answers with `BLOCK_NOT_FOUND`
+  const unknownBlock = (block: BlockId) => numberOf(block) > head
+
+  const header = (block: bigint) => ({
+    status: "ACCEPTED_ON_L2",
+    block_number: Number(block),
+    block_hash: hex(block),
+    parent_hash: hex(block - BigInt(1)),
+    timestamp: 0
+  })
+
+  const receiptOf = (hash: string) => ({
+    type: "INVOKE",
+    transaction_hash: hash,
+    actual_fee: { amount: "0x0", unit: "FRI" },
+    finality_status: "ACCEPTED_ON_L2",
+    execution_status: "SUCCEEDED",
+    messages_sent: [],
+    events: []
+  })
+
   const handle: Model["handle"] = (method, params) => {
     switch (method) {
       case "starknet_chainId":
@@ -238,7 +266,32 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
       case "starknet_blockNumber":
         return { result: Number(head) }
       case "starknet_getNonce":
+        if (unknownBlock(params.block_id)) return { error: BLOCK_NOT_FOUND }
         return { result: hex(nonceAt(BigInt(params.contract_address), params.block_id)) }
+      case "starknet_getBlockWithTxHashes": {
+        if (unknownBlock(params.block_id)) return { error: BLOCK_NOT_FOUND }
+        const number = numberOf(params.block_id)
+        return { result: { ...header(number), transactions: (blocks.get(number) ?? []).map((each) => each.hash) } }
+      }
+      case "starknet_getBlockWithReceipts": {
+        if (unknownBlock(params.block_id)) return { error: BLOCK_NOT_FOUND }
+        const number = numberOf(params.block_id)
+        return {
+          result: {
+            ...header(number),
+            transactions: (blocks.get(number) ?? []).map((each) => ({
+              transaction: {
+                type: "INVOKE",
+                version: "0x3",
+                sender_address: hex(each.address),
+                nonce: hex(each.nonce),
+                tip: hex(each.tip)
+              },
+              receipt: receiptOf(each.hash)
+            }))
+          }
+        }
+      }
       // the model runs nothing: an `INVOKE` uses the same gas whatever it calls
       case "starknet_estimateFee":
         return {
@@ -265,19 +318,7 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
         const hash = String(params.transaction_hash)
         const block = landed.get(hash)
         if (block === undefined) return { error: TXN_HASH_NOT_FOUND }
-        return {
-          result: {
-            type: "INVOKE",
-            transaction_hash: hash,
-            block_number: Number(block),
-            block_hash: hex(block),
-            actual_fee: { amount: "0x0", unit: "FRI" },
-            finality_status: "ACCEPTED_ON_L2",
-            execution_status: "SUCCEEDED",
-            messages_sent: [],
-            events: []
-          }
-        }
+        return { result: { ...receiptOf(hash), block_number: Number(block), block_hash: hex(block) } }
       }
       default:
         return { error: { code: -32601, message: "Method not found" } }

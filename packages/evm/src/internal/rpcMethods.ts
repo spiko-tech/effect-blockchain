@@ -57,6 +57,14 @@ export const getBlockByNumberFull = JsonRpc.method({
 })
 
 /** @internal */
+export const getBlockHashesByNumber = JsonRpc.method({
+  name: "eth_getBlockByNumber",
+  params: Schema.Tuple([QuantityFromHex, Schema.Literal(false)]),
+  // the transaction hashes alone: `null` when the node does not know the block
+  result: Schema.NullOr(Schema.Struct({ number: QuantityFromHex, transactions: Schema.Array(EvmTransactionHash) }))
+})
+
+/** @internal */
 export const getBlockReceipts = JsonRpc.method({
   name: "eth_getBlockReceipts",
   params: Schema.Tuple([QuantityFromHex]),

@@ -198,6 +198,12 @@ export interface EvmSubmission extends Base {
 // see the header of `EvmRelayer`
 const MINIMUM_REPLACEMENT_PERCENT = BigInt(110)
 
+// A read of a proof, or `undefined` when no endpoint answers it: a block the endpoint has not reached, a state it no
+// longer has (go-ethereum answers `header not found` and `missing trie node` with the code -32000), or an endpoint
+// that is down. A proof with a read missing concludes nothing, and `observe` runs again at the next poll
+const unlessUnanswered = <A>(read: Effect.Effect<A, EvmRpc.EvmRpcError>): Effect.Effect<A | undefined> =>
+  Effect.catch(read, () => Effect.succeed(undefined))
+
 const raise = (fee: bigint, percent: bigint): bigint =>
   BigInt_.max((fee * percent + BigInt(99)) / BigInt(100), fee + BigInt(1))
 
@@ -245,10 +251,19 @@ const replacementFees = Effect.fnUntraced(function*<E, R>(
  *   values again gives the same transaction.
  * - `broadcast`: `EvmRelayer.broadcast`, which is idempotent.
  * - `observe`: reads `EvmRelayer.fetchConfirmedNonce`, then the status of every attempt, and folds them with
- *   `Submission.observationOf`. It answers `SequenceTaken` when the confirmed nonce is above the nonce of the
- *   attempts, none of them has a receipt, and an endpoint whose head has reached the confirmed block has no receipt
- *   for any of them either. The nonce is read first, and the receipts are read again at that block, because another
- *   endpoint, behind the one that answered the nonce, may not have the block of an attempt yet.
+ *   `Submission.observationOf`. When the confirmed nonce is above the nonce of the attempts and none of them has a
+ *   receipt, it looks for the transaction that used the nonce: it finds the block where the nonce of the account
+ *   passed it with `Submission.sequenceBlock` over `eth_getTransactionCount`, reads that block, and looks in it for
+ *   the transaction of the account at that nonce. An attempt found there is the observation, and any other
+ *   transaction is `SequenceTaken`, with its hash as `usedBy`. A block that holds no such transaction, a block or a
+ *   state no endpoint has, and 64 reads of the nonce without the block prove nothing: the observation stays as the
+ *   statuses give it. This is the case when the nonce was used before the state history of every endpoint, 128
+ *   blocks on a go-ethereum full node, until an endpoint that has that history is configured. It is also the case
+ *   when an EIP-7702 authorization of the account, or a contract its delegated code creates, used the nonce: no
+ *   transaction of the account holds it, and the execution is ended with `Workflow.interrupt`. After an `Included`
+ *   observation given as `last`, it answers that the attempt left its block only when the block at that height no
+ *   longer holds it. See
+ *   [Load-balanced providers](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#load-balanced-providers).
  * - `replace`: signs the intent again at the same nonce and gas. Each fee is the fee of the last attempt times the
  *   higher of `policy.feeMultiplier` and 1.1, the least a node accepts, rounded up and at least 1 wei above, and at
  *   least the fee of a new `EvmRelayer.estimateFees` when that one is higher. `policy.feeCap` is in wei per gas and
@@ -285,6 +300,54 @@ export const make = (options: {
     return { ...signed, gas, fees } satisfies EvmAttempt
   })
 
+  // What the transaction that used the nonce of `attempts` proves, from the block that holds it: an attempt in a
+  // block, or another transaction of the account. `confirmed` is a block where the nonce is read as used. The statuses
+  // of the attempts prove nothing here, as a node behind the block of an attempt has no receipt for it. Each read
+  // below is asked without a head to reach, and one that no endpoint answers gives no conclusion: a node answers a
+  // block or a state it has, or none
+  const nonceUse = Effect.fnUntraced(function*(
+    rpc: EvmRpc.EvmRpc["Service"],
+    attempts: Arr.NonEmptyReadonlyArray<EvmAttempt>,
+    confirmed: bigint
+  ): Effect.fn.Return<EvmObservation | undefined, EvmRpc.EvmRpcError> {
+    const { nonce } = Arr.headNonEmpty(attempts)
+    const number = yield* Submission.sequenceBlock({
+      sequence: nonce,
+      block: confirmed,
+      counterAt: (block) => unlessUnanswered(rpc.request(RpcMethods.getTransactionCount, [address, block]))
+    })
+    if (number === undefined) return undefined
+    const block = yield* unlessUnanswered(rpc.request(RpcMethods.getBlockByNumberFull, [number, true]))
+    if (block === undefined || block === null || block.number !== number) return undefined
+    // the block is the proof, whichever node answered it: it holds the one transaction of the account at this nonce
+    const user = block.transactions.find((transaction) => transaction.from === address && transaction.nonce === nonce)
+    if (user === undefined) return undefined
+    if (!attempts.some(({ hash }) => hash === user.hash)) {
+      return { _tag: "SequenceTaken", block: confirmed, usedBy: user.hash }
+    }
+    // the receipt tells whether the attempt succeeded: a node behind its block has none, and the next read asks again
+    const receipt = yield* rpc.getTransactionReceipt({ hash: user.hash })
+    if (receipt === null) return undefined
+    return receipt.blockNumber > confirmed
+      ? { _tag: "Included", hash: user.hash, block: receipt.blockNumber }
+      : receipt.status === 1
+      ? { _tag: "Confirmed", hash: user.hash, block: receipt.blockNumber }
+      : { _tag: "Failed", hash: user.hash, block: receipt.blockNumber, reason: undefined }
+  })
+
+  // Whether the block at the height of `included` no longer holds its attempt: another block took its place. A node
+  // that has no block at that height yet, as one behind the node that answered `included`, proves nothing
+  const leftBlock = (
+    rpc: EvmRpc.EvmRpc["Service"],
+    included: { readonly hash: EvmTransactionHash; readonly block: bigint }
+  ) =>
+    Effect.map(
+      unlessUnanswered(rpc.request(RpcMethods.getBlockHashesByNumber, [included.block, false])),
+      (block) =>
+        block !== undefined && block !== null && block.number === included.block &&
+        !block.transactions.includes(included.hash)
+    )
+
   // the fees of the market, or none when the node refuses to simulate `call`: its attempts can still land
   const marketFees = (relayer: EvmRelayer.EvmRelayer["Service"], call: EvmIntent) =>
     relayer.estimateFees({ address, ...call }).pipe(
@@ -315,7 +378,7 @@ export const make = (options: {
     sign: ({ intent, prepared, sequence }) => signAttempt(intent, sequence, prepared.gas, prepared.fees),
     broadcast: (attempt) =>
       Effect.flatMap(EvmRelayer.EvmRelayer, (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))),
-    observe: Effect.fnUntraced(function*({ attempts }) {
+    observe: Effect.fnUntraced(function*({ attempts, last }) {
       const relayer = yield* EvmRelayer.EvmRelayer
       // read before the statuses: an endpoint that answers both shows the receipt of an attempt this nonce counts
       const confirmed = yield* relayer.fetchConfirmedNonce({ address })
@@ -326,28 +389,12 @@ export const make = (options: {
           { concurrency: "unbounded" }
         )
       )
-      if ("hash" in observation || confirmed.nonce <= Arr.headNonEmpty(attempts).nonce) return observation
-      // the statuses may come from an endpoint behind `confirmed.block`: only one that reached it can tell that the
-      // transaction using the nonce is none of the attempts
+      if ("hash" in observation) return observation
       const rpc = yield* EvmRpc.EvmRpc
-      const receipts = yield* Effect.forEach(
-        attempts,
-        ({ hash }) => rpc.requestAt(RpcMethods.getTransactionReceipt, [hash], confirmed.block),
-        { concurrency: "unbounded" }
-      )
-      // a receipt the status reads missed is the observation: answering the stale one would hide it on every poll
-      const found = attempts.flatMap(({ hash }, index) => {
-        const receipt = receipts[index] ?? null
-        if (receipt === null) return []
-        const block = receipt.blockNumber
-        const status: EvmRelayer.EvmTransactionStatus = block > confirmed.block
-          ? { _tag: "Included", block }
-          : receipt.status === 1
-          ? { _tag: "Confirmed", block }
-          : { _tag: "Failed", block, reason: undefined }
-        return [{ hash, status }]
-      })
-      return found.length === 0 ? { _tag: "SequenceTaken", block: confirmed.block } : Submission.observationOf(found)
+      const next = confirmed.nonce <= Arr.headNonEmpty(attempts).nonce
+        ? observation
+        : (yield* nonceUse(rpc, attempts, confirmed.block)) ?? observation
+      return yield* Submission.keepIncluded({ last, next, left: (included) => leftBlock(rpc, included) })
     }),
     replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
       const relayer = yield* EvmRelayer.EvmRelayer

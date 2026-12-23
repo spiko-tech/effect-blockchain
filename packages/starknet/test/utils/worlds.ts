@@ -465,9 +465,25 @@ const NonceParams = Schema.Struct({
   contract_address: Schema.String
 })
 
+const BlockParams = Schema.Struct({
+  block_id: Schema.Union([Schema.String, Schema.Struct({ block_number: Schema.Number })])
+})
+
 // `TXN_HASH_NOT_FOUND` and, for a block a lagging node has not reached, `BLOCK_NOT_FOUND` (24) of the Starknet JSON-RPC
 // spec v0.10 (starknet_api_openrpc.json)
 const hashNotFound = () => new FaultProxy.ErrorReply({ code: 29, message: "Transaction hash not found" })
+
+// a block by its number: `BLOCK_NOT_FOUND` above the head of the lagging node, and the block it holds otherwise
+const blockOfALaggingNode: Extract<FaultProxy.Stale, { readonly unknown: unknown }>["unknown"] = async (
+  frozen,
+  { method, params }
+) => {
+  const { block_id: block } = Schema.decodeUnknownSync(BlockParams)(params)
+  const head = Number(await frozen("starknet_blockNumber"))
+  return typeof block !== "string" && block.block_number > head
+    ? new FaultProxy.ErrorReply({ code: 24, message: "Block not found" })
+    : await frozen(method, params)
+}
 
 // What `Provider.withProxy` needs of a Starknet node: the methods `StarknetRelayer` sends for each role, and the reads
 // a node that lags answers from its own head. Such a node reads a nonce at that head, and answers an error for a
@@ -497,7 +513,9 @@ export const providerOf = (upstream: string): Provider.Options => ({
         }
       },
       starknet_getTransactionStatus: { unknown: hashNotFound },
-      starknet_getTransactionReceipt: { unknown: hashNotFound }
+      starknet_getTransactionReceipt: { unknown: hashNotFound },
+      starknet_getBlockWithTxHashes: { unknown: blockOfALaggingNode },
+      starknet_getBlockWithReceipts: { unknown: blockOfALaggingNode }
     }
   }
 })
@@ -539,10 +557,12 @@ const devnet = (url: string): Node => {
     produceBlock: () => call("devnet_createBlock", {}),
     dropFromPool: never("DropFromPool"),
     raiseMinimumFee: never("RaiseMinimumFee"),
-    // `devnet_abortBlocks` removes the block with its transactions, which the node then no longer knows
+    // `devnet_abortBlocks` removes the block with its transactions, which the node then no longer knows: the block
+    // that takes its place holds no transaction
     reorganise: Effect.gen(function*() {
       const head = yield* call<number>("starknet_blockNumber", [])
       yield* call("devnet_abortBlocks", { starting_block_id: { block_number: head } })
+      yield* call("devnet_createBlock", {})
     })
   }
 }

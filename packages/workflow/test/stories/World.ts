@@ -183,7 +183,13 @@ export type Outcome =
     readonly block: bigint
     readonly attempts: ReadonlyArray<Attempt>
   }
-  | { readonly _tag: "SequenceTaken"; readonly block: bigint; readonly attempts: ReadonlyArray<Attempt> }
+  | {
+    readonly _tag: "SequenceTaken"
+    readonly block: bigint
+    // the transaction that used the sequence, on a chain whose adapter names it
+    readonly usedBy?: string
+    readonly attempts: ReadonlyArray<Attempt>
+  }
   | { readonly _tag: "Rejected" }
   | {
     readonly _tag: "Cancelled"
@@ -310,7 +316,9 @@ export interface Session {
   readonly dropFromPool: (attempt: Attempt) => Effect.Effect<void>
   // `RaiseMinimumFee`: the node now takes into a block only what pays `percent` of the fee the first attempts paid
   readonly raiseMinimumFee: (percent: number) => Effect.Effect<void>
-  // `Reorganise`: the last block leaves the chain, and the node does not put its transactions back in its pool
+  // `Reorganise`: the last block leaves the chain, and the node does not put its transactions back in its pool. A
+  // real node has a block without them at that height afterwards: an adapter cannot tell a shorter chain from a node
+  // that lags
   readonly reorganise: Effect.Effect<void>
   // `ReplaceByFee`: another signer of the account sends a transaction at the sequence of the last attempt of the key,
   // paying `percent` of its fee. It answers the hash

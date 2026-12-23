@@ -752,11 +752,11 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         "then",
         `${key} ends with its sequence taken by a transaction that is none of its attempts`,
         Effect.gen(function*() {
-          expect(yield* outcomeOf(key)).toStrictEqual({
-            _tag: "SequenceTaken",
-            block: expect.any(BigInt),
-            attempts: [first(key)]
-          })
+          const outcome = yield* outcomeOf(key)
+          const { usedBy, ...rest } = outcome._tag === "SequenceTaken" ? outcome : { ...outcome, usedBy: undefined }
+          expect(rest).toStrictEqual({ _tag: "SequenceTaken", block: expect.any(BigInt), attempts: [first(key)] })
+          // the transaction the outcome names, on a chain whose adapter names it, is none of the attempts
+          expect(session.attempts(key).map((attempt) => attempt.hash)).not.toContain(usedBy)
         })
       ),
     noFillerWasSigned: (key: string) =>
@@ -931,8 +931,12 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
       ),
     // The transaction of the key is in a confirmed block of the node, which the provider does not show. The workflow
     // reads the provider `reads` more times, and sends the attempt again when the story gave a `rebroadcastAfter`:
-    // it ends nothing, signs nothing and tells its hooks nothing new
-    itConcludesNothingWhileTheProviderLags: (key: string, options: { readonly rebroadcast: boolean }) =>
+    // it ends nothing, signs nothing and tells its hooks nothing new. With `orConfirms`, the provider shows the blocks
+    // of the node: an adapter that reads the transaction there may confirm it, and nothing else
+    itConcludesNothingWhileTheProviderLags: (
+      key: string,
+      options: { readonly rebroadcast: boolean; readonly orConfirms?: boolean }
+    ) =>
       step(
         "then",
         `the node confirms the transaction of ${key}, and the workflow concludes nothing from the lagging provider${
@@ -954,8 +958,12 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
               (lagging() >= before.reads + 10 && (!options.rebroadcast || rebroadcasts() > before.rebroadcasts))
             )
           )
-          expect(execution()?.ended === true ? yield* session.outcome(key) : "no conclusion").toBe("no conclusion")
           expect(session.attempts(key)).toStrictEqual([attempt])
+          if (options.orConfirms === true && execution()?.ended === true) {
+            expect(yield* session.outcome(key)).toMatchObject({ _tag: "Confirmed", hash: attempt.hash })
+            return
+          }
+          expect(execution()?.ended === true ? yield* session.outcome(key) : "no conclusion").toBe("no conclusion")
           expect(tags(key)).toStrictEqual(["Prepared", "Signed", "Broadcast"])
         })
       ),

@@ -279,10 +279,14 @@ const executeCalldata = (calls: ReadonlyArray<StarknetRelayer.StarknetCall>): Re
 
 const NO_BOUND = { maxAmount: BigInt(0), maxPricePerUnit: BigInt(0) }
 
-const isAccepted = (status: { readonly finalityStatus: string }) =>
-  status.finalityStatus === "ACCEPTED_ON_L2" || status.finalityStatus === "ACCEPTED_ON_L1"
+const CONTRACT_NOT_FOUND = 20
 
-const TXN_HASH_NOT_FOUND = 29
+// A read of a proof, or `undefined` when no endpoint answers it: a block the endpoint has not reached, which a node
+// answers with `BLOCK_NOT_FOUND`, a state it no longer has, or an endpoint that is down. A proof with a read missing
+// concludes nothing, and `observe` runs again at the next poll
+const unlessUnanswered = <A>(
+  read: Effect.Effect<A, StarknetRpc.StarknetRpcError>
+): Effect.Effect<A | undefined> => Effect.catch(read, () => Effect.succeed(undefined))
 
 /**
  * Whether `error` proves that `step` can never succeed, for the `isFinal` of `TransactionWorkflow.make`. It reads only
@@ -344,9 +348,16 @@ export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): 
  * **Observations**
  *
  * `observe` reads `fetchTransactionStatus` for every attempt and folds them with `Submission.observationOf`. While no
- * attempt is in a block, it reads `fetchConfirmedNonce`: a nonce above the sequence, at a confirmed block where an
- * endpoint that has reached that block still knows no attempt in a block, is `SequenceTaken`. A reverted attempt is
- * `Failed` and has used its nonce. A transaction the sequencer drops is `NotFound`.
+ * attempt is in a block, it reads `fetchConfirmedNonce`. With a nonce above the sequence, it looks for the transaction
+ * that used the sequence: it finds the block where the nonce of the account passed it with `Submission.sequenceBlock`
+ * over `starknet_getNonce`, reads that block with `starknet_getBlockWithReceipts`, and looks in it for the
+ * transaction of the account at that nonce. An attempt found there is the observation, and any other transaction is
+ * `SequenceTaken`, with its hash as `usedBy`. A block that holds no such transaction, a block or a state no endpoint
+ * has, and 64 reads of the nonce without the block prove nothing: the observation stays as the statuses give it. A
+ * reverted attempt is `Failed` and has used its nonce. A transaction the sequencer drops is `NotFound`. After an
+ * `Included` observation given as `last`, `observe` answers that the attempt left its block only when the block at
+ * that height no longer holds it. See
+ * [Load-balanced providers](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#load-balanced-providers).
  *
  * **Replacement**
  *
@@ -395,16 +406,71 @@ export const make = (options: {
     return yield* (yield* StarknetRelayer.StarknetRelayer).fetchNonce({ address })
   })
 
-  // Whether an endpoint that has reached `block` knows `hash` in a block. An attempt read as unknown a moment ago may
-  // be the transaction that used the nonce, when the first read was answered before its block or by a late endpoint
-  const inBlockAt = (rpc: StarknetRpc.StarknetRpc["Service"], hash: StarknetTransactionHash, block: bigint) =>
-    rpc.requestAt(RpcMethods.getTransactionStatus, { transaction_hash: hash }, block).pipe(
-      Effect.map(isAccepted),
-      Effect.catchIf((error) => {
-        const errors = JsonRpc.errorsOf(error).filter((each) => each instanceof StarknetRpc.StarknetRpcError)
-        return errors.some((each) => each.code === TXN_HASH_NOT_FOUND) &&
-          errors.every((each) => JsonRpc.isTransient(each.reason))
-      }, () => Effect.succeed(false))
+  // the nonce of the account at the end of `block`: an account that is not deployed there has sent nothing
+  const nonceAt = (rpc: StarknetRpc.StarknetRpc["Service"], block: bigint) =>
+    rpc.request(RpcMethods.getNonce, { block_id: { block_number: block }, contract_address: address }).pipe(
+      Effect.catchIf(
+        (error) =>
+          JsonRpc.errorsOf(error).some((each) =>
+            each instanceof StarknetRpc.StarknetRpcError && each.code === CONTRACT_NOT_FOUND
+          ),
+        () => Effect.succeed(BigInt(0))
+      ),
+      unlessUnanswered
+    )
+
+  // What the transaction that used `sequence` proves, from the block that holds it: an attempt in a block, or another
+  // transaction of the account. The statuses of the attempts prove nothing here, as a node behind the block of an
+  // attempt does not know it. Each read below is asked without a head to reach, and one that no endpoint answers
+  // gives no conclusion: a node answers a block or a state it has, or `BLOCK_NOT_FOUND`
+  const nonceUse = Effect.fnUntraced(function*(
+    rpc: StarknetRpc.StarknetRpc["Service"],
+    attempts: ReadonlyArray<StarknetSubmissionAttempt>,
+    sequence: bigint
+  ): Effect.fn.Return<
+    StarknetSubmissionObservation | undefined,
+    StarknetRpc.StarknetRpcError,
+    StarknetRelayer.StarknetRelayer
+  > {
+    const confirmed = yield* (yield* StarknetRelayer.StarknetRelayer).fetchConfirmedNonce({ address })
+    if (confirmed.nonce <= sequence) return undefined
+    const number = yield* Submission.sequenceBlock({
+      sequence,
+      block: confirmed.block,
+      counterAt: (block) => nonceAt(rpc, block)
+    })
+    if (number === undefined) return undefined
+    const block = yield* unlessUnanswered(
+      rpc.request(RpcMethods.getBlockSequenceUses, { block_id: { block_number: number } })
+    )
+    if (block === undefined || block.block_number !== number) return undefined
+    // the block is the proof, whichever node answered it: it holds the one transaction of the account at this nonce.
+    // The deployment of the account uses its nonce 0 and has no `sender_address`
+    const user = block.transactions.find(({ receipt, transaction }) =>
+      transaction.nonce === sequence &&
+      (transaction.sender_address === address ||
+        (transaction.type === "DEPLOY_ACCOUNT" && receipt.contract_address === address))
+    )
+    if (user === undefined) return undefined
+    const hash = user.receipt.transaction_hash
+    if (!attempts.some((attempt) => attempt.hash === hash)) {
+      return { _tag: "SequenceTaken", block: confirmed.block, usedBy: hash }
+    }
+    return user.receipt.execution_status === "REVERTED"
+      ? { _tag: "Failed", hash, block: number, reason: user.receipt.revert_reason }
+      : { _tag: "Confirmed", hash, block: number }
+  })
+
+  // Whether the block at the height of `included` no longer holds its attempt: another block took its place. A node
+  // that has no block at that height yet, as one behind the node that answered `included`, proves nothing
+  const leftBlock = (
+    rpc: StarknetRpc.StarknetRpc["Service"],
+    included: { readonly hash: StarknetTransactionHash; readonly block: bigint }
+  ) =>
+    Effect.map(
+      unlessUnanswered(rpc.request(RpcMethods.getBlockWithTxHashes, { block_id: { block_number: included.block } })),
+      (block) =>
+        block !== undefined && block.blockNumber === included.block && !block.transactions.includes(included.hash)
     )
 
   return {
@@ -435,23 +501,18 @@ export const make = (options: {
         StarknetRelayer.StarknetRelayer,
         (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))
       ),
-    observe: Effect.fnUntraced(function*({ attempts, sequence }) {
+    observe: Effect.fnUntraced(function*({ attempts, last, sequence }) {
       const relayer = yield* StarknetRelayer.StarknetRelayer
       const statuses = yield* Effect.forEach(
         attempts,
         ({ hash }) => Effect.map(relayer.fetchTransactionStatus({ hash }), (status) => ({ hash, status })),
         { concurrency: "unbounded" }
       )
-      const observation = Submission.observationOf(statuses)
-      if ("hash" in observation || sequence === undefined) return observation
-      const confirmed = yield* relayer.fetchConfirmedNonce({ address })
-      if (confirmed.nonce <= sequence) return observation
+      const observation: StarknetSubmissionObservation = Submission.observationOf(statuses)
+      if ("hash" in observation) return observation
       const rpc = yield* StarknetRpc.StarknetRpc
-      const landed = yield* Effect.forEach(attempts, ({ hash }) => inBlockAt(rpc, hash, confirmed.block), {
-        concurrency: "unbounded"
-      })
-      // an attempt used the nonce: the next read names it
-      return landed.includes(true) ? observation : { _tag: "SequenceTaken", block: confirmed.block }
+      const next = sequence === undefined ? observation : (yield* nonceUse(rpc, attempts, sequence)) ?? observation
+      return yield* Submission.keepIncluded({ last, next, left: (included) => leftBlock(rpc, included) })
     }),
     replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
       const last = Arr.lastNonEmpty(attempts)
