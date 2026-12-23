@@ -445,11 +445,9 @@ const etherlink = (url: string, privateUrl = process.env.ETHERLINK_PRIVATE_RPC_U
     network,
     declaration: World.declare({
       lane: "Counter",
-      present: ["ManualBlocks", "VisiblePool", ...shared.filter((each) => each !== "FailAtPrepare")],
+      present: ["ManualBlocks", "VisiblePool", ...shared],
       absent: {
         ...absent,
-        FailAtPrepare: "octez-evm-node refuses an estimate with the code -32005, which `EvmRpc` reads as " +
-          "`Unavailable`: `prepare` retries and never fails",
         ReplaceByFee: "octez-evm-node takes every transaction of a nonce and puts the first one it received in a " +
           "block, whatever the others pay",
         FillSequence: "octez-evm-node drops at each block the transactions behind a nonce gap, which the stories " +

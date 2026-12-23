@@ -370,6 +370,31 @@ describe("EvmRelayer", () => {
       expect(error.cause).toBe(refused)
     }))
 
+  // octez-evm-node 0.69 answers both with the code -32005, measured on its sandbox
+  it.effect.each([
+    "execution reverted",
+    "Invalid run transaction: transaction validation error: lack of funds (30000000000000000) for max fee (1030000000000000000)"
+  ])(
+    "estimateFees reads an estimate refused as unavailable with %s as a failed simulation",
+    (message) =>
+      Effect.gen(function*() {
+        const refused = new EvmRpc.EvmRpcError({
+          reason: new JsonRpc.Unavailable({}),
+          method: "eth_estimateGas",
+          endpoint: "a",
+          code: -32005,
+          cause: new Error(message)
+        })
+        const { run } = setup({ head: 100 }, undefined, { estimateGas: () => Effect.fail(refused) })
+        const error = yield* Effect.flip(run((relayer) => relayer.estimateFees({ address: TO, to: TO })))
+        expect(error).toMatchObject({
+          _tag: "EvmSimulationError",
+          reason: { _tag: "SimulationFailed", error: message }
+        })
+        expect(error.cause).toBe(refused)
+      })
+  )
+
   it.effect("sign keeps a transport failure of the estimate an EvmRpcError", () =>
     Effect.gen(function*() {
       const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })

@@ -429,7 +429,9 @@ The clients also differ in what their pool does, and the adapter and the workflo
   and refuses the next one with `PoolFull`. It takes a transaction behind a nonce gap, shows it by hash, and drops
   it at the next block. In both cases the workflow sends the attempt again every `rebroadcastAfter`. The sandbox
   also takes a transaction of an account without funds, or under the base fee, and drops it at the next block. The
-  node refuses the `safe` block tag.
+  node refuses the `safe` block tag. It refuses an estimate with the code -32005, which `EvmRpc` reads as
+  `Unavailable`: the relayer reads `execution reverted` and `transaction validation error` in its message as a
+  failed simulation, after the retries of the endpoint.
 
 The relayer and the adapter count `confirmations` under the head and read no `safe` or `finalized` block, so a node
 without these tags is served as the others.
