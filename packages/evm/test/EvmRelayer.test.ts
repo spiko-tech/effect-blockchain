@@ -591,7 +591,9 @@ describe("EvmRelayer", () => {
         "transaction underpriced": "FeeTooLow",
         "max fee per gas less than block base fee": "FeeTooLow",
         "FeeTooLow": "FeeTooLow",
-        "Gas price below configured minimum gas price": "FeeTooLow"
+        "Gas price below configured minimum gas price": "FeeTooLow",
+        // go-ethereum 1.17.12, for a priority fee under `miner.gasprice`
+        "transaction gas price below minimum: gas tip cap 1100000000, minimum needed 5000000000": "FeeTooLow"
       }
       for (const [message, reason] of Object.entries(refusals)) {
         const cause = rejected(message)

@@ -132,7 +132,9 @@ const scenario = <A, E>(
       )
     ), 60_000)
 
-// Each scenario sends from its own new account, so its lane and its nonces start at 0. They share Anvil's mining mode
+// Each scenario sends from its own new account, so its lane and its nonces start at 0. They share Anvil's mining mode.
+// The behaviours every chain shares are the stories of `EvmSubmission.stories.test.ts`: these scenarios keep what is
+// specific to EVM, the values signed and the transaction a node stores
 describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", { concurrent: false }, () => {
   scenario("confirms a transaction and tells each step to the hooks", {}, (h) =>
     Effect.gen(function*() {
@@ -264,28 +266,6 @@ describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", 
   )
 
   scenario(
-    "broadcasts again an attempt the node dropped",
-    { policy: { rebroadcastAfter: "400 millis" } },
-    (h) =>
-      Effect.gen(function*() {
-        yield* anvil("evm_setAutomine", [false])
-        const fiber = yield* h.start("payment-1")
-        yield* h.untilEvent("payment-1", "Broadcast")
-        const attempt = () => h.signed("payment-1")[0]
-        yield* anvil("anvil_dropTransaction", [attempt()!.hash])
-        expect(yield* h.statusOf(attempt())).toBe("NotFound")
-        yield* h.untilStatus(attempt, "Pending")
-        yield* anvil("evm_mine", [])
-        expect(yield* h.finish(fiber)).toMatchObject({
-          _tag: "Confirmed",
-          hash: attempt()?.hash,
-          attempts: [attempt()]
-        })
-        expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Confirmed"])
-      })
-  )
-
-  scenario(
     "cancels a pending attempt with a filler that uses its nonce",
     { policy: { feeMultiplier: 1 } },
     (h) =>
@@ -371,41 +351,6 @@ describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", 
         const refused = yield* Effect.flip(relayer.broadcast({ signed: attempt!.signed }))
         expect(refused).toMatchObject({ _tag: "EvmBroadcastError", reason: { _tag: "InvalidNonce" } })
         expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "SequenceTaken"])
-      })
-  )
-
-  scenario(
-    "follows an attempt through a reorganisation that drops its block",
-    { confirmations: 2, policy: { rebroadcastAfter: "400 millis" } },
-    (h) =>
-      Effect.gen(function*() {
-        const fiber = yield* h.start("payment-1")
-        yield* h.untilEvent("payment-1", "Included")
-        const [attempt] = h.signed("payment-1")
-        const included = h.events.find((event) => event._tag === "Included")
-        // the block of the attempt is replaced by an empty one
-        yield* anvil("anvil_reorg", [1, []])
-        yield* h.untilEvent("payment-1", "Reorganized")
-        // the attempt is broadcast again and mined in a later block, then confirmed 2 blocks under the head
-        yield* h.until(
-          "a second inclusion",
-          Effect.sync(() => h.tags("payment-1").filter((tag) => tag === "Included").length === 2)
-        )
-        yield* anvil("evm_mine", [])
-        yield* anvil("evm_mine", [])
-        const outcome = yield* h.finish(fiber)
-        expect(outcome).toMatchObject({ _tag: "Confirmed", hash: attempt?.hash, attempts: [attempt] })
-        expect("block" in outcome && included !== undefined && "block" in included && outcome.block > included.block)
-          .toBe(true)
-        expect(h.tags("payment-1")).toStrictEqual([
-          "Prepared",
-          "Signed",
-          "Broadcast",
-          "Included",
-          "Reorganized",
-          "Included",
-          "Confirmed"
-        ])
       })
   )
 })

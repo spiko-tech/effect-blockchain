@@ -42,6 +42,7 @@
       "@effect-blockchain/stellar": ["./packages/stellar/src/index.ts"],
       "@effect-blockchain/stellar/*": ["./packages/stellar/src/*.ts"],
       "@effect-blockchain/workflow": ["./packages/workflow/src/index.ts"],
+      "@effect-blockchain/workflow/test/*": ["./packages/workflow/test/*.ts"],
       "@effect-blockchain/workflow/*": ["./packages/workflow/src/*.ts"]
     },
     "plugins": [{

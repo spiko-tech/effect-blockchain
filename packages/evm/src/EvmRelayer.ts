@@ -340,7 +340,11 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
   [/nonce too low|OldNonce/i, () => new InvalidNonce()],
   [/replacement transaction underpriced|ReplacementNotAllowed/i, () => new ReplacementUnderpriced()],
   [/insufficient funds|InsufficientFunds|exceeds transaction sender account balance/i, () => new InsufficientFunds()],
-  [/underpriced|less than block base fee|FeeTooLow|gas price below configured minimum/i, () => new FeeTooLow()]
+  // `gas price below minimum` is geth's `ErrTxGasPriceTooLow`, for a priority fee under the node's `miner.gasprice`
+  [
+    /underpriced|less than block base fee|FeeTooLow|gas price below (configured )?minimum/i,
+    () => new FeeTooLow()
+  ]
 ]
 
 const messagesOf = (error: unknown) => JsonRpc.errorsOf(error).map(({ message }) => message).join("\n")
