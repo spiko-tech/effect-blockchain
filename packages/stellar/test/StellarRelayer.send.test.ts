@@ -66,10 +66,10 @@ const fees = (fee: number, p90 = fee): StellarRelayer.StellarFeeEstimate => {
   }
 }
 
-// TransactionResult: a fee of 100 stroops, the result code and an empty extension
-const resultXdr = (code: number) => {
+// TransactionResult: a fee of 100 stroops unless given, the result code and an empty extension
+const resultXdr = (code: number, feeCharged = BigInt(100)) => {
   const bytes = Buffer.alloc(16)
-  bytes.writeBigInt64BE(BigInt(100), 0)
+  bytes.writeBigInt64BE(feeCharged, 0)
   bytes.writeInt32BE(code, 8)
   return bytes.toString("base64")
 }
@@ -376,6 +376,45 @@ describe("StellarRelayer broadcast", () => {
       expect(unknown.result).toMatchObject({
         _tag: "Failure",
         failure: { reason: { _tag: "Refused", code: undefined, operations: [] } }
+      })
+    }))
+
+  it.effect("gives the fee a node asks for with txInsufficientFee, and the operation codes of txFailed", () =>
+    Effect.gen(function*() {
+      const refusal = (errorResultXdr: string) =>
+        Effect.map(
+          broadcast({ sent: { status: "ERROR", errorResultXdr } }),
+          ({ result }) =>
+            result._tag === "Failure" && result.failure._tag === "StellarBroadcastError"
+              ? { ...result.failure.reason }
+              : undefined
+        )
+      // the lowest fee that replaces the transaction a validator queues
+      expect(yield* refusal(resultXdr(TX_INSUFFICIENT_FEE, BigInt(120_000)))).toStrictEqual({
+        _tag: "Refused",
+        code: "txInsufficientFee",
+        operations: [],
+        feeCharged: BigInt(120_000)
+      })
+      // no fee: a node that computed none, and the `INT64_MAX` of a fee that overflowed
+      for (const none of [BigInt(0), (BigInt(1) << BigInt(63)) - BigInt(1)]) {
+        expect(yield* refusal(resultXdr(TX_INSUFFICIENT_FEE, none))).toStrictEqual({
+          _tag: "Refused",
+          code: "txInsufficientFee",
+          operations: []
+        })
+      }
+      // Answered by stellar-core v30.0.0 to a transaction whose only operation creates its own source account, and to
+      // one whose only operation is a payment from an account that did not sign: `feeCharged` is not a fee to offer
+      expect(yield* refusal("AAAAAAAAAGT/////AAAAAQAAAAAAAAAA/////wAAAAA=")).toStrictEqual({
+        _tag: "Refused",
+        code: "txFailed",
+        operations: ["createAccountMalformed"]
+      })
+      expect(yield* refusal("AAAAAAAAAGT/////AAAAAf////8AAAAA")).toStrictEqual({
+        _tag: "Refused",
+        code: "txFailed",
+        operations: ["opBadAuth"]
       })
     }))
 

@@ -19,7 +19,17 @@ export const story: (
 ) => StellarStory = Core.story
 
 // what the adapter reads in a refusal of the node: the reason of its `StellarBroadcastError`
-type Reason = { readonly _tag: "TryAgainLater" | "InvalidNonce" } | { readonly _tag: "Refused"; readonly code: string }
+type Reason =
+  | { readonly _tag: "TryAgainLater" | "InvalidNonce" }
+  | { readonly _tag: "Refused"; readonly code: string; readonly operations?: ReadonlyArray<string> }
+
+// The result codes of the operations of a transaction a story planned with a refused operation: the payments around
+// it read as successes, as a validator stops at the first operation it refuses
+export const operationsAround = (refused: string): ReadonlyArray<string> =>
+  Array.from(
+    { length: Worlds.OPERATIONS },
+    (_, index) => index === Worlds.REFUSED_OPERATION ? refused : "paymentSuccess"
+  )
 
 const print = (answer: Worlds.NodeAnswer) =>
   [answer.status, answer.code, answer.feeCharged === undefined ? undefined : `asking for ${answer.feeCharged} stroops`]
@@ -49,6 +59,22 @@ export const make = Effect.fnUntraced(function*(
     // from this step on, and until the ledgers have room again or the story ends
     ledgersWithoutRoomForItsTransactions: () =>
       step("given", "ledgers that have no room for a transaction of the account: the validator queues it", node.hold),
+    // The transaction of the key will carry a `createAccount` of its own source account among its payments: the node
+    // answers `createAccountMalformed` when it receives it, whatever the ledger
+    aTransactionWithAMalformedOperation: (key: string) =>
+      step(
+        "given",
+        `a transaction of ${key} to come with an operation that is malformed: it creates its own source account`,
+        node.plan(key, "Malformed")
+      ),
+    // The transaction of the key will carry a payment from another account, which only the signing account signs:
+    // the node answers `opBadAuth` until that account makes the signing account one of its signers
+    aTransactionWithAnOperationAnotherAccountMustAuthorize: (key: string) =>
+      step(
+        "given",
+        `a transaction of ${key} to come with a payment from another account, which has not authorized its signer`,
+        node.plan(key, "Unauthorized")
+      ),
     // Only a fee bump takes the place of the transaction a validator queues: the rival is one, of the same
     // transaction, paid by another account
     aRivalFeeBumpQueuedInItsPlace: (key: string, fee: bigint) =>
@@ -80,6 +106,8 @@ export const make = Effect.fnUntraced(function*(
           )
         })
       ),
+    theOtherAccountAuthorizesTheSigner: () =>
+      step("when", "a ledger makes the signing account a signer of the other account", node.authorize),
     // waits for the answer the node comes to give to the envelope, as a ban that ends
     theNodeComesToAnswer: (key: string, number: number, expected: Worlds.NodeAnswer) =>
       step(
@@ -214,6 +242,30 @@ export const make = Effect.fnUntraced(function*(
           expect(result).toMatchObject({ _tag: "StepFailed", error: { _tag: "StellarBroadcastError", reason } })
           const { error } = result as { readonly error: StellarSubmission.StellarSubmissionError }
           expect(StellarSubmission.isFinal(error, "broadcast")).toBe(false)
+        })
+      ),
+    // The one broadcast of the attempt ended with the refusal of the node, which `StellarSubmission.isFinal` accepts
+    // at the `broadcast` step: the adapter sent one request and the workflow retried nothing. The node answers the
+    // same to the envelope afterwards, as it never banned it
+    theNodeRefusedItsOnlyBroadcastForGood: (key: string, number: number, reason: Reason, answer: Worlds.NodeAnswer) =>
+      step(
+        "then",
+        `the node refused the only broadcast of attempt ${number} of ${key} with ${
+          "code" in reason ? [reason.code, ...(reason.operations ?? [])].join(" ") : reason._tag
+        }, an error that is final`,
+        Effect.gen(function*() {
+          const refused = attempt(key, number)
+          expect(session.attempts(key)).toHaveLength(number)
+          const results = activities(key, `broadcast/${number}/`).map(({ ended, result }) => ({ ended, result }))
+          expect(results).toMatchObject([
+            { ended: true, result: { _tag: "StepFailed", error: { _tag: "StellarBroadcastError", reason } } }
+          ])
+          const { error } = results[0]!.result as { readonly error: StellarSubmission.StellarSubmissionError }
+          expect(StellarSubmission.isFinal(error, "broadcast")).toBe(true)
+          expect(node.broadcasts(refused)).toBe(1)
+          expect(activities(key, "rebroadcast/")).toStrictEqual([])
+          expect(activities(key, "replace/")).toStrictEqual([])
+          expect(yield* node.send(refused)).toStrictEqual(answer)
         })
       ),
     // After an expiry whose attempt was never announced: the workflow signs again at the same sequence number, with a

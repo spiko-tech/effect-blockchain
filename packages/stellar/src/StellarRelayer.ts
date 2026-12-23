@@ -18,6 +18,11 @@
  * 10 more ledgers (`TRANSACTION_QUEUE_TIMEOUT_LEDGERS` and `TRANSACTION_QUEUE_BAN_LEDGERS` in
  * [HerderImpl.cpp](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/HerderImpl.cpp#L64)).
  *
+ * Stellar RPC answers `sendTransaction` from the queue of its own stellar-core, the captive core, which passes the
+ * transaction on to the validators. Measured on stellar-rpc v30.0.0 with stellar-core v30.0.0: once the ban is over,
+ * the captive core queues the same envelope again and answers `PENDING`, the validator receives nothing and no ledger
+ * includes it, so the envelope is dropped and banned again. A fee bump has another hash and does reach the validator.
+ *
  * A closed ledger is never reverted. With the default `confirmations` of 0, a transaction is `Confirmed` or `Failed`
  * as soon as it is in a ledger.
  *
@@ -416,6 +421,20 @@ const failureOf = (resultXdr: string): StellarTransactionFailure | undefined => 
       code: isTransactionResultCode(code) ? code : undefined,
       operations: result.type === "txFailed" ? result.results.map(operationCode) : []
     }
+  } catch {
+    return undefined
+  }
+}
+
+// `setInsufficientFeeErrorWithFeeCharged` is given `INT64_MAX` when the fee it computes overflows:
+// https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L250-L256
+const INT64_MAX = (BigInt(1) << BigInt(63)) - BigInt(1)
+
+// the fee a refusal with `txInsufficientFee` asks for, `undefined` when the node computed none
+const feeChargedOf = (resultXdr: string): bigint | undefined => {
+  try {
+    const feeCharged = BigInt(xdr.TransactionResult.fromXdr(resultXdr, "base64").feeCharged.toString())
+    return feeCharged > BigInt(0) && feeCharged < INT64_MAX ? feeCharged : undefined
   } catch {
     return undefined
   }
@@ -865,13 +884,20 @@ export const layer = (options: {
           const sent = yield* rpc.sendTransaction({ transaction: signed })
           if (sent.status === "PENDING" || sent.status === "DUPLICATE") return sent.hash
           const failure = failureOf(sent.errorResultXdr ?? "")
+          const feeCharged = failure?.code === "txInsufficientFee"
+            ? feeChargedOf(sent.errorResultXdr ?? "")
+            : undefined
           const reason = sent.status === "TRY_AGAIN_LATER"
             ? new TryAgainLater()
             : failure?.code === "txBadSeq"
             ? new InvalidNonce()
             : failure?.code === "txInsufficientBalance"
             ? new InsufficientFunds()
-            : new Refused({ code: failure?.code, operations: failure?.operations ?? [] })
+            : new Refused({
+              code: failure?.code,
+              operations: failure?.operations ?? [],
+              ...(feeCharged === undefined ? {} : { feeCharged })
+            })
           // a node that has this transaction in a ledger refuses its second copy: stellar-core answers
           // `TRY_AGAIN_LATER` for about 10 ledgers after applying it, then that its sequence number is used
           if (
@@ -1068,14 +1094,25 @@ export class InvalidNonce extends Schema.TaggedError<InvalidNonce>()("InvalidNon
 /**
  * The node refused the transaction for another reason: `code` is its result code (`txInsufficientFee`,
  * `txTooLate`...), `undefined` when the result XDR cannot be decoded or the code is not listed, and `operations` the
- * result code of each operation when the code is `txFailed`.
+ * result code of each operation when the code is `txFailed`. A validator stops at the first operation it refuses
+ * (`TransactionFrame::checkValid` in
+ * [stellar-core v30.0.0](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp#L1886-L1902)),
+ * so the operations after it read as successes although they were not checked.
+ *
+ * `feeCharged` comes with `txInsufficientFee`, when the node gave it: the lowest fee of the envelope the node would
+ * have taken, in stroops, the Soroban resource fee included. It is the fee that replaces the transaction the
+ * validator queues for a fee bump
+ * ([`canReplaceByFee`](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L231-L264)),
+ * and the fee that evicts another transaction from a full queue
+ * ([`canAddTx`](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TxQueueLimiter.cpp#L163-L170)).
  *
  * @since 0.2.0
  * @category reasons
  */
 export class Refused extends Schema.TaggedError<Refused>()("Refused", {
   code: Schema.UndefinedOr(StellarTransactionResultCode),
-  operations: Schema.Array(Schema.UndefinedOr(StellarOperationResultCode))
+  operations: Schema.Array(Schema.UndefinedOr(StellarOperationResultCode)),
+  feeCharged: Schema.optional(Schema.BigInt)
 }) {}
 
 /**

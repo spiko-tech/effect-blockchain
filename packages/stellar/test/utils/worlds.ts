@@ -14,7 +14,7 @@ import * as StellarXdr from "@effect-blockchain/stellar/StellarXdr"
 import type * as Core from "@effect-blockchain/workflow/test/stories/core/Story"
 import * as Executions from "@effect-blockchain/workflow/test/stories/Executions"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
-import { Keypair, Operation, xdr } from "@stellar/stellar-sdk"
+import { Asset, Keypair, Operation, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -32,6 +32,9 @@ export type Capability = World.Capability | "HoldInQueue"
 // The payments of a transaction of a story. More than `HELD_LIMIT`, so that a ledger limited to it has no room for
 // the transaction, and its fee bump, which counts as one more operation, still fits in the queue of two such ledgers
 export const OPERATIONS = 11
+
+// the place of the operation a story plans to be refused, among the payments of its transaction
+export const REFUSED_OPERATION = 5
 
 // what a held ledger takes: a transaction of another suite with fewer operations still lands
 const HELD_LIMIT = 10
@@ -83,6 +86,14 @@ export interface Node {
   // Another account wraps the transaction of the key in a fee bump it pays, of `fee` stroops per operation: an
   // envelope the workflow never signs, whatever the fee
   readonly sendFeeBump: (key: string, fee: bigint) => Effect.Effect<NodeAnswer>
+  // The next transaction submitted for the key carries, among its payments, an operation the node refuses when it
+  // receives the transaction. `Malformed` creates the signing account itself, which no ledger can make valid.
+  // `Unauthorized` pays from another account, which has not made the signing account one of its signers
+  readonly plan: (key: string, operation: "Malformed" | "Unauthorized") => Effect.Effect<void>
+  // the other account of `Unauthorized` makes the signing account one of its signers, in a ledger
+  readonly authorize: Effect.Effect<void>
+  // how many times the workflow and the story called the `broadcast` of the adapter for the attempt
+  readonly broadcasts: (attempt: World.Attempt) => number
   // what the node stores for a hash
   readonly transaction: (hash: string) => Effect.Effect<StellarRpc.StellarTransactionInfo>
   readonly latestLedger: Effect.Effect<bigint>
@@ -227,7 +238,20 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       Arr.makeBy(count, () => payment(accounts.bank.address, stroops(amountOf(key)))) as Arr.NonEmptyArray<
         StellarXdr.StellarOperationXdr
       >
-    const submission = StellarSubmission.make({ network: "StellarStandalone", signer, validity: yield* Validity })
+    const adapter = StellarSubmission.make({ network: "StellarStandalone", signer, validity: yield* Validity })
+    // counts the requests of each attempt: a broadcast the node refuses for good is sent once
+    const broadcasts = new Map<string, number>()
+    const submission: StellarSubmission.StellarSubmission = {
+      ...adapter,
+      broadcast: (attempt) =>
+        Effect.suspend(() => {
+          broadcasts.set(attempt.hash, (broadcasts.get(attempt.hash) ?? 0) + 1)
+          return adapter.broadcast(attempt)
+        })
+    }
+    // the operations of the keys a story planned, and the other account of an `Unauthorized` operation
+    const planned = new Map<string, Arr.NonEmptyArray<StellarXdr.StellarOperationXdr>>()
+    let other: StellarSigner.StellarSigner | undefined
     const executions = yield* Executions.make({
       name: "StellarPayments",
       submission,
@@ -243,7 +267,7 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       intentOf: (key, intent): StellarSubmission.StellarSubmissionIntent => {
         switch (intent) {
           case "Succeeds":
-            return { operations: payments(key, OPERATIONS) }
+            return { operations: planned.get(key) ?? payments(key, OPERATIONS) }
           // classic operations are not simulated: a payment to an account that does not exist fails in its ledger
           case "FailsInBlock":
             return {
@@ -334,6 +358,39 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
           return yield* send(another.signed)
         })),
       sendFeeBump: (key, fee) => Effect.flatMap(feeBump(key, fee), ({ signed }) => send(signed)),
+      plan: Effect.fnUntraced(function*(key, operation) {
+        if (operation === "Unauthorized") other = yield* accounts.take
+        const refused = other === undefined || operation === "Malformed"
+          // `CREATE_ACCOUNT_MALFORMED`: the destination is the source account
+          ? StellarXdr.fromOperation(Operation.createAccount({ destination: signer.address, startingBalance: "1" }))
+          : StellarXdr.fromOperation(
+            Operation.payment({
+              source: other.address,
+              destination: accounts.bank.address,
+              asset: Asset.native(),
+              amount: stroops(amountOf(key))
+            })
+          )
+        // in the middle: a validator stops at the first operation it refuses
+        const [before, after] = Arr.splitAt(payments(key, OPERATIONS - 1), REFUSED_OPERATION)
+        planned.set(key, [...before, refused, ...after] as Arr.NonEmptyArray<StellarXdr.StellarOperationXdr>)
+      }),
+      authorize: provided(Effect.gen(function*() {
+        if (other === undefined) return yield* Effect.die(new Error("the story planned no Unauthorized operation"))
+        const relayer = yield* StellarRelayer.StellarRelayer
+        const signed = yield* relayer.sign({
+          signer: other,
+          operations: [
+            StellarXdr.fromOperation(Operation.setOptions({ signer: { ed25519PublicKey: signer.address, weight: 1 } }))
+          ]
+        })
+        yield* relayer.broadcast(signed)
+        const status = yield* relayer.awaitConfirmation({ ...signed, poll })
+        if (status._tag !== "Confirmed") {
+          return yield* Effect.die(new Error(`the signer was not added: ${status._tag}`))
+        }
+      })),
+      broadcasts: (attempt) => broadcasts.get(attempt.hash) ?? 0,
       transaction: (hash) =>
         provided(Effect.gen(function*() {
           return yield* (yield* StellarRpc.StellarRpc).getTransaction({ hash: StellarTransactionHash.make(hash) })
