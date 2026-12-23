@@ -179,10 +179,9 @@ describe("StarknetSubmission on the sequencer model", () => {
       // the account refuses an `INVOKE` without a call under the same code: that one stays final
       const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
       const prepared = { ...feesOf(PRICE * BigInt(2), BigInt(0)), overallFee: BigInt(0) }
-      const filler = yield* Effect.provide(
-        submission.fill({ intent, prepared, sequence: BigInt(0), attempts: [], policy }),
-        chain
-      )
+      // called through a constant: oxlint reads `.fill(object)` as `Array.prototype.fill`
+      const { fill } = submission
+      const filler = yield* Effect.provide(fill({ intent, prepared, sequence: BigInt(0), attempts: [], policy }), chain)
       const refused = yield* Effect.flip(Effect.provide(submission.broadcast(filler), chain))
       expect(refused).toMatchObject({ _tag: "StarknetBroadcastError", reason: { _tag: "ValidationFailure" } })
       expect(StarknetSubmission.isFinal(refused, "broadcast")).toBe(true)
