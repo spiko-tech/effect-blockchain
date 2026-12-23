@@ -81,7 +81,8 @@ export type Lane<E = never, R = never> =
  * Where the attempts of one submission stand together, by `_tag`: see the observation table in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission). `hash` names the
  * attempt that is in `block`, and `reason` is why it failed, in the chain's own type. `SequenceTaken` holds the
- * confirmed `block` its sequence was read as used at.
+ * confirmed `block` its sequence was read as used at, and `usedBy`, the hash of the transaction that used it, on the
+ * chains whose adapter finds that transaction.
  *
  * @example
  * import type * as Submission from "@effect-blockchain/core/Submission"
@@ -99,7 +100,7 @@ export type Observation<Hash, Reason = unknown> =
   | { readonly _tag: "Confirmed"; readonly hash: Hash; readonly block: bigint }
   | { readonly _tag: "Failed"; readonly hash: Hash; readonly block: bigint; readonly reason: Reason }
   | { readonly _tag: "Expired" }
-  | { readonly _tag: "SequenceTaken"; readonly block: bigint }
+  | { readonly _tag: "SequenceTaken"; readonly block: bigint; readonly usedBy?: Hash | undefined }
 
 /**
  * The schema of an {@link Observation} over the schemas of the chain's `hash` and failure `reason`, for the
@@ -125,7 +126,7 @@ export const Observation = <Hash, Reason>(options: {
     Schema.TaggedStruct("Confirmed", { hash: options.hash, block: Schema.BigInt }),
     Schema.TaggedStruct("Failed", { hash: options.hash, block: Schema.BigInt, reason: options.reason }),
     Schema.TaggedStruct("Expired", {}),
-    Schema.TaggedStruct("SequenceTaken", { block: Schema.BigInt })
+    Schema.TaggedStruct("SequenceTaken", { block: Schema.BigInt, usedBy: Schema.optional(options.hash) })
   ])
 
 /**
@@ -209,6 +210,107 @@ export const observationOf = <Hash, Reason>(
     ? { _tag: "Expired" }
     : { _tag: "NotFound" }
 }
+
+/**
+ * The observation an adapter answers after `last`. It is `next`, unless `last` is `Included` and `next` names no
+ * transaction (`Pending`, `NotFound` or `Expired`): `left` then tells whether an endpoint that reached the block of
+ * `last` no longer has the attempt in it, and `last` is answered again when it does not. A node behind that block
+ * does not know the attempt either, so its answer is no evidence that the attempt left its block: see
+ * [Load-balanced providers](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#load-balanced-providers).
+ *
+ * @example
+ * import * as Submission from "@effect-blockchain/core/Submission"
+ * import * as Effect from "effect/Effect"
+ *
+ * declare const blockHashes: (block: bigint) => Effect.Effect<ReadonlyArray<string> | undefined>
+ *
+ * // `NotFound` is answered only when the block 12 of the answering node does not hold 0x01
+ * const observation = Submission.keepIncluded<string, unknown, never, never>({
+ *   last: { _tag: "Included", hash: "0x01", block: BigInt(12) },
+ *   next: { _tag: "NotFound" },
+ *   left: ({ block, hash }) =>
+ *     Effect.map(blockHashes(block), (hashes) => hashes !== undefined && !hashes.includes(hash))
+ * })
+ *
+ * @since 0.7.0
+ * @category observations
+ */
+export const keepIncluded = <Hash, Reason, E, R>(options: {
+  readonly last: Observation<Hash, Reason> | undefined
+  readonly next: Observation<Hash, Reason>
+  readonly left: (
+    included: Extract<Observation<Hash, Reason>, { readonly _tag: "Included" }>
+  ) => Effect.Effect<boolean, E, R>
+}): Effect.Effect<Observation<Hash, Reason>, E, R> => {
+  const { last, next } = options
+  if (last?._tag !== "Included" || "hash" in next || next._tag === "SequenceTaken") return Effect.succeed(next)
+  return Effect.map(options.left(last), (left) => left ? next : last)
+}
+
+/**
+ * Finds the block in which the sequence counter of an account passed `sequence`: the lowest block whose counter is
+ * above it, searched below `block`, where the counter is known to be above it. `counterAt` reads the counter at the
+ * end of a block, and answers `undefined` when no endpoint has the state of that block. The search doubles its step
+ * down from `block` until a counter is at or below `sequence`, then bisects, in at most `reads` reads (64 by
+ * default): 1 when the block is `block` itself, and about 2 for each power of two of its distance to `block`.
+ *
+ * The answer is a candidate, and `undefined` once `reads` is spent: a counter that was not answered is taken as not
+ * passed, so the block can be above the one that used the sequence. The caller reads the block and looks for the
+ * transaction in it, which is the proof.
+ *
+ * @example
+ * import * as Submission from "@effect-blockchain/core/Submission"
+ * import * as Effect from "effect/Effect"
+ *
+ * // the nonce of the account passed 5 in block 98
+ * const counterAt = (block: bigint) => Effect.succeed(block >= BigInt(98) ? BigInt(6) : BigInt(5))
+ *
+ * // succeeds with BigInt(98), after reading the blocks 99, 97 and 98
+ * const found = Submission.sequenceBlock({ sequence: BigInt(5), block: BigInt(100), counterAt })
+ *
+ * @since 0.7.0
+ * @category observations
+ */
+export const sequenceBlock = Effect.fnUntraced(function*<E, R>(options: {
+  readonly sequence: bigint
+  readonly block: bigint
+  readonly counterAt: (block: bigint) => Effect.Effect<bigint | undefined, E, R>
+  readonly reads?: number | undefined
+}): Effect.fn.Return<bigint | undefined, E, R> {
+  const { counterAt, sequence } = options
+  let left = options.reads ?? DEFAULT_SEQUENCE_READS
+  const passedAt = Effect.fnUntraced(function*(block: bigint) {
+    left -= 1
+    const counter = yield* counterAt(block)
+    return counter !== undefined && counter > sequence
+  })
+  // the counter is above `sequence` at `high`, and at or below it, or unknown, at `low`
+  let high = options.block
+  // before the first block no sequence is used
+  let low = BigInt(-1)
+  let step = BigInt(1)
+  while (high - step > low) {
+    if (left <= 0) return undefined
+    const candidate: bigint = high - step
+    const passed: boolean = yield* passedAt(candidate)
+    if (!passed) {
+      low = candidate
+      break
+    }
+    high = candidate
+    step *= BigInt(2)
+  }
+  while (high - low > BigInt(1)) {
+    if (left <= 0) return undefined
+    const middle: bigint = (low + high) / BigInt(2)
+    const passed: boolean = yield* passedAt(middle)
+    if (passed) high = middle
+    else low = middle
+  }
+  return high
+})
+
+const DEFAULT_SEQUENCE_READS = 64
 
 /**
  * When a submission sends again and what a replacement may pay, the same on every chain. See {@link makePolicy} for
@@ -420,12 +522,17 @@ export interface Submission<
   readonly broadcast: (attempt: A) => Effect.Effect<void, E, R>
   /**
    * Reads where `attempts` stand together, as the answering endpoint sees them. `SequenceTaken` is answered only when
-   * `sequence` is used at a confirmed block and none of `attempts` is in a block.
+   * `sequence` is used at a confirmed block and none of `attempts` is in a block. `last` is the observation the
+   * caller holds, when it has one: after an `Included` one, an implementation answers that an attempt left its block
+   * only on the evidence of an endpoint that reached that block, with {@link keepIncluded}, and answers `last` again
+   * otherwise. An implementation that does not read `last` answers what the endpoint sees.
    */
   readonly observe: (options: {
     readonly intent: Intent
     readonly attempts: Arr.NonEmptyReadonlyArray<A>
     readonly sequence: bigint | undefined
+    /** @since 0.7.0 */
+    readonly last?: Observation<Hash, Reason> | undefined
   }) => Effect.Effect<Observation<Hash, Reason>, E, R>
   /**
    * Signs an attempt that can only land when none of `attempts` does, without sending it. Its fee is at least the

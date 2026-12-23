@@ -79,7 +79,8 @@ export type Step = Submission.Step
  * - `Confirmed`: the attempt `hash` succeeded in `block`. It can be any of `attempts`, an older one mined after its
  *   replacement or after a cancel included.
  * - `Failed`: the attempt `hash` failed in `block` for `reason`.
- * - `SequenceTaken`: at the confirmed `block`, a transaction that is none of the attempts used the sequence.
+ * - `SequenceTaken`: at the confirmed `block`, a transaction that is none of the attempts used the sequence. `usedBy`
+ *   is its hash, on the chains whose adapter finds it.
  * - `Rejected`: `prepare` failed with `error`. Nothing was signed and no sequence was taken.
  * - `Cancelled`: the `cancel` signal, or a hook's refusal, stopped the submission and no attempt landed. `sequence`
  *   tells what became of its sequence, and `filler` is the `fill` transaction when one was signed.
@@ -97,7 +98,12 @@ export type Outcome<A, Hash, Reason = unknown, E = never> =
     readonly reason: Reason
     readonly attempts: ReadonlyArray<A>
   }
-  | { readonly _tag: "SequenceTaken"; readonly block: bigint; readonly attempts: ReadonlyArray<A> }
+  | {
+    readonly _tag: "SequenceTaken"
+    readonly block: bigint
+    readonly usedBy?: Hash | undefined
+    readonly attempts: ReadonlyArray<A>
+  }
   | { readonly _tag: "Rejected"; readonly error: E }
   | {
     readonly _tag: "Cancelled"
@@ -132,7 +138,7 @@ export const Outcome = <A, Hash, Reason, E>(schemas: {
   return Schema.Union([
     Schema.TaggedStruct("Confirmed", { hash: schemas.hash, block: Schema.BigInt, attempts }),
     Schema.TaggedStruct("Failed", { hash: schemas.hash, block: Schema.BigInt, reason: schemas.reason, attempts }),
-    Schema.TaggedStruct("SequenceTaken", { block: Schema.BigInt, attempts }),
+    Schema.TaggedStruct("SequenceTaken", { block: Schema.BigInt, usedBy: Schema.optional(schemas.hash), attempts }),
     Schema.TaggedStruct("Rejected", { error: schemas.error }),
     Schema.TaggedStruct("Cancelled", ended),
     Schema.TaggedStruct("Abandoned", {
@@ -343,7 +349,9 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  *   `replaceAfter`. `FeeCapReached` and `maxAttempts` emit `Stuck`: the attempts stay observed and are no longer
  *   replaced;
  * - `Expired` signs again with the expired attempts as `previous`, or ends with `Abandoned` at `maxAttempts`;
- * - an attempt that leaves its block emits `Reorganized` and is observed again.
+ * - an attempt that leaves its block emits `Reorganized` and is observed again. `observe` receives the last
+ *   observation, so that a chain adapter answers that an attempt left its block only on the evidence of an endpoint
+ *   that reached that block.
  *
  * **Errors of the chain**
  *
@@ -750,7 +758,7 @@ export const make = <
         execute: Effect.gen(function*() {
           while (true) {
             // a defect suspends the execution, and `workflow.resume` runs this activity again
-            const next = yield* submission.observe({ intent, attempts: all, sequence }).pipe(
+            const next = yield* submission.observe({ intent, attempts: all, sequence, last: from }).pipe(
               Effect.retry({ schedule: retry, while: (error) => !isFinal(error, "observe") }),
               Effect.orDie
             )

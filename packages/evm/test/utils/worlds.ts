@@ -286,10 +286,12 @@ export const geth = (url: string): Node => {
       }
       return Effect.as(minimumTip(fees.maxPriorityFeePerGas), fees)
     },
-    // `debug_setHead` removes the last block with its receipts and does not put its transactions back in the pool
+    // `debug_setHead` removes the last block with its receipts and does not put its transactions back in the pool,
+    // which is then empty: the block that takes its place holds no transaction
     reorganise: Effect.gen(function*() {
       const head = BigInt(yield* call<string>("eth_blockNumber", []))
       yield* call("debug_setHead", [hex(head - BigInt(1))])
+      yield* produceBlock
     })
   }
 }
@@ -697,6 +699,9 @@ export const gethWorld: World.Definition = definitionOf(geth, "GETH_RPC_URL")
 // the params of `eth_getTransactionCount`: the address, then a block number or a tag
 const TransactionCountParams = Schema.Tuple([Schema.String, Schema.String])
 
+// the params of `eth_getBlockByNumber`: a block number or a tag, then whether the transactions come in full
+const BlockByNumberParams = Schema.Tuple([Schema.String, Schema.Boolean])
+
 // What `Provider.withProxy` needs of an EVM node: the methods `EvmRelayer` sends for each role, and the reads a node
 // that lags answers from its own head. Such a node counts the transactions of an account at that head, holds no
 // receipt and no transaction it has not seen yet, and answers go-ethereum's `header not found` for a later block
@@ -725,7 +730,15 @@ export const providerOf = (variable: string): Provider.Options => ({
         }
       },
       eth_getTransactionReceipt: { unknown: () => null },
-      eth_getTransactionByHash: { unknown: () => null }
+      eth_getTransactionByHash: { unknown: () => null },
+      // `null` for a block the lagging node has not reached, as go-ethereum 1.17.12 answers above its head
+      eth_getBlockByNumber: {
+        unknown: async (frozen, { method, params }) => {
+          const [block] = Schema.decodeUnknownSync(BlockByNumberParams)(params)
+          const head = BigInt(String(await frozen("eth_blockNumber")))
+          return block.startsWith("0x") && BigInt(block) > head ? null : await frozen(method, params)
+        }
+      }
     }
   }
 })

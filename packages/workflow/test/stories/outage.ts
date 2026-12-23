@@ -201,16 +201,10 @@ const waitsForALaggingProvider = (rebroadcast: boolean) =>
     })
   )
 
-// What makes `tellsNoReorganisationALaggingNodeSuggests` fail: reported in the pull request that added the story
-const STALE_NOT_FOUND = "`Submission.observe` reads each attempt without the block that included it, so the answer of" +
-  " a node behind that block is read as `NotFound`, and the workflow tells its hooks `Reorganized`, then `Included`" +
-  " again, each time the provider changes node. The outcome is right. The fix gives `observe` the last observation," +
-  " in core, in the workflow and in the four adapters"
-
 export const tellsNoReorganisationALaggingNodeSuggests = Story.story(
   "tells its hooks no reorganisation when a lagging node of a load-balanced provider does not know an included" +
     " transaction",
-  { requires: ["StaleProvider"], knownFailure: { reason: STALE_NOT_FOUND } },
+  { requires: ["StaleProvider"] },
   Effect.gen(function*() {
     const steps = yield* Story.make({ confirmations: 2 })
     const { given, then, when } = steps
@@ -227,21 +221,11 @@ export const tellsNoReorganisationALaggingNodeSuggests = Story.story(
   })
 )
 
-// What makes the stories of a load-balanced provider fail on a chain whose node answers the read of a transaction
-// without its head: reported in the pull request that added them. The story of the split reads fails on every run
-// there, and the stories of alternating reads on the runs whose order gives the proof read to the lagging node
-const UNBOUND_PROOF = {
-  unless: "HeadInAnswers",
-  reason: "`observe` proves that no attempt used the sequence with a read of each attempt that follows a read of the" +
-    " head (`requestAt`), in two requests: a load-balanced provider gives the first to a node at the head and the" +
-    " second to a node that lags, whose `not found` then ends the execution with `SequenceTaken` for a transaction" +
-    " that is confirmed. The fix needs a proof in one request, or one that names the transaction that used the" +
-    " sequence"
-} as const
-
+// The reads of a transaction by its hash lag, and the blocks are the ones of the node: an adapter that finds the
+// transaction in its block confirms it there, and one that reads it by its hash alone concludes nothing
 export const provesNothingFromALaggingTransactionRead = Story.story(
-  "concludes nothing when the head and the sequence come from the node and the transactions from a lagging node",
-  { requires: ["StaleProvider"], knownFailure: UNBOUND_PROOF },
+  "concludes nothing wrong when the head and the sequence come from the node and the transactions from a lagging node",
+  { requires: ["StaleProvider"] },
   Effect.gen(function*() {
     const steps = yield* Story.make()
     const { given, then, when } = steps
@@ -249,7 +233,7 @@ export const provesNothingFromALaggingTransactionRead = Story.story(
     yield* when.aTransactionIsSubmitted("payment-1")
     yield* then.itIsSentToTheNode("payment-1")
     yield* when.aBlockIsProduced()
-    yield* then.itConcludesNothingWhileTheProviderLags("payment-1", { rebroadcast: false })
+    yield* then.itConcludesNothingWhileTheProviderLags("payment-1", { rebroadcast: false, orConfirms: true })
     yield* when.theProviderCatchesUp()
     yield* then.theOriginalIsMined("payment-1")
     yield* then.exactlyOneTransactionIsOnChain("payment-1")
@@ -262,7 +246,7 @@ const confirmsThroughALoadBalancedProvider = (first: "Live" | "Stale") =>
     `confirms the one transaction it sent through a load-balanced provider whose reads alternate with a lagging node, ${
       first === "Live" ? "the node" : "the lagging one"
     } first`,
-    { requires: ["StaleProvider"], knownFailure: UNBOUND_PROOF },
+    { requires: ["StaleProvider"] },
     Effect.gen(function*() {
       const steps = yield* Story.make({ policy: { rebroadcastAfter: "300 millis" } })
       const { given, then, when } = steps
@@ -273,6 +257,52 @@ const confirmsThroughALoadBalancedProvider = (first: "Live" | "Stale") =>
       yield* itLandsOnce(steps, "payment-1")
     })
   )
+
+// The lagging node knows neither the foreign transaction nor the block that holds it: the nonce it reads is unused,
+// and only the node shows the block that names the transaction
+export const endsOnAForeignTransactionBehindALoadBalancedProvider = Story.story(
+  "ends with SequenceTaken when a transaction that is no attempt uses the sequence behind a load-balanced provider" +
+    " with a lagging node",
+  { requires: ["StaleProvider", "Sequences", "ForeignTransaction", "WithholdBroadcast"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* Story.make()
+    yield* given.aTransactionThatNeverReachesTheNode("payment-1")
+    yield* given.aLoadBalancedProviderWithAStaleNode("Stale")
+    yield* when.anotherTransactionUsesTheSequenceOf("payment-1")
+    yield* then.itEndsWithItsSequenceTaken("payment-1")
+    yield* then.theOriginalIsNeverMined("payment-1")
+    yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Broadcast", "SequenceTaken"])
+  })
+)
+
+// The lagging node stopped before the block of the transaction: it knows neither that block nor the one that takes its
+// place, and only the node proves that the transaction left
+export const tellsAReorganisationBehindALoadBalancedProvider = Story.story(
+  "tells its hooks the reorganisation of the node, once, behind a load-balanced provider with a lagging node",
+  { requires: ["StaleProvider", "ManualBlocks", "VisiblePool", "Reorganise"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* Story.make({ confirmations: 2, policy: { rebroadcastAfter: "400 millis" } })
+    yield* given.aLoadBalancedProviderWithAStaleNode("Live")
+    yield* given.aTransactionIncludedInABlock("payment-1")
+    yield* then.itStaysIncludedThroughTheLaggingReads("payment-1")
+    yield* when.theLastBlockIsReorganisedAway()
+    yield* then.theHooksAreToldOfTheReorganisation("payment-1")
+    yield* then.itIsPendingInThePool("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.itIsIncluded("payment-1")
+    yield* when.blocksAreProduced(2)
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.theHooksWereTold("payment-1", [
+      "Prepared",
+      "Signed",
+      "Broadcast",
+      "Included",
+      "Reorganized",
+      "Included",
+      "Confirmed"
+    ])
+  })
+)
 
 // Two payments, the first through the failure: one transaction each, at consecutive sequences
 const leavesNoGap = (steps: Story.Steps) =>
@@ -332,6 +362,8 @@ export const stories: ReadonlyArray<Story.Story> = [
   provesNothingFromALaggingTransactionRead,
   confirmsThroughALoadBalancedProvider("Live"),
   tellsNoReorganisationALaggingNodeSuggests,
+  endsOnAForeignTransactionBehindALoadBalancedProvider,
+  tellsAReorganisationBehindALoadBalancedProvider,
   leavesNoGapWhenTheSequenceReadFails,
   leavesNoGapWhenPrepareFails,
   ...twins

@@ -1,3 +1,4 @@
+import * as Submission from "@effect-blockchain/core/Submission"
 import * as SimulatedChain from "@effect-blockchain/core/test/utils/simulatedChain"
 import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
 import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
@@ -10,6 +11,7 @@ import type * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Harness from "./utils/harness.ts"
 
@@ -803,6 +805,84 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
         expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash: original?.hash })
       })
   )
+
+  it("reads the observations and the outcomes that version 0.1.0 stored, and stores the same ones", () => {
+    // encoded by the build of 0.1.0 (core 0.6.0), before `usedBy`: the journal of an execution in flight holds them
+    const stored = {
+      observations: [
+        { _tag: "NotFound" },
+        { _tag: "Pending" },
+        { _tag: "Expired" },
+        { _tag: "Included", hash: "a", block: "7" },
+        { _tag: "Confirmed", hash: "a", block: "7" },
+        { _tag: "Failed", hash: "a", block: "7", reason: "reverted" },
+        { _tag: "SequenceTaken", block: "9" }
+      ],
+      outcomes: [
+        { _tag: "Confirmed", hash: "a", block: "7", attempts: [{ hash: "a", fee: "100" }] },
+        { _tag: "SequenceTaken", block: "9", attempts: [{ hash: "a", fee: "100" }] }
+      ]
+    }
+    const observation = Schema.toCodecJson(Submission.Observation({ hash: Schema.String, reason: Schema.String }))
+    const outcome = Schema.toCodecJson(TransactionWorkflow.Outcome({
+      attempt: Schema.Struct({ hash: Schema.String, fee: Schema.BigInt }),
+      hash: Schema.String,
+      reason: Schema.String,
+      error: Schema.String
+    }))
+    for (const json of stored.observations) {
+      expect(Schema.encodeSync(observation)(Schema.decodeUnknownSync(observation)(json))).toStrictEqual(json)
+    }
+    for (const json of stored.outcomes) {
+      expect(Schema.encodeSync(outcome)(Schema.decodeUnknownSync(outcome)(json))).toStrictEqual(json)
+    }
+    expect(Schema.decodeUnknownSync(observation)({ _tag: "SequenceTaken", block: "9", usedBy: "z" })).toStrictEqual({
+      _tag: "SequenceTaken",
+      block: BigInt(9),
+      usedBy: "z"
+    })
+  })
+
+  it.effect("gives observe the last observation, and tells Reorganized only once observe no longer answers it", () =>
+    Effect.gen(function*() {
+      const lasts: Array<string | undefined> = []
+      // a submission whose reads cannot tell yet whether the attempt left its block: it answers `last` again
+      let unproven = true
+      const h = yield* Harness.make({
+        lane: "Counter",
+        confirmations: 2,
+        submission: (submission) => ({
+          ...submission,
+          observe: (options) =>
+            Effect.suspend(() => {
+              lasts.push(options.last?._tag)
+              return unproven && options.last?._tag === "Included"
+                ? Effect.succeed(options.last)
+                : submission.observe(options)
+            })
+        })
+      })
+      yield* Effect.gen(function*() {
+        const fiber = yield* h.start("payment-1")
+        yield* h.settle
+        const [hash] = yield* h.chain.mempool
+        yield* h.chain.mine()
+        yield* h.until(() => h.tags("payment-1").includes("Included"))
+        yield* h.chain.reorganise(1)
+        yield* h.pass(10)
+        expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Included"])
+        expect(lasts[lasts.length - 1]).toBe("Included")
+        unproven = false
+        yield* h.until(() => h.tags("payment-1").includes("Reorganized"))
+        yield* h.chain.mine()
+        yield* h.pass(2)
+        yield* h.chain.mine()
+        yield* h.chain.mine()
+        expect(yield* h.finish(fiber)).toMatchObject({ _tag: "Confirmed", hash })
+        // each read is given the observation before it
+        expect(new Set(lasts)).toStrictEqual(new Set(["NotFound", "Pending", "Included"]))
+      }).pipe(Effect.provide(Harness.layer(h)))
+    }))
 
   scenario(
     "tells Reorganized for a transaction that returns in another block between two observations",

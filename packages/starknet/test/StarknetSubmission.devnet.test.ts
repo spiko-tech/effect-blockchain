@@ -122,7 +122,8 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
       }))
       const nonce = yield* h.nonce
       const outcome = yield* h.execute("payment-1", intentOf(transfer(TO, BigInt(1))))
-      expect(outcome).toMatchObject({ _tag: "SequenceTaken", attempts: [{ nonce }] })
+      // the outcome names the transaction that used the nonce, read in its block
+      expect(outcome).toMatchObject({ _tag: "SequenceTaken", usedBy: foreign?.hash, attempts: [{ nonce }] })
       // the broadcast was refused with `InvalidNonce`, which is not final: the attempt was observed
       expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "SequenceTaken"])
       const [attempt] = outcome._tag === "SequenceTaken" ? outcome.attempts : []

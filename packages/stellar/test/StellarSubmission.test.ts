@@ -68,6 +68,12 @@ interface Node {
   // the status of each read, by hash: the last one is repeated, and an unknown hash is `NotFound`
   readonly statuses?: Record<string, ReadonlyArray<Status>> | undefined
   readonly fail?: StellarSubmission.StellarSubmissionError | undefined
+  // what a node answers for a transaction, with the ledgers it holds
+  readonly transaction?: {
+    readonly status: "NOT_FOUND" | "SUCCESS"
+    readonly latestLedger: bigint
+    readonly oldestLedger: bigint
+  } | undefined
 }
 
 // The relayer of the tests: `sign` and `feeBump` are the real ones, which send no request with the arguments the
@@ -86,6 +92,12 @@ const setup = (node: Node, network: StellarNetwork.StellarNetworkInput = "Stella
     StellarRpc.StellarRpc,
     {
       network: StellarNetwork.make(network),
+      // the read that tells whether an attempt left its ledger
+      getTransaction: ({ hash }: { readonly hash: string }) =>
+        Effect.sync(() => {
+          calls.push(`getTransaction ${hash}`)
+          return node.transaction ?? { status: "NOT_FOUND", latestLedger: LEDGER, oldestLedger: BigInt(1) }
+        }),
       // the read of `sign` without `maxLedger`
       getLedgerEntries: () =>
         Effect.sync(() => {
@@ -557,6 +569,42 @@ describe("StellarSubmission", () => {
           { hash: attempt.hash, maxLedger: BigInt(160) },
           { hash: attempt.hash, maxLedger: BigInt(129) }
         ])
+      }))
+
+    it.effect("is Included again unless a node that holds the ledger of the attempt no longer knows it", () =>
+      Effect.gen(function*() {
+        const attempt = yield* signedAt(BigInt(160))
+        const last = { _tag: "Included" as const, hash: attempt.hash, block: BigInt(120) }
+        const after = (transaction: Node["transaction"], statuses: ReadonlyArray<Status> = []) => {
+          const node = setup({ transaction, statuses: { [attempt.hash]: statuses } })
+          return Effect.map(
+            submission.observe({ intent: intent(PAYMENT), attempts: [attempt], sequence: SEQUENCE, last }).pipe(
+              Effect.provide(node.layer)
+            ),
+            (observation) => ({ observation, calls: node.calls })
+          )
+        }
+        const unknown = (latestLedger: number, oldestLedger: number) => ({
+          status: "NOT_FOUND" as const,
+          latestLedger: BigInt(latestLedger),
+          oldestLedger: BigInt(oldestLedger)
+        })
+        // the node is behind the ledger of the attempt
+        const behind = yield* after(unknown(119, 1))
+        expect(behind.observation).toStrictEqual(last)
+        expect(behind.calls).toStrictEqual(["fetchSequence", `getTransaction ${attempt.hash}`])
+        // the node no longer retains that ledger
+        expect((yield* after(unknown(500, 121))).observation).toStrictEqual(last)
+        // the node knows the transaction: the status came from another node
+        expect(
+          (yield* after({ status: "SUCCESS", latestLedger: BigInt(130), oldestLedger: BigInt(1) })).observation
+        ).toStrictEqual(last)
+        // the node holds the ledger and does not know the transaction
+        expect((yield* after(unknown(120, 120))).observation).toStrictEqual({ _tag: "NotFound" })
+        // an attempt in a ledger is answered without that read
+        const moved = yield* after(unknown(119, 1), [{ _tag: "Confirmed", block: BigInt(120) }])
+        expect(moved.observation).toStrictEqual({ _tag: "Confirmed", hash: attempt.hash, block: BigInt(120) })
+        expect(moved.calls).toStrictEqual([])
       }))
 
     it.effect("never answers SequenceTaken without a sequence number", () =>
