@@ -80,11 +80,13 @@ export type AbandonCause<E = unknown> =
  * - `Broadcast`: the attempt `hash` was sent for the first time.
  * - `Replaced`: the attempt `hash` was sent to replace the attempt `replaced`.
  * - `Included`: the attempt `hash` is in `block`, which is not confirmed yet.
- * - `Reorganized`: the attempt `hash` is no longer in a block.
+ * - `Reorganized`: the attempt `hash` is no longer in the block of its `Included` event, as a node that reached that
+ *   block shows.
  * - `Expired`: no attempt can land any more.
  * - `Stuck`: the submission stops replacing its attempts for `reason` and keeps observing them.
  * - `Confirmed`, `Failed`, `SequenceTaken`, `Cancelled`, `Rejected` and `Abandoned` are final and mirror the outcome
- *   of the execution: see {@link isFinal}.
+ *   of the execution: see {@link isFinal}. `SequenceTaken` holds `usedBy`, the hash of the transaction that used the
+ *   sequence, on the chains whose adapter finds it (EVM and Starknet).
  *
  * The order holds inside one execution. On a `Lease` lane the lease is released before the final event is emitted, so
  * the `Signed` event of the next execution of the account can arrive before the final event of the previous one.
@@ -110,7 +112,7 @@ export type TransactionEvent<
     | { readonly _tag: "Stuck"; readonly reason: StuckReason }
     | { readonly _tag: "Confirmed"; readonly hash: Hash; readonly block: bigint }
     | { readonly _tag: "Failed"; readonly hash: Hash; readonly block: bigint; readonly reason: Reason }
-    | { readonly _tag: "SequenceTaken"; readonly block: bigint }
+    | { readonly _tag: "SequenceTaken"; readonly block: bigint; readonly usedBy?: Hash | undefined }
     | { readonly _tag: "Cancelled"; readonly sequence: SequenceDisposition }
     | { readonly _tag: "Rejected"; readonly error: E }
     | { readonly _tag: "Abandoned"; readonly cause: AbandonCause<E>; readonly sequence: SequenceDisposition }

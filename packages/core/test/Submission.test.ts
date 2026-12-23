@@ -83,12 +83,122 @@ describe("Submission", () => {
     const observations: ReadonlyArray<Submission.Observation<string, string>> = [
       { _tag: "Pending" },
       { ...failed, hash: "a" },
-      { _tag: "SequenceTaken", block: BigInt(9) }
+      // as stored before `usedBy`
+      { _tag: "SequenceTaken", block: BigInt(9) },
+      { _tag: "SequenceTaken", block: BigInt(9), usedBy: "z" }
     ]
     for (const observation of observations) {
       const json = JSON.parse(JSON.stringify(Schema.encodeSync(codec)(observation)))
       expect(Schema.decodeUnknownSync(codec)(json)).toStrictEqual(observation)
     }
+  })
+
+  describe("keepIncluded", () => {
+    type Observation = Submission.Observation<string, string>
+    const last: Observation = { _tag: "Included", hash: "a", block: BigInt(7) }
+    const keep = (previous: Observation | undefined, next: Observation, left: boolean) => {
+      let asked = 0
+      return Effect.map(
+        Submission.keepIncluded({
+          last: previous,
+          next,
+          left: () =>
+            Effect.sync(() => {
+              asked += 1
+              return left
+            })
+        }),
+        (observation) => ({ observation, asked })
+      )
+    }
+
+    it.effect("answers the last observation when it was Included and nothing proves the attempt left", () =>
+      Effect.gen(function*() {
+        for (const next of [{ _tag: "NotFound" }, { _tag: "Pending" }, { _tag: "Expired" }] as const) {
+          expect(yield* keep(last, next, false)).toStrictEqual({ observation: last, asked: 1 })
+          expect(yield* keep(last, next, true)).toStrictEqual({ observation: next, asked: 1 })
+        }
+      }))
+
+    it.effect("answers the next observation, without asking, when it names a transaction or the last one was not Included", () =>
+      Effect.gen(function*() {
+        const named: ReadonlyArray<Observation> = [
+          { _tag: "Included", hash: "a", block: BigInt(8) },
+          { _tag: "Confirmed", hash: "b", block: BigInt(7) },
+          { _tag: "Failed", hash: "a", block: BigInt(7), reason: "reverted" },
+          { _tag: "SequenceTaken", block: BigInt(9), usedBy: "z" }
+        ]
+        for (const next of named) expect(yield* keep(last, next, false)).toStrictEqual({ observation: next, asked: 0 })
+        for (const previous of [undefined, { _tag: "Pending" }, { _tag: "NotFound" }] as const) {
+          expect(yield* keep(previous, { _tag: "NotFound" }, false)).toStrictEqual({
+            observation: { _tag: "NotFound" },
+            asked: 0
+          })
+        }
+      }))
+  })
+
+  describe("sequenceBlock", () => {
+    // the counter passes `sequence` in block `usedAt`, on a node that has the state of the blocks from `oldest` on
+    const search = (
+      usedAt: bigint,
+      block: bigint,
+      options: { readonly oldest?: bigint; readonly reads?: number } = {}
+    ) => {
+      const read: Array<bigint> = []
+      return Effect.map(
+        Submission.sequenceBlock({
+          sequence: BigInt(5),
+          block,
+          reads: options.reads,
+          counterAt: (at) =>
+            Effect.sync(() => {
+              read.push(at)
+              if (options.oldest !== undefined && at < options.oldest) return undefined
+              return at >= usedAt ? BigInt(6) : BigInt(5)
+            })
+        }),
+        (found) => ({ found, read })
+      )
+    }
+
+    it.effect("finds the block where the counter passed the sequence", () =>
+      Effect.gen(function*() {
+        expect(yield* search(BigInt(100), BigInt(100))).toStrictEqual({ found: BigInt(100), read: [BigInt(99)] })
+        expect(yield* search(BigInt(98), BigInt(100))).toStrictEqual({
+          found: BigInt(98),
+          read: [BigInt(99), BigInt(97), BigInt(98)]
+        })
+        for (const usedAt of [0, 1, 2, 3, 500, 999, 12_345, 99_999, 100_000]) {
+          const { found, read } = yield* search(BigInt(usedAt), BigInt(100_000))
+          expect(found).toBe(BigInt(usedAt))
+          // about 2 reads for each power of two of the distance
+          expect(read.length).toBeLessThanOrEqual(2 * 17 + 1)
+        }
+      }))
+
+    it.effect("reads no block below the first one", () =>
+      Effect.gen(function*() {
+        expect(yield* search(BigInt(0), BigInt(0))).toStrictEqual({ found: BigInt(0), read: [] })
+        expect((yield* search(BigInt(0), BigInt(5))).read.every((block) => block >= BigInt(0))).toBe(true)
+      }))
+
+    it.effect("answers a block above the use when the counter is not answered below it", () =>
+      Effect.gen(function*() {
+        // the caller finds no transaction of the account in that block, and concludes nothing
+        const { found, read } = yield* search(BigInt(10), BigInt(1_000), { oldest: BigInt(872) })
+        expect(found).toBe(BigInt(872))
+        expect(read.length).toBeLessThanOrEqual(16)
+      }))
+
+    it.effect("answers nothing once its reads are spent, 64 by default", () =>
+      Effect.gen(function*() {
+        expect(yield* search(BigInt(10), BigInt(100_000), { reads: 5 })).toMatchObject({ found: undefined })
+        expect((yield* search(BigInt(10), BigInt(100_000), { reads: 5 })).read).toHaveLength(5)
+        const far = yield* search(BigInt(10), BigInt(2) ** BigInt(80))
+        expect(far.found).toBeUndefined()
+        expect(far.read).toHaveLength(64)
+      }))
   })
 
   describe("makePolicy", () => {

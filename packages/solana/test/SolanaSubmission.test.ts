@@ -367,6 +367,24 @@ describe("SolanaSubmission", () => {
         })
       }))
 
+    it.effect("reads the attempt last seen in a block with the slot of that block", () =>
+      Effect.gen(function*() {
+        const { calls, run, submission } = setup()
+        const last = { ...included, hash: HASH_2 }
+        yield* run(submission.observe({ intent, attempts: [first, second], sequence: undefined, last }))
+        const [firstRead] = statusReads([first])
+        expect(calls).toStrictEqual([firstRead, ["fetchTransactionStatus", {
+          hash: HASH_2,
+          lastValidBlockHeight: second.lastValidBlockHeight,
+          blockhashSlot: second.blockhashSlot,
+          includedAt: included.block
+        }]])
+        // an observation that names no block gives no slot
+        calls.length = 0
+        yield* run(submission.observe({ intent, attempts: [first, second], sequence: undefined, last: notFound }))
+        expect(calls).toStrictEqual(statusReads([first, second]))
+      }))
+
     it.effect("fails when a status cannot be read", () =>
       Effect.gen(function*() {
         const { run, submission } = setup({ fetchTransactionStatus: () => Effect.fail(rpcError) })

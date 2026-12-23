@@ -395,6 +395,28 @@ export const getBlockWithReceipts = JsonRpc.method({
   }).pipe(Schema.encodeKeys(blockHeaderKeys))
 })
 
+/** @internal */
+export const getBlockSequenceUses = JsonRpc.method({
+  name: "starknet_getBlockWithReceipts",
+  params: Schema.Struct({ block_id: BlockId }),
+  // Of each transaction of a closed block, the account and the nonce it used, and how it ended. `sender_address` is
+  // absent from the kinds that use the nonce of no sending account (`L1_HANDLER`, `DEPLOY`, `DEPLOY_ACCOUNT`)
+  result: Schema.Struct({
+    block_number: JsonRpc.BigIntFromInt,
+    transactions: Schema.Array(Schema.Struct({
+      transaction: Schema.Struct({
+        sender_address: Schema.optionalKey(StarknetAddress),
+        nonce: Schema.optionalKey(BigIntFromFelt)
+      }),
+      receipt: Schema.Struct({
+        transaction_hash: StarknetTransactionHash,
+        execution_status: ExecutionStatus,
+        revert_reason: absentWhenNull(Schema.String)
+      })
+    }))
+  })
+})
+
 const ClassHashes = Schema.Struct({ classHash: PaddedFelt, compiledClassHash: PaddedFelt }).pipe(
   Schema.encodeKeys({ classHash: "class_hash", compiledClassHash: "compiled_class_hash" })
 )

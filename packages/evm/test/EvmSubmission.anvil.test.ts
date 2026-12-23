@@ -322,6 +322,8 @@ describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", 
         expect(yield* h.finish(fiber)).toStrictEqual({
           _tag: "SequenceTaken",
           block: "block" in mined ? mined.block : undefined,
+          // the transaction that used the nonce, read in its block
+          usedBy: foreign.hash,
           attempts: [attempt]
         })
         expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "SequenceTaken"])

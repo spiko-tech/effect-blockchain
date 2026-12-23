@@ -41,6 +41,17 @@ const prepared = { ...feesOf(BigInt(3_000), BigInt(0)), overallFee: BigInt(123) 
 
 type Status = StarknetRelayer.StarknetTransactionStatus
 
+// the hash of a transaction that is no attempt
+const FOREIGN = "0x0000000000000000000000000000000000000000000000000000000000000f00"
+
+interface BlockTransaction {
+  readonly hash: string
+  // absent from a transaction that uses the nonce of no sending account
+  readonly sender?: StarknetAddress
+  readonly nonce?: bigint
+  readonly revertReason?: string
+}
+
 const rpcError = (method: string, reason: JsonRpc.Reason, code?: number) =>
   new StarknetRpc.StarknetRpcError({ reason, method, endpoint: "fake", code, cause: new Error("fake") })
 
@@ -70,9 +81,10 @@ const setup = Effect.fnUntraced(function*(network: StarknetNetwork.StarknetNetwo
     nonce: BigInt(7),
     confirmed: { nonce: BigInt(7), block: BigInt(100) },
     statuses: new Map<string, Status>(),
-    // what an endpoint that has reached the confirmed block answers for a hash, unknown when missing
-    finality: new Map<string, StarknetRpc.StarknetTransactionStatusResult["finalityStatus"]>(),
-    statusError: undefined as StarknetRpc.StarknetRpcError | undefined,
+    // the nonce of the account at a block: none when no endpoint has the block, "undeployed" before the account
+    nonceAt: (_block: bigint): bigint | "undeployed" | undefined => undefined,
+    // the transactions of the blocks an endpoint answers
+    blocks: new Map<bigint, ReadonlyArray<BlockTransaction>>(),
     estimateError: undefined as StarknetRelayer.StarknetSimulationError | undefined,
     broadcastError: undefined as StarknetRelayer.StarknetBroadcastError | undefined
   }
@@ -127,19 +139,45 @@ const setup = Effect.fnUntraced(function*(network: StarknetNetwork.StarknetNetwo
       }),
     awaitConfirmation: () => Effect.die("unused")
   })
-  const requestAt: StarknetRpc.StarknetRpc["Service"]["requestAt"] = (method, params, toBlock) =>
-    Effect.suspend(() => {
-      const { transaction_hash: hash } = params as { readonly transaction_hash: string }
-      calls.push(`${method.name} at ${toBlock}`)
-      if (node.statusError !== undefined) return Effect.fail(node.statusError)
-      const finalityStatus = node.finality.get(hash)
-      return finalityStatus === undefined
-        ? Effect.fail(rpcError(method.name, new JsonRpc.Lagging({}), 29))
-        : Effect.succeed({ finalityStatus } as never)
+  // a node answers `BLOCK_NOT_FOUND` for a block it does not have, and `CONTRACT_NOT_FOUND` before the account
+  const request = (
+    method: JsonRpc.Method<unknown, unknown>,
+    params: { readonly block_id: { readonly block_number: bigint } }
+  ) =>
+    Effect.suspend((): Effect.Effect<unknown, StarknetRpc.StarknetRpcError> => {
+      const number = params.block_id.block_number
+      calls.push(`${method.name} at ${number}`)
+      const blockNotFound = Effect.fail(rpcError(method.name, new JsonRpc.Rejected(), 24))
+      if (method.name === "starknet_getNonce") {
+        const nonce = node.nonceAt(number)
+        if (nonce === undefined) return blockNotFound
+        return nonce === "undeployed"
+          ? Effect.fail(rpcError(method.name, new JsonRpc.Rejected(), 20))
+          : Effect.succeed(nonce)
+      }
+      const transactions = node.blocks.get(number)
+      if (transactions === undefined) return blockNotFound
+      if (method.name === "starknet_getBlockWithTxHashes") {
+        return Effect.succeed({ blockNumber: number, transactions: transactions.map(({ hash }) => hash) })
+      }
+      return Effect.succeed({
+        block_number: number,
+        transactions: transactions.map(({ hash, nonce, revertReason, sender }) => ({
+          transaction: {
+            ...(sender === undefined ? {} : { sender_address: sender }),
+            ...(nonce === undefined ? {} : { nonce })
+          },
+          receipt: {
+            transaction_hash: hash,
+            execution_status: revertReason === undefined ? "SUCCEEDED" : "REVERTED",
+            ...(revertReason === undefined ? {} : { revert_reason: revertReason })
+          }
+        }))
+      })
     })
   const rpc = {
     network: StarknetNetwork.make(network),
-    requestAt,
+    request: request as unknown as StarknetRpc.StarknetRpc["Service"]["request"],
     estimateFee: ({ transactions }) =>
       Effect.sync(() => {
         const [{ nonce, signature }] = transactions
@@ -324,43 +362,133 @@ describe("StarknetSubmission", () => {
         expect(h.calls).toStrictEqual(["fetchTransactionStatus"])
       }))
 
+    // the nonce 7 is used in block 98, and the confirmed nonce is read at block 100
+    const usedAt98 = (h: Effect.Success<ReturnType<typeof setup>>, transactions: ReadonlyArray<BlockTransaction>) => {
+      h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
+      h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(8) : BigInt(7)
+      h.node.blocks.set(BigInt(98), transactions)
+    }
+
     scenario(
-      "is SequenceTaken when the nonce is used at a confirmed block and no attempt is in a block",
+      "is SequenceTaken, with the transaction that used the nonce, read in the block that holds it",
       (h) =>
         Effect.gen(function*() {
           const attempt = yield* h.first
           h.node.statuses.set(attempt.hash, { _tag: "Pending" })
-          h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
+          usedAt98(h, [{ hash: "0x1", sender: TO, nonce: BigInt(7) }, {
+            hash: FOREIGN,
+            sender: ADDRESS,
+            nonce: BigInt(7)
+          }])
           expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "SequenceTaken",
-            block: BigInt(100)
+            block: BigInt(100),
+            usedBy: FOREIGN
           })
-          // the attempt is asked again to an endpoint that has reached the confirmed block
+          // the nonce is read at the blocks 99, 97 and 98, then the block 98 with its receipts
           expect(h.calls).toStrictEqual([
             "fetchTransactionStatus",
             `fetchConfirmedNonce ${ADDRESS}`,
-            "starknet_getTransactionStatus at 100"
+            "starknet_getNonce at 99",
+            "starknet_getNonce at 97",
+            "starknet_getNonce at 98",
+            "starknet_getBlockWithReceipts at 98"
           ])
-          // a transaction the mempool still holds is in no block either
-          h.node.finality.set(attempt.hash, "RECEIVED")
+        })
+    )
+
+    scenario(
+      "names the attempt the block holds when its status came from a node behind its block",
+      (h) =>
+        Effect.gen(function*() {
+          const attempt = yield* h.first
+          usedAt98(h, [{ hash: attempt.hash, sender: ADDRESS, nonce: BigInt(7) }])
           expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
-            _tag: "SequenceTaken",
-            block: BigInt(100)
+            _tag: "Confirmed",
+            hash: attempt.hash,
+            block: BigInt(98)
+          })
+          usedAt98(h, [{
+            hash: attempt.hash,
+            sender: ADDRESS,
+            nonce: BigInt(7),
+            revertReason: "argent/multicall-failed"
+          }])
+          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+            _tag: "Failed",
+            hash: attempt.hash,
+            block: BigInt(98),
+            reason: "argent/multicall-failed"
           })
         })
     )
 
     scenario(
-      "is not SequenceTaken when the attempt itself used the nonce after its status was read",
+      "reads an account that is not deployed at a block as one that used no nonce",
       (h) =>
         Effect.gen(function*() {
           const attempt = yield* h.first
-          // the status was read before the block, or by an endpoint that is late
           h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
-          h.node.finality.set(attempt.hash, "ACCEPTED_ON_L2")
+          h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(8) : "undeployed"
+          h.node.blocks.set(BigInt(98), [{ hash: FOREIGN, sender: ADDRESS, nonce: BigInt(7) }])
+          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toMatchObject({
+            _tag: "SequenceTaken",
+            usedBy: FOREIGN
+          })
+        })
+    )
+
+    scenario(
+      "concludes nothing when the nodes lack the block that used the nonce, or its state",
+      (h) =>
+        Effect.gen(function*() {
+          const attempt = yield* h.first
+          h.node.statuses.set(attempt.hash, { _tag: "Pending" })
+          h.node.confirmed = { nonce: BigInt(8), block: BigInt(1_000) }
+          // the nodes keep the state of the last blocks only: the nonce was used before them
+          h.node.nonceAt = (block) => block >= BigInt(990) ? BigInt(8) : undefined
+          h.node.blocks.set(BigInt(990), [{ hash: "0x1", sender: TO, nonce: BigInt(7) }])
+          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+            _tag: "Pending"
+          })
+          expect(h.calls.filter((call) => call.startsWith("starknet_getNonce"))).toHaveLength(7)
+          // no node answers the block
+          h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(8) : BigInt(7)
+          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+            _tag: "Pending"
+          })
+          expect(h.calls[h.calls.length - 1]).toBe("starknet_getBlockWithReceipts at 98")
+        })
+    )
+
+    scenario(
+      "concludes nothing when the block holds no transaction of the account at the nonce",
+      (h) =>
+        Effect.gen(function*() {
+          const attempt = yield* h.first
+          usedAt98(h, [{ hash: "0x1", sender: TO, nonce: BigInt(7) }, { hash: "0x2" }, {
+            hash: "0x3",
+            sender: ADDRESS,
+            nonce: BigInt(6)
+          }])
           expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "NotFound"
           })
+        })
+    )
+
+    scenario(
+      "stops after 64 reads of the nonce, and concludes nothing",
+      (h) =>
+        Effect.gen(function*() {
+          const attempt = yield* h.first
+          h.node.confirmed = { nonce: BigInt(8), block: BigInt(2) ** BigInt(80) }
+          h.node.nonceAt = () => BigInt(8)
+          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+            _tag: "NotFound"
+          })
+          expect(h.calls.filter((call) => call.startsWith("starknet_getNonce"))).toHaveLength(64)
+          expect(h.calls.filter((call) => call.startsWith("starknet_getBlock"))).toHaveLength(0)
         })
     )
 
@@ -373,6 +501,7 @@ describe("StarknetSubmission", () => {
           expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "NotFound"
           })
+          expect(h.calls).toStrictEqual(["fetchTransactionStatus", `fetchConfirmedNonce ${ADDRESS}`])
           h.calls.length = 0
           h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
           expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: undefined })).toStrictEqual({
@@ -383,17 +512,81 @@ describe("StarknetSubmission", () => {
     )
 
     scenario(
-      "fails when no endpoint at the confirmed block can tell whether the attempt is in a block",
+      "fails with the error of a read",
       (h) =>
         Effect.gen(function*() {
           const attempt = yield* h.first
-          h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
-          h.node.statusError = rpcError("starknet_getTransactionStatus", new JsonRpc.Unavailable({}))
-          const error = yield* Effect.flip(h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) }))
-          expect(error).toBe(h.node.statusError)
+          const unavailable = rpcError("starknet_getNonce", new JsonRpc.Unavailable({}))
+          const error = yield* Effect.flip(
+            h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) }).pipe(
+              Effect.provideService(
+                StarknetRelayer.StarknetRelayer,
+                {
+                  fetchTransactionStatus: () => Effect.succeed({ _tag: "NotFound" }),
+                  fetchConfirmedNonce: () => Effect.fail(unavailable)
+                } as unknown as StarknetRelayer.StarknetRelayer["Service"]
+              )
+            )
+          )
+          expect(error).toBe(unavailable)
           expect(StarknetSubmission.isFinal(error, "observe")).toBe(false)
         })
     )
+
+    describe("after Included", () => {
+      const included = (hash: StarknetTransactionHash): StarknetSubmission.StarknetSubmissionObservation => ({
+        _tag: "Included",
+        hash,
+        block: BigInt(101)
+      })
+
+      scenario(
+        "is Included again while no node answers a block at that height without the attempt",
+        (h) =>
+          Effect.gen(function*() {
+            const attempt = yield* h.first
+            const last = included(attempt.hash)
+            const observe = h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7), last })
+            // a node behind the block answers no block at that height
+            expect(yield* observe).toStrictEqual(last)
+            expect(h.calls[h.calls.length - 1]).toBe("starknet_getBlockWithTxHashes at 101")
+            // a node whose status read lags its own blocks still holds the attempt in the block
+            h.node.blocks.set(BigInt(101), [{ hash: attempt.hash }])
+            expect(yield* observe).toStrictEqual(last)
+            h.node.statuses.set(attempt.hash, { _tag: "Pending" })
+            expect(yield* observe).toStrictEqual(last)
+          })
+      )
+
+      scenario(
+        "is what the statuses give once the block at that height no longer holds the attempt",
+        (h) =>
+          Effect.gen(function*() {
+            const attempt = yield* h.first
+            const last = included(attempt.hash)
+            const observe = h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7), last })
+            h.node.blocks.set(BigInt(101), [{ hash: FOREIGN }])
+            expect(yield* observe).toStrictEqual({ _tag: "NotFound" })
+            h.node.statuses.set(attempt.hash, { _tag: "Pending" })
+            expect(yield* observe).toStrictEqual({ _tag: "Pending" })
+          })
+      )
+
+      scenario("reads no block when an attempt is in a block", (h) =>
+        Effect.gen(function*() {
+          const attempt = yield* h.first
+          h.node.statuses.set(attempt.hash, { _tag: "Included", block: BigInt(102) })
+          expect(
+            yield* h.submission.observe({
+              intent,
+              attempts: [attempt],
+              sequence: BigInt(7),
+              last: included(attempt.hash)
+            })
+          ).toStrictEqual({ _tag: "Included", hash: attempt.hash, block: BigInt(102) })
+          expect(h.calls).toStrictEqual(["fetchTransactionStatus"])
+        }))
+    })
   })
 
   describe("replace", () => {
@@ -862,11 +1055,19 @@ describe("StarknetSubmission", () => {
         const h = yield* setup()
         h.node.broadcastError = invalidNonce
         const { outcome, tags } = yield* run(h, { rebroadcastAfter: "1 minute" }, (event) => {
-          // a transaction that is no attempt used the nonce
-          if (event._tag === "Signed") h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
+          // a transaction that is no attempt used the nonce in the confirmed block
+          if (event._tag !== "Signed") return
+          h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
+          h.node.nonceAt = (block) => block >= BigInt(100) ? BigInt(8) : BigInt(7)
+          h.node.blocks.set(BigInt(100), [{ hash: FOREIGN, sender: ADDRESS, nonce: BigInt(7) }])
         })
         expect(tags).toStrictEqual(["Prepared", "Signed", "SequenceTaken"])
-        expect(outcome).toMatchObject({ _tag: "SequenceTaken", block: BigInt(100), attempts: [{ nonce: BigInt(7) }] })
+        expect(outcome).toMatchObject({
+          _tag: "SequenceTaken",
+          block: BigInt(100),
+          usedBy: FOREIGN,
+          attempts: [{ nonce: BigInt(7) }]
+        })
         // the first broadcast and its two retries
         expect(h.calls.filter((call) => call === "broadcast")).toHaveLength(3)
       }))

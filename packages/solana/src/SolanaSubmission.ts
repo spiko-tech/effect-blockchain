@@ -291,7 +291,10 @@ const MAX_COMPUTE_UNIT_PRICE = (BigInt(1) << BigInt(64)) - BigInt(1)
  * - `observe` reads `SolanaRelayer.fetchTransactionStatus` of every attempt, each with its own
  *   `lastValidBlockHeight` and `blockhashSlot`, and folds them with `Submission.observationOf`. `Expired` needs an
  *   endpoint whose ledger still holds the slots of every attempt: on any other the observation stays `NotFound`. See
- *   the header of `SolanaRelayer` for the limits of that proof.
+ *   the header of `SolanaRelayer` for the limits of that proof. After an `Included` observation given as `last`, it
+ *   reads that attempt with its slot as `includedAt`, so that a node behind that slot, which does not know the
+ *   attempt yet, leaves it `Included`: the attempt left its block once a node that reached the slot no longer knows
+ *   it.
  * - `replace` signs with a new blockhash and the price `Submission.bumpFee` gives from the last attempt, once every
  *   attempt is `Expired`. Before that it fails with `NotReplaceableYet`, and with `FeeCapReached` when that price is
  *   above `policy.feeCap`, in micro-lamports per compute unit, or above the highest price a transaction can carry
@@ -309,20 +312,21 @@ export const make = (options: {
   const { cosigners, signer } = options
   const signers = new Set<string>([signer.address, ...(cosigners ?? []).map((cosigner) => cosigner.address)])
 
-  const statusOf = (attempt: SolanaAttempt) =>
+  const statusOf = (attempt: SolanaAttempt, includedAt?: bigint) =>
     Effect.flatMap(
       SolanaRelayer.SolanaRelayer,
       (relayer) =>
         relayer.fetchTransactionStatus({
           hash: attempt.hash,
           lastValidBlockHeight: attempt.lastValidBlockHeight,
-          blockhashSlot: attempt.blockhashSlot
+          blockhashSlot: attempt.blockhashSlot,
+          ...(includedAt === undefined ? {} : { includedAt })
         })
     )
 
   // the first attempt that can still land, or has landed
   const unexpired = Effect.fnUntraced(function*(attempts: ReadonlyArray<SolanaAttempt>) {
-    const statuses = yield* Effect.forEach(attempts, statusOf, { concurrency: "unbounded" })
+    const statuses = yield* Effect.forEach(attempts, (attempt) => statusOf(attempt), { concurrency: "unbounded" })
     for (const [attempt, status] of Arr.zip(attempts, statuses)) {
       if (status._tag !== "Expired") return { hash: attempt.hash, status: status._tag }
     }
@@ -398,11 +402,16 @@ export const make = (options: {
         SolanaRelayer.SolanaRelayer,
         (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))
       ),
-    observe: ({ attempts }) =>
+    observe: ({ attempts, last }) =>
       Effect.map(
         Effect.forEach(
           attempts,
-          (attempt) => Effect.map(statusOf(attempt), (status) => ({ hash: attempt.hash, status })),
+          (attempt) =>
+            Effect.map(
+              // the attempt last seen in a block stays there for a node that has not reached that slot
+              statusOf(attempt, last?._tag === "Included" && last.hash === attempt.hash ? last.block : undefined),
+              (status) => ({ hash: attempt.hash, status })
+            ),
           { concurrency: "unbounded" }
         ),
         Submission.observationOf

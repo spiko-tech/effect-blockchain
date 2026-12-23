@@ -113,7 +113,8 @@ The world adds the methods of its node:
 - `dropFromPool(attempt)` (`DropFromPool`): Make the node forget the attempt.
 - `raiseMinimumFee(percent)` (`RaiseMinimumFee`): Make the node take into a block only what pays `percent` of the first
   fee, and make `prepare` answer that fee from then on.
-- `reorganise` (`Reorganise`): Remove the last block, without putting its transactions back in the pool.
+- `reorganise` (`Reorganise`): Remove the last block, without putting its transactions back in the pool. On a real
+  node, put a block without them at that height: an adapter cannot tell a shorter chain from a node that lags.
 - `outbid(key, percent)` (`ReplaceByFee`): Send, from the same account at the sequence of the last attempt of `key`,
   another transaction paying `percent` of its fee.
 - `passValidity(key)` (`Expiry`): Return once no attempt signed so far for `key` can enter a block, and none did. With

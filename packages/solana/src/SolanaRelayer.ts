@@ -32,7 +32,9 @@
  * and holds its own ledger from that slot on (`SolanaRpc.getRetainedSignatureStatus`), and `NotFound` otherwise. Without it, an endpoint whose ledger starts
  * later answers `Expired` for a transaction that landed. Three limits remain: a ledger with a gap, as after a restart
  * from a snapshot, reports the slot it starts at; a node that recorded no transaction history for a slot it holds
- * knows none of its transactions; and one URL in front of several nodes can answer each request from another node.
+ * knows none of its transactions; and one URL in front of several nodes can answer the status from a node whose
+ * ledger starts after the transaction, and the start of the ledger from another node. A status is only taken from a
+ * node whose slot reached the block closing the window, so a node that lags proves nothing.
  *
  * @example
  * ```ts
@@ -127,7 +129,9 @@ export type SolanaTransactionStatus =
  * The transaction to look up: its `hash` (its first signature), and the `lastValidBlockHeight` and `blockhashSlot`
  * returned with its recent blockhash. Without `lastValidBlockHeight`, an unknown transaction is `NotFound`, never
  * `Expired`. With `blockhashSlot`, it is `Expired` only on an endpoint whose ledger holds every slot from that one on:
- * see the module header.
+ * see the module header. `includedAt` is the slot an earlier read saw the transaction in: with it, a node that does
+ * not know the transaction and has not reached that slot answers `Included` at that slot again, as its answer does
+ * not tell that the transaction left its block.
  *
  * @since 0.2.0
  * @category models
@@ -136,6 +140,8 @@ export interface SolanaTransactionStatusOptions {
   readonly hash: SolanaTransactionHash
   readonly lastValidBlockHeight?: bigint | undefined
   readonly blockhashSlot?: bigint | undefined
+  /** @since 0.15.0 */
+  readonly includedAt?: bigint | undefined
 }
 
 /**
@@ -646,7 +652,7 @@ export const layer = (options: {
         }
       )
       const fetchTransactionStatus = Effect.fn("SolanaRelayer.fetchTransactionStatus")(
-        function*({ blockhashSlot, hash, lastValidBlockHeight }: SolanaTransactionStatusOptions) {
+        function*({ blockhashSlot, hash, includedAt, lastValidBlockHeight }: SolanaTransactionStatusOptions) {
           // read before the status: a finalized block above `lastValidBlockHeight` closes the transaction's window
           const closing = lastValidBlockHeight === undefined
             ? undefined
@@ -662,20 +668,23 @@ export const layer = (options: {
           })
           let status = value[0] ?? null
           if (status === null) {
+            // `slot` is the one of the node that answered: behind the block of the transaction, it has not seen it yet
+            if (includedAt !== undefined && slot < includedAt) return { _tag: "Included", block: includedAt } as const
             // the two reads can come from different nodes: the status proves the transaction is in none of the blocks
             // of its window only when the node answering it, at `slot`, had reached the block closing that window
             if (closing === undefined || slot < closing) return { _tag: "NotFound" } as const
             if (blockhashSlot === undefined) return { _tag: "Expired" } as const
             // and only when that node still holds the window: read again, with its lowest slot, on one endpoint. An
             // endpoint that cannot answer these reads proves nothing. Its finalized slot must have reached the closing
-            // block: a processed slot can be on a fork that is dropped, where the window is not closed
+            // block: a processed slot can be on a fork that is dropped, where the window is not closed. The status of
+            // this second read must come from a node at that block too: one URL can answer it from a node behind
             const retained = yield* rpc.getRetainedSignatureStatus({ signature: hash }).pipe(
               Effect.catchIf((error) => !JsonRpc.isTransient(error.reason), () => Effect.succeed(undefined))
             )
             if (retained === undefined) return { _tag: "NotFound" } as const
             if (retained.value === null) {
-              return retained.finalizedSlot >= closing && retained.lowestSlot !== undefined &&
-                  retained.lowestSlot <= blockhashSlot
+              return retained.finalizedSlot >= closing && retained.slot >= closing &&
+                  retained.lowestSlot !== undefined && retained.lowestSlot <= blockhashSlot
                 ? { _tag: "Expired" } as const
                 : { _tag: "NotFound" } as const
             }

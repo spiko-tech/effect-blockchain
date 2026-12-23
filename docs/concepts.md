@@ -254,6 +254,9 @@ on a `Counter` lane only: a nonce that no transaction uses blocks every later no
 | `Expired`       | every attempt is unknown to the node, and past the last block that could hold it         | no    |
 | `SequenceTaken` | at the confirmed `block`, a transaction that is none of the attempts used the sequence   | yes   |
 
+`SequenceTaken` holds `usedBy`, the hash of the transaction that used the sequence, on the chains whose adapter finds
+that transaction: EVM and Starknet.
+
 The attempt in a block can be any of them, an older one mined after its replacement included:
 [`Submission.landed`][submission] picks it from `hash`. After `Expired`, no attempt can land any more, so `sign` signs
 a new one at the same sequence, with the expired attempts as `previous`. `Expired` exists on Solana and Stellar, and
@@ -310,11 +313,12 @@ of the lane is the one whose sequence number the transactions use: the `channel`
 | Solana   | never     | the blockhash of every attempt has expired          | never: a transaction has no sequence                 |
 | Stellar  | never     | the latest ledger is above the `maxLedger` of every attempt | the account shows the sequence number of the attempts as used |
 
-Each of these is answered only once an endpoint proves that no attempt landed, and the observation stays `NotFound`
-until then:
+Each of these is answered only once an endpoint proves that no attempt landed, and the observation stays as the
+statuses of the attempts give it until then:
 
-- On EVM, `SequenceTaken` needs an endpoint that reached the confirmed block and has no receipt for any attempt.
-- On Starknet, `SequenceTaken` needs an endpoint that reached the confirmed block and knows no attempt in a block.
+- On EVM and Starknet, `SequenceTaken` needs the block that holds the transaction of the account at the nonce of the
+  attempts, and that transaction to be none of them. An attempt found in that block is the observation. See
+  [Load-balanced providers](#load-balanced-providers).
 - On Solana, `Expired` needs an endpoint whose finalized slot reached the block closing the window of every attempt,
   and whose own ledger holds every slot since the blockhash of each attempt was read.
 - On Stellar, `Expired` and `SequenceTaken` need a node at that ledger or later to which every attempt is unknown, and
@@ -444,6 +448,79 @@ without these tags is served as the others.
 
 [evm-refusals]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/evm/test/EvmRefusals.test.ts
 
+## Load-balanced providers
+
+One URL of a provider can stand in front of several nodes, each at its own head, and answer each request from another
+one. A node behind the others does not know a transaction they have in a block, and answers as a node that never
+received it. This section says what `observe` concludes through such a URL.
+
+A conclusion that ends a submission, or that lets it sign again, rests on a read that no node behind the others can
+answer:
+
+| conclusion                             | read it rests on                                                              | answer of a node that lags          |
+| -------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------- |
+| `Included`, `Confirmed`, `Failed`      | the receipt or the status of an attempt, which names its block                | none, so nothing is concluded       |
+| `SequenceTaken` on EVM and Starknet    | the block that holds the transaction that used the nonce                      | no block, so nothing is concluded   |
+| `SequenceTaken`, `Expired` on Stellar  | a `getTransaction` answer, which carries the latest ledger of its node        | a ledger below the one asked for    |
+| `Expired` on Solana                    | a `getSignatureStatuses` answer, which carries the slot of its node           | a slot below the one asked for      |
+| an attempt left its block              | the block at that height, or an answer that carries the head of its node      | no block, or a head below the block |
+
+**`SequenceTaken` on EVM and Starknet.** The nonce of the account at the last confirmed block is above the nonce of
+the attempts, and no attempt is read in a block. `observe` then looks for the transaction that used the nonce:
+
+1. [`Submission.sequenceBlock`][submission] finds the block where the nonce of the account passed the one of the
+   attempts, with `eth_getTransactionCount` or `starknet_getNonce` at block numbers below the confirmed block.
+2. That block is read with its transactions (`eth_getBlockByNumber`, `starknet_getBlockWithReceipts`).
+3. The transaction of the account at that nonce is looked up in it. An attempt is the observation: `Confirmed` or
+   `Failed`. Any other transaction is `SequenceTaken`, with its hash as `usedBy`.
+
+The block is the evidence, whichever node answered it: no read of the search is trusted for more than the block to
+read. A read that no endpoint answers, a block without such a transaction and a search that spent its reads conclude
+nothing, and `observe` answers what the statuses give until its next read.
+
+| read of `observe`                                         | requests on EVM              | requests on Starknet        |
+| --------------------------------------------------------- | ---------------------------- | --------------------------- |
+| the nonce is unused, or an attempt is read in a block     | 2, and 2 for each attempt    | 1 to 3 for each attempt, and 2 while none is in a block |
+| the nonce is used, and no attempt is read in a block      | at most 66 more              | at most 65 more             |
+| after `Included`, when no attempt is read in a block      | 1 more                       | 1 more                      |
+
+The 66 are 64 reads of the nonce, the block, and the receipt of an attempt found in it. The search takes 1 read of the
+nonce when the confirmed block itself used it, and about 2 for each power of two of the distance to the block that did.
+
+Two cases conclude nothing for as long as they last:
+
+- The nonce was used before the state history of every endpoint: 128 blocks on a go-ethereum full node, which answers
+  `missing trie node` below them. The submission stays observed until an endpoint that has that history is configured.
+- On EVM, the nonce was used without a transaction of the account: by an EIP-7702 authorization the account signed,
+  or by a contract its delegated code creates. No block holds a transaction to name, and the execution is ended with
+  `Workflow.interrupt`.
+
+**`Reorganized`.** After an `Included` observation, `observe` answers that the attempt left its block only when a node
+that reached that block shows it, and answers `Included` again otherwise. The workflow gives `observe` its last
+observation for this, as `last`.
+
+| chain    | evidence that the attempt left its block                                                          |
+| -------- | ------------------------------------------------------------------------------------------------- |
+| EVM      | `eth_getBlockByNumber` answers a block at that height that does not hold the attempt              |
+| Starknet | `starknet_getBlockWithTxHashes` answers a block at that height that does not hold the attempt     |
+| Solana   | `getSignatureStatuses` answers no status from a node whose slot reached the slot of the attempt   |
+| Stellar  | `getTransaction` answers `NOT_FOUND` from a node that holds the ledger of the attempt             |
+
+A chain that became shorter than the block of the attempt answers no block at that height. `Reorganized` is then told
+once the chain has a block at that height again.
+
+**What an endpoint must give.** Every node behind one URL serves the same network, and answers a block or a state it
+does not have with an error or with `null`, never with the block or the state of another height. The
+[finality](#confirmations-and-finality) of the network holds for each of them: a block at or below the last confirmed
+one is the same on every node. A URL whose nodes break one of these rules is outside what the library tolerates.
+
+**Known limit.** On Solana, `Expired` also needs the ledger of the answering node to hold the window of the
+transaction, which is read in a request of its own. A URL that answers the status from a node whose ledger starts
+after the transaction, and the start of the ledger from another node, gives `Expired` for a transaction that landed:
+see the header of
+[`SolanaRelayer`](https://github.com/spiko-tech/effect-blockchain/blob/main/packages/solana/src/SolanaRelayer.ts).
+Give `SolanaRpc` endpoints whose nodes keep the same ledger history.
+
 ## Transaction workflow
 
 [`TransactionWorkflow.make`][transaction-workflow] of `@effect-blockchain/workflow` runs a [Submission](#submission) as
@@ -474,7 +551,8 @@ its activities.
 After each observation the execution decides. A final observation ends it. `Expired` signs again with the expired
 attempts as `previous`, or ends with `Abandoned` at `maxAttempts`. `FeeCapReached` and `maxAttempts` emit `Stuck`: the
 attempts are no longer replaced and stay observed, because one of them can still land. An attempt that leaves its
-block emits `Reorganized` and is observed again.
+block emits `Reorganized` and is observed again: `observe` receives the last observation, and answers that an attempt
+left its block only on the evidence [Load-balanced providers](#load-balanced-providers) lists.
 
 The `Sequencer` allocates what the lane asks for, once per `key`: calling `allocate` again answers the same sequence.
 The workflow passes its execution id as the `key`, so two workflows that share a business key share no allocation.

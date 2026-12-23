@@ -425,7 +425,9 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
  *
  * `observe` reads `StellarRelayer.fetchTransactionStatus` for every attempt with its own `maxLedger`, the latest
  * attempt first, and folds them with `Submission.observationOf`. A node finds a transaction that entered a ledger
- * inside a fee bump under both hashes: the fee bump, which is the later attempt, is the one named.
+ * inside a fee bump under both hashes: the fee bump, which is the later attempt, is the one named. After an `Included`
+ * observation given as `last`, it answers that the attempt left its ledger only when a node that holds that ledger
+ * (`oldestLedger` at or below it, `latestLedger` at or above it) answers `NOT_FOUND` to `getTransaction`.
  *
  * | observation | decided when |
  * |---|---|
@@ -529,6 +531,54 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
     }
   )
 
+  // where the attempts stand, as the statuses, the account and the ledger of each answering node give it
+  const settle = Effect.fnUntraced(function*(
+    attempts: Arr.NonEmptyReadonlyArray<StellarSubmissionAttempt>,
+    sequence: bigint | undefined
+  ): Effect.fn.Return<StellarSubmissionObservation, StellarSubmissionError, StellarRelayer.StellarRelayer> {
+    const relayer = yield* StellarRelayer.StellarRelayer
+    // the latest attempt first: a node also finds, under its own hash, the transaction a fee bump carried
+    const latestFirst = Arr.reverse(attempts)
+    const read = (before?: bigint) =>
+      Effect.map(
+        Effect.forEach(
+          latestFirst,
+          ({ hash, maxLedger }) =>
+            Effect.map(
+              relayer.fetchTransactionStatus({
+                hash,
+                maxLedger: before === undefined ? maxLedger : BigInt_.min(maxLedger, before)
+              }),
+              (status) => ({ hash, status })
+            ),
+          { concurrency: "unbounded" }
+        ),
+        Submission.observationOf
+      )
+    const observation = yield* read()
+    if ("hash" in observation || sequence === undefined) return observation
+    const { ledger, sequence: used } = yield* account
+    if (used === undefined || used < sequence) return observation
+    const taken = { _tag: "SequenceTaken" as const, block: ledger }
+    // an expired attempt is in no ledger, whatever the ledger it was read at
+    if (observation._tag === "Expired") return taken
+    // `Expired` below `ledger` is `NotFound` at `ledger` or later: an attempt that used the sequence number itself
+    // is found, and a node behind `ledger` proves nothing
+    const after = yield* read(ledger - BigInt(1))
+    return after._tag === "Expired" ? taken : "hash" in after ? after : observation
+  })
+
+  // Whether a node that closed the ledger of `included`, and still retains it, no longer knows its attempt. The
+  // answer carries the ledgers of the node that gave it: a node behind that ledger, or one that dropped it, proves
+  // nothing
+  const leftLedger = (included: { readonly hash: StellarTransactionHash; readonly block: bigint }) =>
+    Effect.map(
+      Effect.flatMap(StellarRpc.StellarRpc, (rpc) => rpc.getTransaction({ hash: included.hash })),
+      (transaction) =>
+        transaction.status === "NOT_FOUND" && transaction.latestLedger >= included.block &&
+        transaction.oldestLedger <= included.block
+    )
+
   return {
     schemas: {
       intent: StellarSubmissionIntent,
@@ -611,37 +661,9 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         )
       )
     }),
-    observe: Effect.fnUntraced(function*({ attempts, sequence }) {
-      const relayer = yield* StellarRelayer.StellarRelayer
-      // the latest attempt first: a node also finds, under its own hash, the transaction a fee bump carried
-      const latestFirst = Arr.reverse(attempts)
-      const read = (before?: bigint) =>
-        Effect.map(
-          Effect.forEach(
-            latestFirst,
-            ({ hash, maxLedger }) =>
-              Effect.map(
-                relayer.fetchTransactionStatus({
-                  hash,
-                  maxLedger: before === undefined ? maxLedger : BigInt_.min(maxLedger, before)
-                }),
-                (status) => ({ hash, status })
-              ),
-            { concurrency: "unbounded" }
-          ),
-          Submission.observationOf
-        )
-      const observation = yield* read()
-      if ("hash" in observation || sequence === undefined) return observation
-      const { ledger, sequence: used } = yield* account
-      if (used === undefined || used < sequence) return observation
-      const taken = { _tag: "SequenceTaken" as const, block: ledger }
-      // an expired attempt is in no ledger, whatever the ledger it was read at
-      if (observation._tag === "Expired") return taken
-      // `Expired` below `ledger` is `NotFound` at `ledger` or later: an attempt that used the sequence number itself
-      // is found, and a node behind `ledger` proves nothing
-      const after = yield* read(ledger - BigInt(1))
-      return after._tag === "Expired" ? taken : "hash" in after ? after : observation
+    observe: Effect.fnUntraced(function*({ attempts, last, sequence }) {
+      const next = yield* settle(attempts, sequence)
+      return yield* Submission.keepIncluded({ last, next, left: leftLedger })
     }),
     replace: Effect.fnUntraced(function*({ attempts, policy }) {
       const relayer = yield* StellarRelayer.StellarRelayer

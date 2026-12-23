@@ -76,6 +76,15 @@ const receipt = (hash: EvmTransactionHash, block: number, status = "0x1") =>
 
 type Relayer = EvmRelayer.EvmRelayer["Service"]
 
+interface BlockTransaction {
+  readonly hash: EvmTransactionHash
+  readonly from: EvmAddress
+  readonly nonce: bigint
+}
+
+// a transaction of the account at the nonce of the attempts
+const used = (hash: EvmTransactionHash, from = ADDRESS, nonce = BigInt(5)): BlockTransaction => ({ hash, from, nonce })
+
 interface Node {
   // what `estimateFees` answers
   readonly estimate?: Effect.Effect<
@@ -85,7 +94,10 @@ interface Node {
   readonly pendingNonce?: bigint
   readonly confirmed?: { readonly nonce: bigint; readonly block: bigint }
   readonly statuses?: Record<string, EvmRelayer.EvmTransactionStatus>
-  // the receipts an endpoint that reached the confirmed block has
+  // the nonce of the account at a block, when an endpoint has the state of that block
+  readonly nonceAt?: (block: bigint) => bigint | undefined
+  // the transactions of the blocks an endpoint answers
+  readonly blocks?: Record<number, ReadonlyArray<BlockTransaction>>
   readonly receipts?: Record<string, EvmTransactionReceipt>
   readonly broadcast?: Effect.Effect<EvmTransactionHash, EvmRelayer.EvmBroadcastError | EvmRpc.EvmRpcError>
   readonly network?: EvmNetwork.EvmNetworkName
@@ -122,11 +134,29 @@ const setup = (node: Node = {}) => {
       record("fetchTransactionStatus", options, node.statuses?.[options.hash] ?? { _tag: "NotFound" as const }),
     awaitConfirmation: () => Effect.die("unused")
   })
-  // the submission only reads `network` and `requestAt`
+  // the submission only reads `network`, `request` and `getTransactionReceipt`
   const rpc = {
     network: EvmNetwork.make(node.network ?? "Ethereum"),
-    requestAt: (method: JsonRpc.Method<unknown, unknown>, params: readonly [EvmTransactionHash], toBlock: bigint) =>
-      record(`requestAt:${method.name}`, { params, toBlock }, node.receipts?.[params[0]] ?? null)
+    request: (method: JsonRpc.Method<unknown, unknown>, params: readonly [unknown, unknown]) =>
+      Effect.flatMap(
+        record(`request:${method.name}`, params, undefined),
+        (): Effect.Effect<unknown, EvmRpc.EvmRpcError> => {
+          if (method.name === "eth_getTransactionCount") {
+            const nonce = node.nonceAt?.(params[1] as bigint)
+            return nonce === undefined
+              ? Effect.fail(rpcError(new JsonRpc.Rejected(), "header not found"))
+              : Effect.succeed(nonce)
+          }
+          const transactions = node.blocks?.[Number(params[0])]
+          if (transactions === undefined) return Effect.succeed(null)
+          return Effect.succeed({
+            number: params[0],
+            transactions: params[1] === true ? transactions : transactions.map(({ hash }) => hash)
+          })
+        }
+      ),
+    getTransactionReceipt: (options: { readonly hash: EvmTransactionHash }) =>
+      record("getTransactionReceipt", options, node.receipts?.[options.hash] ?? null)
   } as unknown as EvmRpc.EvmRpc["Service"]
   const run = <A, E>(effect: Effect.Effect<A, E, EvmRelayer.EvmRelayer | EvmRpc.EvmRpc>) =>
     effect.pipe(
@@ -135,10 +165,14 @@ const setup = (node: Node = {}) => {
   return { calls, run, names: () => calls.map(([name]) => name) }
 }
 
-const observe = (node: Node, attempts: Arr.NonEmptyReadonlyArray<EvmSubmission.EvmAttempt>) => {
+const observe = (
+  node: Node,
+  attempts: Arr.NonEmptyReadonlyArray<EvmSubmission.EvmAttempt>,
+  last?: EvmSubmission.EvmObservation
+) => {
   const { calls, names, run } = setup(node)
   return Effect.map(
-    run(submission.observe({ intent, attempts, sequence: BigInt(5) })),
+    run(submission.observe({ intent, attempts, sequence: BigInt(5), last })),
     (observation) => ({ observation, calls, names: names() })
   )
 }
@@ -272,18 +306,38 @@ describe("EvmSubmission", () => {
         })
       }))
 
-    it.effect("is SequenceTaken when the confirmed nonce is above and no endpoint at that block has a receipt", () =>
+    // the nonce 5 is used in block 98, and the confirmed nonce is read at block 100
+    const usedAt98 = {
+      confirmed: { nonce: BigInt(6), block: BigInt(100) },
+      nonceAt: (block: bigint) => block >= BigInt(98) ? BigInt(6) : BigInt(5)
+    }
+
+    it.effect("is SequenceTaken, with the transaction that used the nonce, read in the block that holds it", () =>
       Effect.gen(function*() {
         const { calls, observation } = yield* observe({
-          confirmed: { nonce: BigInt(6), block: BigInt(100) },
-          statuses: { [hashOf(1)]: { _tag: "Pending" } }
+          ...usedAt98,
+          statuses: { [hashOf(1)]: { _tag: "Pending" } },
+          blocks: { 98: [used(hashOf(8), TO), used(hashOf(9))] }
         }, [attempt(1), attempt(2)])
-        expect(observation).toStrictEqual({ _tag: "SequenceTaken", block: BigInt(100) })
-        // the receipts are read again from an endpoint whose head reached the block of the nonce
+        expect(observation).toStrictEqual({ _tag: "SequenceTaken", block: BigInt(100), usedBy: hashOf(9) })
+        // the nonce is read at the blocks 99, 97 and 98, then the block 98 with its transactions
         expect(calls.slice(3)).toStrictEqual([
-          ["requestAt:eth_getTransactionReceipt", { params: [hashOf(1)], toBlock: BigInt(100) }],
-          ["requestAt:eth_getTransactionReceipt", { params: [hashOf(2)], toBlock: BigInt(100) }]
+          ["request:eth_getTransactionCount", [ADDRESS, BigInt(99)]],
+          ["request:eth_getTransactionCount", [ADDRESS, BigInt(97)]],
+          ["request:eth_getTransactionCount", [ADDRESS, BigInt(98)]],
+          ["request:eth_getBlockByNumber", [BigInt(98), true]]
         ])
+      }))
+
+    it.effect("reads the nonce once when the confirmed block itself used it", () =>
+      Effect.gen(function*() {
+        const { names, observation } = yield* observe({
+          confirmed: { nonce: BigInt(6), block: BigInt(100) },
+          nonceAt: (block) => block >= BigInt(100) ? BigInt(6) : BigInt(5),
+          blocks: { 100: [used(hashOf(9))] }
+        }, [attempt(1)])
+        expect(observation).toStrictEqual({ _tag: "SequenceTaken", block: BigInt(100), usedBy: hashOf(9) })
+        expect(names.slice(2)).toStrictEqual(["request:eth_getTransactionCount", "request:eth_getBlockByNumber"])
       }))
 
     it.effect("prefers an attempt in a block to a confirmed nonce above its own", () =>
@@ -294,7 +348,7 @@ describe("EvmSubmission", () => {
           statuses: { [hashOf(1)]: { _tag: "Confirmed", block: BigInt(100) } }
         }, [attempt(1), attempt(2)])
         expect(confirmed.observation).toStrictEqual({ _tag: "Confirmed", hash: hashOf(1), block: BigInt(100) })
-        expect(confirmed.names).not.toContain("requestAt:eth_getTransactionReceipt")
+        expect(confirmed.names).not.toContain("request:eth_getTransactionCount")
         const included = yield* observe({
           ...node,
           statuses: { [hashOf(2)]: { _tag: "Included", block: BigInt(101) } }
@@ -302,22 +356,75 @@ describe("EvmSubmission", () => {
         expect(included.observation).toStrictEqual({ _tag: "Included", hash: hashOf(2), block: BigInt(101) })
       }))
 
-    it.effect("answers the receipt of an endpoint at the block of the nonce when the statuses came from one behind", () =>
+    it.effect("names the attempt the block holds when the statuses came from a node behind its block", () =>
       Effect.gen(function*() {
-        // the status endpoint does not have the block of the attempt yet, the endpoint at block 100 does
-        const node = { confirmed: { nonce: BigInt(6), block: BigInt(100) } }
         const attempts = [attempt(1), attempt(2)] as const
-        const confirmed = yield* observe({ ...node, receipts: { [hashOf(1)]: receipt(hashOf(1), 100) } }, attempts)
-        expect(confirmed.observation).toStrictEqual({ _tag: "Confirmed", hash: hashOf(1), block: BigInt(100) })
-        const failed = yield* observe({ ...node, receipts: { [hashOf(2)]: receipt(hashOf(2), 99, "0x0") } }, attempts)
+        const confirmed = yield* observe({
+          ...usedAt98,
+          blocks: { 98: [used(hashOf(1))] },
+          receipts: { [hashOf(1)]: receipt(hashOf(1), 98) }
+        }, attempts)
+        expect(confirmed.observation).toStrictEqual({ _tag: "Confirmed", hash: hashOf(1), block: BigInt(98) })
+        const failed = yield* observe({
+          ...usedAt98,
+          blocks: { 98: [used(hashOf(2))] },
+          receipts: { [hashOf(2)]: receipt(hashOf(2), 98, "0x0") }
+        }, attempts)
         expect(failed.observation).toStrictEqual({
           _tag: "Failed",
           hash: hashOf(2),
-          block: BigInt(99),
+          block: BigInt(98),
           reason: undefined
         })
-        const included = yield* observe({ ...node, receipts: { [hashOf(2)]: receipt(hashOf(2), 101) } }, attempts)
-        expect(included.observation).toStrictEqual({ _tag: "Included", hash: hashOf(2), block: BigInt(101) })
+      }))
+
+    it.effect("concludes nothing for an attempt the block holds while no node answers its receipt", () =>
+      Effect.gen(function*() {
+        const { names, observation } = yield* observe({ ...usedAt98, blocks: { 98: [used(hashOf(1))] } }, [attempt(1)])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+        expect(names[names.length - 1]).toBe("getTransactionReceipt")
+      }))
+
+    it.effect("concludes nothing when the nodes lack the state of the block that used the nonce", () =>
+      Effect.gen(function*() {
+        // a node that keeps the state of the last blocks only: the nonce was used before them
+        const { names, observation } = yield* observe({
+          confirmed: { nonce: BigInt(6), block: BigInt(1_000) },
+          nonceAt: (block) => block >= BigInt(990) ? BigInt(6) : undefined,
+          statuses: { [hashOf(1)]: { _tag: "Pending" } },
+          blocks: { 990: [used(hashOf(8), TO)] }
+        }, [attempt(1)])
+        expect(observation).toStrictEqual({ _tag: "Pending" })
+        // 999, 997 and 993 answer, 985 and 989 do not, then 991 and 990: the block 990 holds nothing of the account
+        expect(names.filter((name) => name === "request:eth_getTransactionCount")).toHaveLength(7)
+        expect(names[names.length - 1]).toBe("request:eth_getBlockByNumber")
+      }))
+
+    it.effect("concludes nothing when no node answers the block that used the nonce", () =>
+      Effect.gen(function*() {
+        const { observation } = yield* observe(usedAt98, [attempt(1)])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+      }))
+
+    it.effect("concludes nothing when the block holds no transaction of the account at the nonce", () =>
+      Effect.gen(function*() {
+        // the nonce of an account with code also moves without a transaction of the account (EIP-7702, CREATE)
+        const { observation } = yield* observe({
+          ...usedAt98,
+          blocks: { 98: [used(hashOf(8), TO), used(hashOf(9), ADDRESS, BigInt(4))] }
+        }, [attempt(1)])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+      }))
+
+    it.effect("stops after 64 reads of the nonce, and concludes nothing", () =>
+      Effect.gen(function*() {
+        const { names, observation } = yield* observe({
+          confirmed: { nonce: BigInt(6), block: BigInt(2) ** BigInt(80) },
+          nonceAt: () => BigInt(6)
+        }, [attempt(1)])
+        expect(observation).toStrictEqual({ _tag: "NotFound" })
+        expect(names.filter((name) => name === "request:eth_getTransactionCount")).toHaveLength(64)
+        expect(names).not.toContain("request:eth_getBlockByNumber")
       }))
 
     it.effect("is not SequenceTaken while the confirmed nonce is the nonce of the attempts", () =>
@@ -326,8 +433,64 @@ describe("EvmSubmission", () => {
           attempt(1)
         ])
         expect(observation).toStrictEqual({ _tag: "NotFound" })
-        expect(names).not.toContain("requestAt:eth_getTransactionReceipt")
+        expect(names).toStrictEqual(["fetchConfirmedNonce", "fetchTransactionStatus"])
       }))
+
+    describe("after Included", () => {
+      const last: EvmSubmission.EvmObservation = { _tag: "Included", hash: hashOf(1), block: BigInt(101) }
+
+      it.effect("is Included again while no node answers a block at that height without the attempt", () =>
+        Effect.gen(function*() {
+          // a node behind the block answers no block at that height
+          const behind = yield* observe({}, [attempt(1)], last)
+          expect(behind.observation).toStrictEqual(last)
+          expect(behind.calls[behind.calls.length - 1]).toStrictEqual([
+            "request:eth_getBlockByNumber",
+            [BigInt(101), false]
+          ])
+          // a node whose status read lags its own blocks still holds the attempt in the block
+          const lagging = yield* observe({ blocks: { 101: [used(hashOf(1))] } }, [attempt(1)], last)
+          expect(lagging.observation).toStrictEqual(last)
+          const pending = yield* observe(
+            { statuses: { [hashOf(1)]: { _tag: "Pending" } } },
+            [attempt(1)],
+            last
+          )
+          expect(pending.observation).toStrictEqual(last)
+        }))
+
+      it.effect("is what the statuses give once the block at that height no longer holds the attempt", () =>
+        Effect.gen(function*() {
+          const notFound = yield* observe({ blocks: { 101: [used(hashOf(8), TO)] } }, [attempt(1)], last)
+          expect(notFound.observation).toStrictEqual({ _tag: "NotFound" })
+          const pending = yield* observe(
+            {
+              statuses: { [hashOf(1)]: { _tag: "Pending" } },
+              blocks: { 101: [] }
+            },
+            [attempt(1)],
+            last
+          )
+          expect(pending.observation).toStrictEqual({ _tag: "Pending" })
+        }))
+
+      it.effect("reads no block when an attempt is in a block, or when the nonce is proven taken", () =>
+        Effect.gen(function*() {
+          const moved = yield* observe(
+            { statuses: { [hashOf(1)]: { _tag: "Included", block: BigInt(102) } } },
+            [attempt(1)],
+            last
+          )
+          expect(moved.observation).toStrictEqual({ _tag: "Included", hash: hashOf(1), block: BigInt(102) })
+          expect(moved.names).toStrictEqual(["fetchConfirmedNonce", "fetchTransactionStatus"])
+          const taken = yield* observe({ ...usedAt98, blocks: { 98: [used(hashOf(9))] } }, [attempt(1)], last)
+          expect(taken.observation).toStrictEqual({ _tag: "SequenceTaken", block: BigInt(100), usedBy: hashOf(9) })
+          expect(taken.calls[taken.calls.length - 1]).toStrictEqual(["request:eth_getBlockByNumber", [
+            BigInt(98),
+            true
+          ]])
+        }))
+    })
 
     it.effect("fails with the error of a read", () =>
       Effect.gen(function*() {

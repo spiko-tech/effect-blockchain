@@ -245,7 +245,12 @@ export const make = Effect.fnUntraced(function*<
       case "Failed":
         return { _tag: outcome._tag, hash: String(outcome.hash), block: outcome.block, attempts }
       case "SequenceTaken":
-        return { _tag: "SequenceTaken", block: outcome.block, attempts }
+        return {
+          _tag: "SequenceTaken",
+          block: outcome.block,
+          ...(outcome.usedBy === undefined ? {} : { usedBy: String(outcome.usedBy) }),
+          attempts
+        }
       case "Cancelled":
       case "Abandoned": {
         const rest = {
