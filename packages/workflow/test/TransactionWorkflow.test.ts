@@ -38,7 +38,10 @@ type Outcome = TransactionWorkflow.Outcome<
 
 const unavailable = new SimulatedChain.SimulatedChainError({ reason: "Unavailable" })
 
-describe("TransactionWorkflow", () => {
+// `pass` waits in real time for the fibers of the engine at each second of the test clock, at least 4 ms a second:
+// the scenarios that let 300 to 600 seconds pass take 2.5 to 3.8 seconds alone, and more than the 5 seconds a test
+// has by default when the other test files load the machine
+describe("TransactionWorkflow", { timeout: 20_000 }, () => {
   scenario(
     "confirms a transaction and tells each step to the hooks",
     { lane: "Counter", confirmations: 1 },

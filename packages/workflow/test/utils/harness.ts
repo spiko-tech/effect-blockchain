@@ -5,9 +5,11 @@ import * as SimulatedChain from "@effect-blockchain/core/test/utils/simulatedCha
 import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
 import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
 import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+import * as Arr from "effect/Array"
 import * as Context from "effect/Context"
 import * as WebCrypto from "effect/crypto/WebCrypto"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -33,10 +35,32 @@ export interface HarnessOptions extends SimulatedChain.SimulatedChainOptions {
     | undefined
 }
 
+// One activity of an execution, by its journal key `name/attempt`. `ended` is whether it gave its result, which the
+// journal then holds: an activity a race interrupted, as an observation a signal ends, never does. `result` is that
+// result, `undefined` until then
+export interface RecordedActivity {
+  readonly name: string
+  readonly ended: boolean
+  readonly result: unknown
+}
+
 // The journal key `name/attempt` of every activity the engine was asked for, by run of the workflow body. The engine
-// reads a result back by this key, so a key asked twice in one run is a name used for two steps
+// reads a result back by this key, so a key asked twice in one run is a name used for two steps. `of` gives the
+// activities of one execution, in the order the workflow started them, and `took` whether it acted on a signal
 export const recordActivities = () => {
+  type Opened = { readonly name: string; exit: Exit.Exit<unknown, unknown> | undefined }
   const runs = new Map<object, Array<string>>()
+  // every activity span opened, by execution id: a replay of the body opens the span of an activity again
+  const executions = new Map<string, Array<Opened>>()
+  // Every read of a durable deferred by an execution. `done`: the engine answered its result. `racing`: the read was
+  // an arm of a race, next to this activity
+  const reads: Array<{
+    readonly executionId: string
+    deferred: string | undefined
+    done: boolean
+    readonly racing: Opened | undefined
+    readonly nested: boolean
+  }> = []
   let spans = 0
   const native = Tracer.Tracer.defaultValue()
   // the spans of the activities and the ones opened under them: a chain adapter opens its own inside a step
@@ -50,13 +74,48 @@ export const recordActivities = () => {
       const instance = context === undefined
         ? undefined
         : Context.getOrUndefined(context, WorkflowEngine.WorkflowInstance)
+      // `await` and `deferredResult` of a durable deferred both ask the engine, in a span that carries the name of the
+      // deferred and closes with the result as an `Option` (effect 4.2.0, `workflow/WorkflowEngine.ts`, `makeUnsafe`)
+      if (instance !== undefined && options.name === "WorkflowEngine.deferredResult") {
+        const read: (typeof reads)[number] = {
+          executionId: instance.executionId,
+          deferred: undefined,
+          done: false,
+          // a race forks the activity before the wait for the signal
+          racing: nested
+            ? undefined
+            : Arr.findLast(executions.get(instance.executionId) ?? [], (each) => each.exit === undefined).pipe(
+              Option.getOrUndefined
+            ),
+          nested
+        }
+        reads.push(read)
+        const end = span.end.bind(span)
+        span.end = (endTime, exit) => {
+          const name = span.attributes.get("name")
+          read.deferred = typeof name === "string" ? name : undefined
+          read.done = Exit.isSuccess(exit) && Option.isOption(exit.value) && Option.isSome(exit.value)
+          end(endTime, exit)
+        }
+      }
       if (context !== undefined && instance !== undefined && !options.name.startsWith("WorkflowEngine.")) {
         inside.add(span)
         if (nested) return span
         // one map per run: `WorkflowInstance.initial` builds it, and the copies a race makes share it
         const keys = runs.get(instance.awaitedDeferreds) ?? []
         runs.set(instance.awaitedDeferreds, keys)
-        keys.push(`${options.name}/${Context.get(context, Activity.CurrentAttempt)}`)
+        const name = `${options.name}/${Context.get(context, Activity.CurrentAttempt)}`
+        keys.push(name)
+        // the span of an activity closes with the exit of the activity (effect 4.2.0, `workflow/internal/activity.ts`)
+        const opened: Opened = { name, exit: undefined }
+        const started = executions.get(instance.executionId) ?? []
+        executions.set(instance.executionId, started)
+        started.push(opened)
+        const end = span.end.bind(span)
+        span.end = (endTime, exit) => {
+          opened.exit = exit
+          end(endTime, exit)
+        }
       }
       return span
     }
@@ -65,7 +124,24 @@ export const recordActivities = () => {
     tracer,
     spans: () => spans,
     names: () => [...new Set([...runs.values()].flat())],
-    reused: () => [...runs.values()].flatMap((keys) => keys.filter((key, index) => keys.indexOf(key) !== index))
+    reused: () => [...runs.values()].flatMap((keys) => keys.filter((key, index) => keys.indexOf(key) !== index)),
+    // Whether the execution read the durable deferred `deferred` as done and acted on it. A read inside an activity
+    // is its answer. A read that is an arm of a race acts once the race is over and the activity next to it did not
+    // end: the signal won. Two signals that are both done when the race starts cannot be told apart
+    took: (executionId: string, deferred: string): boolean =>
+      reads.some((read) =>
+        read.executionId === executionId && read.deferred === deferred && read.done &&
+        (read.nested || (read.racing?.exit !== undefined && !Exit.isSuccess(read.racing.exit)))
+      ),
+    of: (executionId: string): ReadonlyArray<RecordedActivity> => {
+      const opened = executions.get(executionId) ?? []
+      return [...new Set(opened.map((each) => each.name))].map((name) => {
+        const done = opened.find((each) => each.name === name && each.exit !== undefined && Exit.isSuccess(each.exit))
+        return done?.exit !== undefined && Exit.isSuccess(done.exit)
+          ? { name, ended: true, result: done.exit.value }
+          : { name, ended: false, result: undefined }
+      })
+    }
   }
 }
 

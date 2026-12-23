@@ -1,10 +1,11 @@
 // Stories of an execution stopped by the `cancel` signal, and of what becomes of its sequence.
 import * as Effect from "effect/Effect"
+import { lanesWithoutFill, theNextTransactionLands } from "./common.ts"
 import * as Story from "./Story.ts"
 
 export const cancelsBeforeTheBroadcast = Story.story(
   "cancels before the broadcast: nothing reaches the node and the sequence is given back",
-  { requires: ["VisiblePool"] },
+  { requires: ["ManualBlocks", "VisiblePool"] },
   Effect.gen(function*() {
     const { given, then, when } = yield* Story.make()
     // the signal is stored until the execution reads it
@@ -22,7 +23,7 @@ export const cancelsBeforeTheBroadcast = Story.story(
 
 export const cancelsWhilePending = Story.story(
   "cancels while pending: a filler takes the sequence and the original is never mined",
-  { requires: ["VisiblePool", "ReplaceByFee", "FillSequence"] },
+  { requires: ["ManualBlocks", "VisiblePool", "ReplaceByFee", "FillSequence"] },
   Effect.gen(function*() {
     const { given, then, when } = yield* Story.make()
     yield* given.aTransactionPendingInThePool("payment-1")
@@ -38,7 +39,7 @@ export const cancelsWhilePending = Story.story(
 
 export const fillsTheGapOfACancelledExecution = Story.story(
   "fills the sequence gap a cancelled execution leaves, so that later transactions land",
-  { requires: ["VisiblePool", "FillSequence"] },
+  { requires: ["ManualBlocks", "VisiblePool", "FillSequence"] },
   Effect.gen(function*() {
     const { given, then, when } = yield* Story.make()
     yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
@@ -60,8 +61,84 @@ export const fillsTheGapOfACancelledExecution = Story.story(
   })
 )
 
+export const resendsAFillerWhoseBroadcastFailed = Story.story(
+  "sends a filler again when its broadcast failed while the original is pending",
+  { requires: ["ManualBlocks", "VisiblePool", "ReplaceByFee", "FillSequence", "RefuseBroadcast"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* Story.make({ policy: { rebroadcastAfter: "400 millis" } })
+    yield* given.aTransactionPendingInThePool("payment-1")
+    // the broadcast of the filler and its two retries
+    yield* given.theNodeRefusesTheNextBroadcasts(3)
+    yield* when.theExecutionIsCancelled("payment-1")
+    yield* then.aFillerIsPendingInThePool("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theSequenceIsFilled("payment-1")
+    yield* then.theOriginalIsNeverMined("payment-1")
+    yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Broadcast", "Signed", "Cancelled"])
+  })
+)
+
+export const cancelsBeforeTheBroadcastWithoutFill = lanesWithoutFill.map(({ lane, requires, sequence }) =>
+  Story.story(
+    `cancels before the broadcast on a ${lane} lane: nothing reaches the node and the account goes on`,
+    { requires: [requires] },
+    Effect.gen(function*() {
+      const steps = yield* Story.make()
+      const { given, then, when } = steps
+      yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+      yield* when.theExecutionIsCancelled("payment-1")
+      yield* when.theHeldExecutionIsReleased("payment-1")
+      yield* then.itEndsCancelledWithoutAFiller("payment-1", sequence)
+      yield* then.nothingWasBroadcast("payment-1")
+      yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Cancelled"])
+      yield* theNextTransactionLands(steps, "payment-2")
+    })
+  )
+)
+
+export const cancelsAnAttemptThatThenExpires = lanesWithoutFill.map(({ lane, requires, sequence }) =>
+  Story.story(
+    `cancels on a ${lane} lane while an attempt can still land: it is observed until it expires, and nothing is signed`,
+    { requires: [requires, "Expiry", "WithholdBroadcast"] },
+    Effect.gen(function*() {
+      const steps = yield* Story.make()
+      const { given, then, when } = steps
+      yield* given.aTransactionThatNeverReachesTheNode("payment-1")
+      yield* when.theExecutionIsCancelled("payment-1")
+      yield* when.theChainPassesTheValidityOf("payment-1")
+      yield* then.theHooksAreToldItExpired("payment-1")
+      yield* then.itEndsCancelledWithoutAFiller("payment-1", sequence)
+      yield* then.itsAttemptsAreExpired("payment-1")
+      yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Broadcast", "Expired", "Cancelled"])
+      yield* theNextTransactionLands(steps, "payment-2")
+    })
+  )
+)
+
+export const reportsTheAttemptThatLandsAfterACancel = lanesWithoutFill.map(({ lane, requires }) =>
+  Story.story(
+    `cancels on a ${lane} lane while an attempt can still land: the attempt lands, and the outcome names it`,
+    { requires: [requires, "WithholdBroadcast"] },
+    Effect.gen(function*() {
+      const { given, then, when } = yield* Story.make()
+      yield* given.aTransactionThatNeverReachesTheNode("payment-1")
+      yield* when.theExecutionIsCancelled("payment-1")
+      // the network carries the transaction after the cancel: no filler can take its place on this lane
+      yield* when.theWithheldBroadcastsReachTheNode("payment-1")
+      yield* when.aBlockIsProduced()
+      yield* then.theOriginalIsMined("payment-1")
+      yield* then.noFillerWasSigned("payment-1")
+      yield* then.theHooksWereToldBesideInclusions("payment-1", ["Prepared", "Signed", "Broadcast", "Confirmed"])
+    })
+  )
+)
+
 export const stories: ReadonlyArray<Story.Story> = [
   cancelsBeforeTheBroadcast,
   cancelsWhilePending,
-  fillsTheGapOfACancelledExecution
+  fillsTheGapOfACancelledExecution,
+  resendsAFillerWhoseBroadcastFailed,
+  ...cancelsBeforeTheBroadcastWithoutFill,
+  ...cancelsAnAttemptThatThenExpires,
+  ...reportsTheAttemptThatLandsAfterACancel
 ]

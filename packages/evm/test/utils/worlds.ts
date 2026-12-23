@@ -7,14 +7,16 @@
 // | Anvil       | `ANVIL_RPC_URL`     | `anvil`                                                                     |
 // | go-ethereum | `GETH_RPC_URL`      | `geth --dev --dev.period 1000000000 --http.api eth,debug,txpool,testing,miner` |
 // | reth        | `RETH_RPC_URL`      | `reth node --chain dev --http.api eth,debug,txpool,testing,admin`           |
-// | Bor         | `BOR_RPC_URL`       | `bor server --dev --dev.period 2 --http.api eth,debug,txpool,miner`         |
+// | Bor         | `BOR_RPC_URL`       | `bor server --dev --dev.period 1 --http.api eth,debug,txpool,miner`         |
 // | Nitro       | `NITRO_RPC_URL`     | `nitro --dev --http.api=net,web3,eth,debug`                                 |
 // | Etherlink   | `ETHERLINK_RPC_URL` | `octez-evm-node run sandbox --time-between-blocks none --fund <faucet>`     |
 //
-// go-ethereum and reth produce a block when the story commits one: the period of go-ethereum, and reth without
-// `--dev`, keep them from producing a block by themselves. Bor has no such method and seals a block every period.
-// Bor also needs `BOR_KEYSTORE`, the content of the key file of its developer account, and Etherlink
-// `ETHERLINK_PRIVATE_RPC_URL`, the private server that has `produceBlock`.
+// Anvil, go-ethereum, reth and Etherlink close a block when the story asks for one: the period of go-ethereum, and
+// reth without `--dev`, keep them from producing a block by themselves. Bor seals a block every period and Nitro puts
+// a transaction in a block before it answers its broadcast, so both lack `ManualBlocks`. Bor also needs
+// `BOR_KEYSTORE`, the content of the key file of its developer account, and Etherlink `ETHERLINK_PRIVATE_RPC_URL`,
+// the private server that has `produceBlock`.
+import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Submission from "@effect-blockchain/core/Submission"
 import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
@@ -30,7 +32,6 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
-import type * as Scope from "effect/Scope"
 import { createDecipheriv, scryptSync } from "node:crypto"
 import { generatePrivateKey } from "viem/accounts"
 import { TO } from "./anvil.ts"
@@ -88,16 +89,17 @@ const awaiting = (what: string, condition: Effect.Effect<boolean>) =>
     Effect.asVoid
   )
 
-// What differs between two nodes. A capability the node lacks has no method here and a reason in `absent`
+type Declaration = ReturnType<typeof World.declare>
+
+// What differs between two nodes. The method of a capability the node lacks is `World.lacking`
 interface Node {
   readonly name: string
   readonly url: string
   readonly network: EvmNetwork.EvmNetworkInput
-  readonly capabilities: ReadonlySet<World.Capability>
-  readonly absent: Partial<Record<World.Capability, string>>
+  readonly declaration: Declaration
   // what each account of a story receives, 100 ether by default
   readonly balance?: bigint | undefined
-  // Stops the block production of the node and puts its fee floor back, before a story
+  // puts the node in the state a story starts from: no block by itself with `ManualBlocks`, and its fee floor
   readonly hold: Effect.Effect<void>
   // gives the node back to the suites that share it, after a story
   readonly restore: Effect.Effect<void>
@@ -109,8 +111,22 @@ interface Node {
   readonly reorganise: Effect.Effect<void>
 }
 
-const lacks = (name: string, capability: World.Capability) =>
-  Effect.die(new Error(`${name} lacks ${capability}: the story must list it in \`requires\``))
+// What no EVM world has, for the chain and for `EvmSubmission`
+const absent = {
+  Expiry: "an EVM transaction carries no expiry: it is valid until its nonce is used",
+  FailInBlock: "a transfer between two accounts cannot fail in its block: this world deploys no contract"
+}
+
+// What every EVM world has: `Executions.make` withholds and refuses the broadcasts, `EvmSubmission.isFinal` accepts
+// `InvalidTransaction` at `broadcast`, a transfer above the balance fails at `prepare`, and a second signer of the
+// account sends the foreign transaction
+const shared = [
+  "WithholdBroadcast",
+  "RefuseBroadcast",
+  "RefuseBroadcastForGood",
+  "FailAtPrepare",
+  "ForeignTransaction"
+] as const
 
 const chainOf = (node: Pick<Node, "name" | "url" | "network">, options: Parameters<typeof EvmRelayer.layer>[0]) =>
   EvmRelayer.layer(options).pipe(
@@ -141,8 +157,6 @@ const funded = (call: Call, address: EvmAddress) =>
     Effect.map(call<string>("eth_getBalance", [address, "latest"]), (balance) => BigInt(balance) > BigInt(0))
   )
 
-const every: ReadonlySet<World.Capability> = new Set(World.capabilities)
-
 // Anvil 1.9.0: https://getfoundry.sh/anvil/reference
 const anvil = (url: string): Node => {
   const call = callOf(url)
@@ -151,8 +165,20 @@ const anvil = (url: string): Node => {
     name: "Anvil",
     url,
     network: "Anvil",
-    capabilities: every,
-    absent: {},
+    declaration: World.declare({
+      lane: "Counter",
+      present: [
+        "ManualBlocks",
+        "VisiblePool",
+        "ReplaceByFee",
+        "FillSequence",
+        "DropFromPool",
+        "RaiseMinimumFee",
+        "Reorganise",
+        ...shared
+      ],
+      absent
+    }),
     hold: Effect.all([call("evm_setAutomine", [false]), call("anvil_dropAllTransactions", []), baseFee(gwei(1))]),
     restore: Effect.all([call("anvil_dropAllTransactions", []), baseFee(gwei(1)), call("evm_setAutomine", [true])]),
     fund: (address, value) => call("anvil_setBalance", [address, hex(value)]),
@@ -207,8 +233,20 @@ const geth = (url: string): Node => {
     url,
     // the chain ID of `geth --dev`
     network: { name: "GethDev", chainId: EvmNetwork.EvmChainId.make(1337), confirmations: 0 },
-    capabilities: every,
-    absent: {},
+    declaration: World.declare({
+      lane: "Counter",
+      present: [
+        "ManualBlocks",
+        "VisiblePool",
+        "ReplaceByFee",
+        "FillSequence",
+        "DropFromPool",
+        "RaiseMinimumFee",
+        "Reorganise",
+        ...shared
+      ],
+      absent
+    }),
     hold: minimumTip(GETH_MINIMUM_TIP),
     restore: minimumTip(GETH_MINIMUM_TIP),
     fund: (address, value) =>
@@ -252,12 +290,15 @@ const reth = (url: string): Node => {
     name,
     url,
     network,
-    capabilities: new Set(["VisiblePool", "ReplaceByFee", "FillSequence", "DropFromPool"]),
-    absent: {
-      RaiseMinimumFee: "reth has no method that sets the base fee or the minimum priority fee: miner_setGasPrice " +
-        "answers false",
-      Reorganise: "debug_setHead of reth answers null and keeps the head"
-    },
+    declaration: World.declare({
+      lane: "Counter",
+      present: ["ManualBlocks", "VisiblePool", "ReplaceByFee", "FillSequence", "DropFromPool", ...shared],
+      absent: {
+        ...absent,
+        RaiseMinimumFee: "reth has no method that sets its base fee, and its miner_setGasPrice answers false",
+        Reorganise: "debug_setHead of reth answers null and keeps the head"
+      }
+    }),
     hold: Effect.void,
     restore: Effect.void,
     fund: (address, value) =>
@@ -266,8 +307,8 @@ const reth = (url: string): Node => {
     // reth has no method that drops one transaction: `admin_clearTxpool` empties the pool, which holds the
     // transactions of one story
     dropFromPool: () => call("admin_clearTxpool", []),
-    raiseMinimumFee: () => lacks(name, "RaiseMinimumFee"),
-    reorganise: lacks(name, "Reorganise")
+    raiseMinimumFee: () => World.lacking("RaiseMinimumFee"),
+    reorganise: World.lacking("Reorganise")
   }
 }
 
@@ -303,8 +344,9 @@ const keyOf = (keystore: string): string => {
   return `0x${Buffer.concat([decipher.update(Buffer.from(ciphertext, "hex")), decipher.final()]).toString("hex")}`
 }
 
-// Bor 2.13.2 in dev mode. It has neither `eth_accounts` nor a method that produces a block: its developer account is
-// read from its key file, and a block is sealed every period with the transactions the pool held one period before
+// Bor 2.13.2 in dev mode. It has neither `eth_accounts` nor a method that produces or holds a block (`miner_stop`
+// and `testing_commitBlockV1` do not exist): its developer account is read from its key file, and it seals a block
+// every period
 const bor = (url: string, keystore = process.env.BOR_KEYSTORE ?? ""): Node => {
   const call = callOf(url)
   const name = "Bor"
@@ -313,25 +355,28 @@ const bor = (url: string, keystore = process.env.BOR_KEYSTORE ?? ""): Node => {
   let key: string | undefined
   const faucet = faucetOf({ name, url, network }, () => key ??= keyOf(keystore))
   const head = Effect.map(call<string>("eth_blockNumber", []), BigInt)
-  // the block sealed next was built before the call: the one after it takes what the pool holds now
-  const produceBlock = Effect.gen(function*() {
-    const from = yield* head
-    yield* awaiting("two blocks of Bor", Effect.map(head, (number) => number >= from + BigInt(2)))
-  })
   return {
     name,
     url,
     network,
-    capabilities: new Set(["VisiblePool", "ReplaceByFee", "FillSequence", "DropFromPool", "RaiseMinimumFee"]),
-    absent: {
-      Reorganise: "Bor seals a block every period: a block removed with debug_setHead is replaced before the story " +
-        "reads the chain"
-    },
+    declaration: World.declare({
+      lane: "Counter",
+      present: ["VisiblePool", "ReplaceByFee", "FillSequence", "DropFromPool", "RaiseMinimumFee", ...shared],
+      absent: {
+        ...absent,
+        ManualBlocks: "Bor seals a block every period, and has no method that holds or produces one",
+        Reorganise: "Bor seals a block every period: a block removed with debug_setHead is replaced before the story " +
+          "reads the chain"
+      }
+    }),
     // the stories pay a priority fee of 1 gwei, under the 25 gwei Bor asks for by default
     hold: minimumTip(BigInt(1)),
     restore: minimumTip(BOR_MINIMUM_TIP),
     fund: (address, value) => Effect.andThen(faucet(address, value), funded(call, address)),
-    produceBlock,
+    produceBlock: Effect.gen(function*() {
+      const from = yield* head
+      yield* awaiting("the next block of Bor", Effect.map(head, (number) => number > from))
+    }),
     // as on go-ethereum
     dropFromPool: ({ fees }) =>
       Effect.andThen(minimumTip(fees.maxPriorityFeePerGas + BigInt(1)), minimumTip(BigInt(1))),
@@ -342,7 +387,7 @@ const bor = (url: string, keystore = process.env.BOR_KEYSTORE ?? ""): Node => {
       }
       return Effect.as(minimumTip(fees.maxPriorityFeePerGas), fees)
     },
-    reorganise: lacks(name, "Reorganise")
+    reorganise: World.lacking("Reorganise")
   }
 }
 
@@ -357,24 +402,30 @@ const nitro = (url: string): Node => {
     name,
     url,
     network,
-    capabilities: new Set(["FillSequence"]),
-    absent: {
-      VisiblePool: sequenced,
-      ReplaceByFee: sequenced,
-      DropFromPool: sequenced,
-      RaiseMinimumFee: "the dev node has no method that sets its base fee",
-      Reorganise: "the dev node has no method that removes a block"
-    },
+    declaration: World.declare({
+      lane: "Counter",
+      // `ReplaceByFee`: the sequencer holds nothing outside a block, so a replacement only meets an attempt it never
+      // took, and takes the nonce in its place
+      present: ["ReplaceByFee", "FillSequence", ...shared],
+      absent: {
+        ...absent,
+        ManualBlocks: sequenced,
+        VisiblePool: sequenced,
+        DropFromPool: sequenced,
+        RaiseMinimumFee: "the dev node has no method that sets its base fee",
+        Reorganise: "the dev node has no method that removes a block"
+      }
+    }),
     // the dev account holds 1000 ether, and a transfer costs up to 0.2 ether on a new chain
     balance: ether(10),
     hold: Effect.void,
     restore: Effect.void,
     fund: (address, value) => Effect.andThen(faucet(address, value), funded(callOf(url), address)),
-    // a block exists only for a transaction: the faucet sends itself nothing
+    // the head moves only for a transaction: the faucet sends itself nothing
     produceBlock: faucet(NITRO_DEV_ADDRESS, BigInt(0)),
-    dropFromPool: () => lacks(name, "DropFromPool"),
-    raiseMinimumFee: () => lacks(name, "RaiseMinimumFee"),
-    reorganise: lacks(name, "Reorganise")
+    dropFromPool: () => World.lacking("DropFromPool"),
+    raiseMinimumFee: () => World.lacking("RaiseMinimumFee"),
+    reorganise: World.lacking("Reorganise")
   }
 }
 
@@ -388,21 +439,26 @@ const etherlink = (url: string, privateUrl = process.env.ETHERLINK_PRIVATE_RPC_U
   const faucet = faucetOf({ name, url, network }, () => ETHERLINK_FAUCET_KEY)
   // https://docs.etherlink.com/building-on-etherlink/sandbox
   const produceBlock = Effect.asVoid(callOf(`${privateUrl}/private`)("produceBlock", {}))
-  const firstSubmitted = "octez-evm-node takes every transaction of a nonce and puts the first one it received in a " +
-    "block, whatever the others pay"
   return {
     name,
     url,
     network,
-    capabilities: new Set(["VisiblePool"]),
-    absent: {
-      ReplaceByFee: firstSubmitted,
-      FillSequence: "octez-evm-node drops at each block the transactions behind a nonce gap, which the stories " +
-        "leave to a rebroadcast they do not wait for",
-      DropFromPool: "octez-evm-node has no method that drops a transaction",
-      RaiseMinimumFee: "the sandbox has no method that sets its base fee",
-      Reorganise: "the sandbox has no method that removes a block"
-    },
+    declaration: World.declare({
+      lane: "Counter",
+      present: ["ManualBlocks", "VisiblePool", ...shared.filter((each) => each !== "FailAtPrepare")],
+      absent: {
+        ...absent,
+        FailAtPrepare: "octez-evm-node refuses an estimate with the code -32005, which `EvmRpc` reads as " +
+          "`Unavailable`: `prepare` retries and never fails",
+        ReplaceByFee: "octez-evm-node takes every transaction of a nonce and puts the first one it received in a " +
+          "block, whatever the others pay",
+        FillSequence: "octez-evm-node drops at each block the transactions behind a nonce gap, which the stories " +
+          "leave to a rebroadcast they do not wait for",
+        DropFromPool: "octez-evm-node has no method that drops a transaction",
+        RaiseMinimumFee: "the sandbox has no method that sets its base fee",
+        Reorganise: "the sandbox has no method that removes a block"
+      }
+    }),
     hold: Effect.void,
     restore: Effect.void,
     fund: (address, value) =>
@@ -414,9 +470,9 @@ const etherlink = (url: string, privateUrl = process.env.ETHERLINK_PRIVATE_RPC_U
         yield* funded(call, address)
       }),
     produceBlock,
-    dropFromPool: () => lacks(name, "DropFromPool"),
-    raiseMinimumFee: () => lacks(name, "RaiseMinimumFee"),
-    reorganise: lacks(name, "Reorganise")
+    dropFromPool: () => World.lacking("DropFromPool"),
+    raiseMinimumFee: () => World.lacking("RaiseMinimumFee"),
+    reorganise: World.lacking("Reorganise")
   }
 }
 
@@ -447,16 +503,11 @@ const answerOf = (error: EvmSubmission.EvmSubmissionError): Exclude<World.Answer
 // what a broadcast answers, with the reason of the relayer for a refusal
 export type Refusal = "Accepted" | "EvmRpcError" | EvmRelayer.EvmBroadcastReason["_tag"]
 
-export interface Options extends World.Options {
-  // what the fee strategy answers when the session opens, `MARKET` by default
-  readonly market?: EvmRelayer.EvmFees | undefined
-}
-
 // what the stories of one client read beside the session every chain has
 export interface Session extends World.Session {
   readonly signer: EvmSigner.EvmSigner
   readonly raw: (attempt: World.Attempt) => EvmSubmission.EvmAttempt
-  // sends the attempt again with the `broadcast` of the adapter
+  // sends the attempt again with the `broadcast` of the adapter, and answers the reason of the relayer
   readonly refusal: (attempt: World.Attempt) => Effect.Effect<Refusal>
   // what the fee strategy answers from now on
   readonly setMarket: (fees: EvmRelayer.EvmFees) => Effect.Effect<void>
@@ -466,17 +517,28 @@ export interface Session extends World.Session {
   readonly call: Call
 }
 
+// the sessions the worlds of this module opened
+const sessions = new WeakMap<World.Session, Session>()
+
+// the session of an EVM world behind the one a story holds
+export const sessionOf = (session: World.Session): Session => {
+  const found = sessions.get(session)
+  if (found === undefined) throw new Error("the session was opened by no world of `worlds.ts`")
+  return found
+}
+
 const open = (node: Node) =>
-  Effect.fnUntraced(function*(options: Options = {}) {
+  Effect.fnUntraced(function*(options: World.Options = {}) {
     const signer = yield* Effect.orDie(EvmSigner.fromPrivateKey({ key: Redacted.make(generatePrivateKey()) }))
     yield* Effect.acquireRelease(node.hold, () => node.restore)
-    yield* node.fund(signer.address, node.balance ?? ether(100))
-    const first = options.market ?? MARKET
+    const balance = node.balance ?? ether(100)
+    yield* node.fund(signer.address, balance)
     // what the fee strategy answers: a raise of the minimum fee of the node moves it
-    const market = { current: first }
+    const market = { current: MARKET }
     const chain = yield* Layer.build(
       chainOf(node, { confirmations: options.confirmations ?? 0, fees: () => market.current })
     )
+    const call = callOf(node.url)
     const { feeCapPercent, ...policy } = options.policy ?? {}
     // Each key transfers its own amount: two keys signing the same call at the same nonce, one after the other, would
     // sign the same transaction
@@ -486,6 +548,17 @@ const open = (node: Node) =>
       amounts.set(key, amount)
       return amount
     }
+    // another process signs with the same key at `nonce`, for another amount
+    const rival = Effect.fnUntraced(
+      function*(name: string, nonce: bigint, gas: bigint, fees: EvmRelayer.EvmFees) {
+        const relayer = yield* EvmRelayer.EvmRelayer
+        const rpc = yield* EvmRpc.EvmRpc
+        const signed = yield* relayer.sign({ signer, to: TO, value: amountOf(name), nonce, gas, fees })
+        return yield* rpc.sendRawTransaction({ signed: signed.signed })
+      },
+      Effect.orDie,
+      Effect.provide(chain)
+    )
     const submission = EvmSubmission.make({ signer, network: node.network })
     const executions = yield* Executions.make({
       name: "EvmTransfers",
@@ -494,18 +567,34 @@ const open = (node: Node) =>
         rebroadcastAfter: "1 hour",
         replaceAfter: "1 hour",
         ...policy,
-        feeCap: feeCapPercent === undefined ? undefined : percentOf(first.maxFeePerGas, feeCapPercent)
+        feeCap: feeCapPercent === undefined ? undefined : percentOf(MARKET.maxFeePerGas, feeCapPercent)
       })),
       pollInterval: "50 millis",
       retry: Schedule.spaced("50 millis"),
       isFinal: EvmSubmission.isFinal,
-      intentOf: (key): EvmSubmission.EvmIntent => ({ to: TO, value: amountOf(key) }),
+      // a transfer of ten times the balance of the account is one the node refuses to estimate
+      intentOf: (key, intent): EvmSubmission.EvmIntent => ({
+        to: TO,
+        value: intent === "FailsAtPrepare" ? balance * BigInt(10) : amountOf(key)
+      }),
       attemptOf: ({ fees, hash, nonce }) => ({ hash, sequence: nonce, fee: fees.maxFeePerGas }),
       answerOf,
+      refusals: {
+        retryable: new EvmRpc.EvmRpcError({
+          reason: new JsonRpc.Unavailable({}),
+          method: "eth_sendRawTransaction",
+          endpoint: node.name,
+          cause: "a broadcast the story makes fail"
+        }),
+        final: new EvmRelayer.EvmBroadcastError({
+          reason: new EvmRelayer.InvalidTransaction(),
+          cause: "a broadcast the story makes fail for good"
+        })
+      },
       layer: Layer.succeedContext(chain),
       until
     })
-    return {
+    const session: Session = {
       ...executions,
       signer,
       refusal: (attempt) =>
@@ -521,79 +610,80 @@ const open = (node: Node) =>
           market.current = fees
         }),
       run: (effect) => Effect.provide(effect, chain),
-      call: callOf(node.url),
-      // the node is held when the session opens
-      holdBlocks: Effect.void,
+      call,
       produceBlock: node.produceBlock,
       dropFromPool: (attempt) => Effect.suspend(() => node.dropFromPool(executions.raw(attempt))),
       raiseMinimumFee: (percent) =>
-        Effect.map(node.raiseMinimumFee(first, percent), (fees) => {
+        Effect.map(node.raiseMinimumFee(MARKET, percent), (fees) => {
           market.current = fees
         }),
       reorganise: node.reorganise,
-      outbid: Effect.fnUntraced(
-        function*(key, percent) {
+      outbid: (key, percent) =>
+        Effect.suspend(() => {
           const attempts = executions.attempts(key)
           const last = attempts[attempts.length - 1]
-          if (last === undefined) return yield* Effect.die(new Error(`no attempt was signed for ${key}`))
+          if (last === undefined) return Effect.die(new Error(`no attempt was signed for ${key}`))
           const { fees, gas, nonce } = executions.raw(last)
-          const relayer = yield* EvmRelayer.EvmRelayer
-          const rpc = yield* EvmRpc.EvmRpc
-          // another process signs with the same key at the same nonce, for another amount
-          const rival = yield* relayer.sign({
-            signer,
-            to: TO,
-            value: amountOf(`rival of ${key}`),
-            nonce,
-            gas,
-            fees: {
-              maxFeePerGas: percentOf(fees.maxFeePerGas, percent),
-              maxPriorityFeePerGas: percentOf(fees.maxPriorityFeePerGas, percent)
-            }
+          return rival(`rival of ${key}`, nonce, gas, {
+            maxFeePerGas: percentOf(fees.maxFeePerGas, percent),
+            maxPriorityFeePerGas: percentOf(fees.maxPriorityFeePerGas, percent)
           })
-          return yield* rpc.sendRawTransaction({ signed: rival.signed })
-        },
-        Effect.orDie,
-        Effect.provide(chain)
-      )
-    } satisfies Session
+        }),
+      passValidity: () => World.lacking("Expiry"),
+      // The attempts of the key are withheld, so the node holds no transaction at the nonce. A node without
+      // `ManualBlocks` may close a block the foreign transaction is not in: blocks pass until the nonce is used
+      useSequence: (key) =>
+        Effect.suspend(() => {
+          const [first] = executions.attempts(key)
+          if (first === undefined) return Effect.die(new Error(`no attempt was signed for ${key}`))
+          const { gas, nonce } = executions.raw(first)
+          const used = Effect.map(
+            call<string>("eth_getTransactionCount", [signer.address, "latest"]),
+            (count) => BigInt(count) > nonce
+          )
+          return rival(`foreign at the nonce of ${key}`, nonce, gas, market.current).pipe(
+            Effect.andThen(Effect.repeat(Effect.andThen(node.produceBlock, used), {
+              until: (landed) => landed,
+              schedule: Schedule.recurs(10)
+            })),
+            Effect.asVoid
+          )
+        })
+    }
+    sessions.set(session, session)
+    return session
   })
 
-// A world as the runner registers it, with the `open` the stories of one client call for the session of the adapter
-export interface Target {
-  readonly definition: World.Definition
-  readonly open: (options?: Options) => Effect.Effect<Session, never, Scope.Scope>
-}
-
 // `needs` lists the other variables the node reads
-const targetOf = (node: (url: string) => Node, variable: string, needs: ReadonlyArray<string> = []): Target => {
-  const url = process.env[variable] ?? ""
+const definitionOf = (
+  node: (url: string) => Node,
+  variable: string,
+  needs: ReadonlyArray<string> = []
+): World.Definition => {
+  const made = node(process.env[variable] ?? "")
   const missing = [variable, ...needs].filter((each) => (process.env[each] ?? "") === "")
-  const made = node(url)
-  const { absent, capabilities, name } = made
+  const { declaration, name } = made
   return {
-    definition: {
-      name,
-      capabilities,
-      absent,
-      live: true,
-      disabled: missing.length === 0
-        ? undefined
-        : `${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} not set`,
-      layer: Layer.succeed(World.World, World.World.of({ name, capabilities, absent, open: open(made) }))
-    },
-    open: open(made)
+    name,
+    ...declaration,
+    live: true,
+    disabled: missing.length === 0
+      ? undefined
+      : `${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} not set`,
+    layer: Layer.succeed(World.World, World.World.of({ name, ...declaration, open: open(made) }))
   }
 }
 
-export const anvilWorld = targetOf(anvil, "ANVIL_RPC_URL")
+export const anvilWorld: World.Definition = definitionOf(anvil, "ANVIL_RPC_URL")
 
-export const gethWorld = targetOf(geth, "GETH_RPC_URL")
+export const gethWorld: World.Definition = definitionOf(geth, "GETH_RPC_URL")
 
-export const rethWorld = targetOf(reth, "RETH_RPC_URL")
+export const rethWorld: World.Definition = definitionOf(reth, "RETH_RPC_URL")
 
-export const borWorld = targetOf(bor, "BOR_RPC_URL", ["BOR_KEYSTORE"])
+export const borWorld: World.Definition = definitionOf(bor, "BOR_RPC_URL", ["BOR_KEYSTORE"])
 
-export const nitroWorld = targetOf(nitro, "NITRO_RPC_URL")
+export const nitroWorld: World.Definition = definitionOf(nitro, "NITRO_RPC_URL")
 
-export const etherlinkWorld = targetOf(etherlink, "ETHERLINK_RPC_URL", ["ETHERLINK_PRIVATE_RPC_URL"])
+export const etherlinkWorld: World.Definition = definitionOf(etherlink, "ETHERLINK_RPC_URL", [
+  "ETHERLINK_PRIVATE_RPC_URL"
+])

@@ -1,6 +1,6 @@
 // The stories of what one EVM client does differently from the others, and of what the workflow does about it. They
-// run on the session of `worlds.ts`, beside the stories every chain shares. Each one opens its own session, and
-// asserts with `expect`: the steps of the shared stories read a pool these nodes do not all have.
+// run on the world of that client, after the stories every chain shares. `make` adds to the shared vocabulary the
+// steps that read what only an EVM session has: the fees of an attempt, the reason of a refusal and the fee market.
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import * as Story from "@effect-blockchain/workflow/test/stories/Story"
@@ -9,430 +9,558 @@ import { expect } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Schedule from "effect/Schedule"
-import type * as Scope from "effect/Scope"
 import * as Worlds from "./worlds.ts"
 
 const gwei = (value: number) => BigInt(Math.round(value * 1e9))
 
 const hex = (value: bigint) => `0x${value.toString(16)}`
 
-const story = (
-  target: Worlds.Target,
-  name: string,
-  options: Worlds.Options,
-  body: (session: Worlds.Session) => Effect.Effect<void, never, Scope.Scope>
-): Story.Story => Story.story(name, {}, Effect.flatMap(target.open(options), body))
+const feesOf = (fees: EvmRelayer.EvmFees) =>
+  `a fee of ${fees.maxFeePerGas} wei and a priority fee of ${fees.maxPriorityFeePerGas} wei`
 
-const tags = (session: Worlds.Session, key: string) => session.events(key).map((event) => event._tag)
+const make = Effect.fnUntraced(function*(options?: World.Options) {
+  const shared = yield* Story.make(options)
+  const { need, observe, step } = shared.extension
+  const session = Worlds.sessionOf(shared.extension.session)
+  // what the fee strategy answers now
+  let market = Worlds.MARKET
 
-const told = (session: Worlds.Session, key: string, tag: World.Event["_tag"]) =>
-  session.until(`the ${tag} event of ${key}`, Effect.sync(() => tags(session, key).includes(tag)))
-
-const status = (session: Worlds.Session, attempt: World.Attempt, expected: World.Status) =>
-  session.until(
-    `${attempt.hash} to be ${expected}`,
-    Effect.map(session.statusOf(attempt), (status) => status === expected)
-  )
-
-// the attempts signed for the key once it has `count` of them
-const signed = (session: Worlds.Session, key: string, count = 1) =>
-  Effect.as(
-    session.until(`attempt ${count} of ${key}`, Effect.sync(() => session.attempts(key).length >= count)),
-    undefined
-  ).pipe(Effect.map(() => session.attempts(key) as ReadonlyArray<World.Attempt> & { readonly 0: World.Attempt }))
-
-const ended = (session: Worlds.Session, keys: ReadonlyArray<string>) =>
-  session.executions().filter(({ ended, key }) => ended && keys.includes(key)).length === keys.length
-
-// produces blocks until the executions of the keys end: a transaction sent again enters a later block
-const landing = (session: Worlds.Session, keys: ReadonlyArray<string>) =>
-  Effect.gen(function*() {
-    yield* session.produceBlock
-    yield* Effect.sleep("500 millis")
-    return ended(session, keys)
-  }).pipe(
-    Effect.repeat({ until: (done) => done, schedule: Schedule.recurs(20) }),
+  const attempt = (key: string, number: number) => {
+    const found = session.attempts(key)[number - 1]
+    if (found === undefined) throw new Error(`attempt ${number} of ${key} is not signed`)
+    return found
+  }
+  const tags = (key: string) => session.events(key).map((event) => event._tag)
+  const told = (key: string, tag: World.Event["_tag"]) =>
+    session.until(`the ${tag} event of ${key}`, Effect.sync(() => tags(key).includes(tag)))
+  const signed = (key: string, number: number) =>
+    session.until(`attempt ${number} of ${key}`, Effect.sync(() => session.attempts(key).length >= number))
+  const status = (of: World.Attempt, expected: World.Status) =>
+    session.until(`${of.hash} to be ${expected}`, Effect.map(session.statusOf(of), (status) => status === expected))
+  const filler = Effect.fnUntraced(function*(key: string) {
+    yield* session.until(`the filler of ${key}`, Effect.sync(() => session.filler(key) !== undefined))
+    const signed = observe(session.filler(key)!)
+    expect(signed.sequence).toBe(attempt(key, 1).sequence)
+    return signed
+  })
+  const setMarket = (fees: EvmRelayer.EvmFees) =>
     Effect.andThen(
-      Effect.sync(() => expect(ended(session, keys), `the executions of ${keys.join(", ")} ended`).toBe(true))
+      session.setMarket(fees),
+      Effect.sync(() => {
+        market = fees
+      })
     )
-  )
+  // the keys whose execution has not ended
+  const unfinished = (keys: ReadonlyArray<string>) => {
+    const ended = new Set(session.executions().flatMap(({ ended, key }) => ended ? [key] : []))
+    return keys.filter((key) => !ended.has(key))
+  }
+  // what the node may hold for a key: its last attempt and its filler
+  const sent = (key: string) => {
+    const attempts = session.attempts(key)
+    const filler = session.filler(key)
+    return [...attempts.slice(-1), ...(filler === undefined ? [] : [filler])]
+  }
 
-// whether the node answers a read at the block tag
-const reads = (session: Worlds.Session, blockTag: "safe" | "finalized") =>
-  Effect.map(
-    Effect.exit(session.run(Effect.flatMap(
-      EvmRpc.EvmRpc,
-      (rpc) => rpc.getTransactionCount({ address: session.signer.address, blockTag })
-    ))),
-    Exit.isSuccess
-  )
+  const given = {
+    ...shared.given,
+    aMarketThatPays: (fees: EvmRelayer.EvmFees) =>
+      step("given", `a market where a transaction pays ${feesOf(fees)}`, setMarket(fees)),
+    // the world lowers it to 1 wei for the other stories
+    aNodeThatAsksForAPriorityFeeOf: (tip: bigint) =>
+      step(
+        "given",
+        `a node that refuses a priority fee under ${tip} wei`,
+        Effect.asVoid(session.call("miner_setGasPrice", [hex(tip)]))
+      ),
+    // The sequence before it is unused, so no block takes the transaction: it waits in the node on a chain that
+    // closes its blocks by itself too
+    aTransactionTheNodeHoldsBehindAGap: (key: string) =>
+      step(
+        "given",
+        `a transaction of ${key} that the node holds behind an unused sequence`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          yield* session.start(key)
+          yield* told(key, "Broadcast")
+          yield* status(observe(attempt(key, 1)), "Pending")
+        })
+      ),
+    // one after the other: each takes the sequence after the last one. The node answered a hash for each of them
+    transactionsSentOneAfterTheOther: (keys: ReadonlyArray<string>) =>
+      step(
+        "given",
+        `${keys.length} transactions sent to the node one after the other, from ${keys[0]} to ${keys[keys.length - 1]}`,
+        Effect.gen(function*() {
+          for (const key of keys) {
+            yield* session.start(key)
+            yield* signed(key, 1)
+          }
+          yield* Effect.forEach(keys, (key) => told(key, "Broadcast"), { discard: true })
+          for (const key of keys) observe(attempt(key, 1))
+        })
+      )
+  }
+
+  const when = {
+    ...shared.when,
+    theMarketPays: (fees: EvmRelayer.EvmFees) =>
+      step("when", `the market moves: a transaction now pays ${feesOf(fees)}`, setMarket(fees)),
+    // what `EvmRelayer.estimateFees` answers on a network whose minimum priority fee it knows, as Polygon
+    theMarketFollowsTheEstimateOfTheRelayer: (minimumPriorityFeePerGas: bigint) =>
+      step(
+        "when",
+        `the market follows the estimate of the relayer, whose priority fee is ${minimumPriorityFeePerGas} wei or more`,
+        Effect.gen(function*() {
+          const history = yield* session.run(Effect.flatMap(
+            EvmRpc.EvmRpc,
+            (rpc) => rpc.feeHistory({ blockCount: 10, newestBlock: "latest", rewardPercentiles: [25, 50, 75] })
+          )).pipe(Effect.orDie)
+          const fees = EvmRelayer.defaultFees({
+            baseFeePerGas: history.baseFeePerGas[history.baseFeePerGas.length - 1]!,
+            rewards: history.reward ?? [],
+            minimumPriorityFeePerGas
+          })
+          expect(fees.maxPriorityFeePerGas).toBeGreaterThanOrEqual(minimumPriorityFeePerGas)
+          yield* setMarket(fees)
+        })
+      ),
+    // A transaction the workflow sends again enters a later block: a block is produced each time the node holds a
+    // transaction of an execution that has not ended, until they all ended
+    blocksAreProducedUntilTheyLand: (keys: ReadonlyArray<string>) =>
+      step(
+        "when",
+        `blocks are produced until the ${keys.length} executions from ${keys[0]} to ${keys[keys.length - 1]} end`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          yield* Effect.gen(function*() {
+            yield* session.until(
+              "a transaction of these executions in the pool, or their end",
+              Effect.gen(function*() {
+                // read one by one, up to the first one the node holds
+                for (const each of unfinished(keys).flatMap(sent)) {
+                  if ((yield* session.statusOf(each)) === "Pending") return true
+                }
+                return unfinished(keys).length === 0
+              })
+            )
+            if (unfinished(keys).length === 0) return true
+            yield* session.produceBlock
+            return false
+          }).pipe(Effect.repeat({ until: (done) => done, schedule: Schedule.recurs(20) }))
+          expect(unfinished(keys)).toStrictEqual([])
+        })
+      )
+  }
+
+  const then = {
+    ...shared.then,
+    // The broadcast activity of the attempt ended without success, the retries included, and the node refuses the
+    // same bytes for `reason`: it does not hold them
+    theNodeRefusesTheAttempt: (key: string, number: number, reason: Worlds.Refusal) =>
+      step(
+        "then",
+        `the node refuses attempt ${number} of ${key}: ${reason}`,
+        Effect.gen(function*() {
+          const broadcasts = () =>
+            session.activities.of(key).filter(({ name }) => name.startsWith(`broadcast/${number}/`))
+          yield* signed(key, number)
+          yield* session.until(
+            `the end of the broadcast of attempt ${number} of ${key}`,
+            Effect.sync(() => broadcasts().some(({ ended }) => ended))
+          )
+          const refused = observe(attempt(key, number))
+          expect(broadcasts().map(({ result }) => result)).toMatchObject([{ _tag: "StepFailed" }])
+          expect(yield* session.refusal(refused)).toBe(reason)
+          expect(yield* session.statusOf(refused)).toBe("NotFound")
+        })
+      ),
+    // read once: what the node answers to the bytes of an attempt or of the filler, sent again
+    aBroadcastAnswers: (key: string, which: number | "filler", expected: Worlds.Refusal) =>
+      step(
+        "then",
+        `a broadcast of ${which === "filler" ? "the filler" : `attempt ${which}`} of ${key} answers ${expected}`,
+        Effect.gen(function*() {
+          const sent = which === "filler" ? yield* filler(key) : attempt(key, which)
+          expect(yield* session.refusal(sent)).toBe(expected)
+        })
+      ),
+    theReplacementPays: (key: string, fees: EvmRelayer.EvmFees) =>
+      step(
+        "then",
+        `the replacement of ${key} pays ${feesOf(fees)}`,
+        Effect.sync(() => expect(session.raw(attempt(key, session.attempts(key).length)).fees).toStrictEqual(fees))
+      ),
+    theReplacementPaysTheMarket: (key: string) =>
+      step(
+        "then",
+        `the replacement of ${key} pays what the market asks`,
+        Effect.sync(() => expect(session.raw(attempt(key, session.attempts(key).length)).fees).toStrictEqual(market))
+      ),
+    // only the sequencer of the workflow knows the gap: the node counts up to it
+    thePendingCountStopsAt: (key: string) =>
+      step(
+        "then",
+        `the pending transaction count of the account stops at the unused sequence of ${key}`,
+        Effect.gen(function*() {
+          expect(yield* session.nextSequence).toBe(attempt(key, 1).sequence)
+        })
+      ),
+    // The node answered a hash for each, and dropped the ones with the highest sequences
+    theNodeKeepsAllButTheLast: (keys: ReadonlyArray<string>, dropped: number) =>
+      step(
+        "then",
+        `the node holds these transactions but the last ${dropped}, which it dropped`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          const statuses = Effect.forEach(keys, (key) => session.statusOf(attempt(key, 1)), { concurrency: 8 })
+          yield* session.until(
+            `${dropped} transactions to be dropped`,
+            Effect.map(statuses, (all) => all.filter((each) => each === "NotFound").length === dropped)
+          )
+          expect((yield* statuses).slice(0, keys.length - dropped)).toStrictEqual(
+            keys.slice(dropped).map(() => "Pending")
+          )
+        })
+      ),
+    // the node answered a hash to the replacement, and shows it beside the attempt it replaces
+    theNodeHoldsAReplacementBesideTheOriginal: (key: string) =>
+      step(
+        "then",
+        `the node holds a replacement of ${key} that pays more, beside the original`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          yield* need("ManualBlocks")
+          yield* told(key, "Replaced")
+          const original = attempt(key, 1)
+          const replacement = observe(attempt(key, 2))
+          expect(replacement.sequence).toBe(original.sequence)
+          expect(replacement.fee).toBeGreaterThan(original.fee)
+          yield* status(replacement, "Pending")
+          expect(yield* session.statusOf(original)).toBe("Pending")
+        })
+      ),
+    theNodeHoldsAFillerBesideTheOriginal: (key: string) =>
+      step(
+        "then",
+        `the node holds a transaction that only uses the sequence of ${key}, beside the original`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          yield* need("ManualBlocks")
+          yield* status(yield* filler(key), "Pending")
+          expect(yield* session.statusOf(attempt(key, 1))).toBe("Pending")
+        })
+      ),
+    // for a node that shows no pool: the filler is signed at the sequence of the key
+    aFillerIsSigned: (key: string) =>
+      step("then", `a transaction that only uses the sequence of ${key} is signed`, Effect.asVoid(filler(key))),
+    // the adapter counts confirmations, and reads neither tag
+    theNodeReadsAt: (blockTag: "safe" | "finalized", answers: boolean) =>
+      step(
+        "then",
+        `the node ${answers ? "answers" : "refuses"} a read at its ${blockTag} block`,
+        Effect.gen(function*() {
+          const read = yield* Effect.exit(session.run(Effect.flatMap(
+            EvmRpc.EvmRpc,
+            (rpc) => rpc.getTransactionCount({ address: session.signer.address, blockTag })
+          )))
+          expect(Exit.isSuccess(read)).toBe(answers)
+        })
+      )
+  }
+
+  // oxlint-disable-next-line unicorn/no-thenable
+  return { given, when, then }
+})
 
 // On go-ethereum, Bor, reth, Erigon and Nethermind a replacement must raise both fees by 10%, and above the ones it
 // replaces: 10% of a priority fee of 0 or 1 wei is under 1 wei
-const replacesATinyPriorityFee = (target: Worlds.Target, tip: bigint) =>
-  story(
-    target,
+const replacesATinyPriorityFee = (tip: bigint) =>
+  Story.story(
     `replaces a transaction that pays a priority fee of ${tip} wei: the node takes the fees the adapter raises`,
-    { market: { maxFeePerGas: gwei(10), maxPriorityFeePerGas: tip }, policy: { feeMultiplier: 1 } },
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1")
-        yield* told(session, "payment-1", "Broadcast")
-        const [original] = yield* signed(session, "payment-1")
-        yield* status(session, original, "Pending")
-        yield* session.bump("payment-1", 1)
-        yield* told(session, "payment-1", "Replaced")
-        const replacement = (yield* signed(session, "payment-1", 2))[1]!
-        expect(session.raw(replacement).fees).toStrictEqual({
-          maxFeePerGas: gwei(11),
-          maxPriorityFeePerGas: tip + BigInt(1)
-        })
-        yield* status(session, replacement, "Pending")
-        yield* session.produceBlock
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed", hash: replacement.hash })
-        expect(yield* session.statusOf(original)).toBe("SequenceTaken")
-      })
+    { requires: ["ManualBlocks", "VisiblePool", "ReplaceByFee"] },
+    Effect.gen(function*() {
+      const { given, then, when } = yield* make({ policy: { feeMultiplier: 1 } })
+      yield* given.aMarketThatPays({ maxFeePerGas: gwei(10), maxPriorityFeePerGas: tip })
+      yield* given.aTransactionPendingInThePool("payment-1")
+      yield* when.theFeeIsBumped("payment-1")
+      yield* then.aReplacementIsPendingInThePool("payment-1")
+      yield* then.theReplacementPays("payment-1", { maxFeePerGas: gwei(11), maxPriorityFeePerGas: tip + BigInt(1) })
+      yield* when.aBlockIsProduced()
+      yield* then.theReplacementIsMined("payment-1")
+      yield* then.theOriginalIsNeverMined("payment-1")
+    })
+  )
+
+// The same on a node that closes its blocks by itself: the transaction waits behind an unused nonce, where no block
+// takes it, and is replaced there
+const replacesATinyPriorityFeeBehindAGap = (tip: bigint) =>
+  Story.story(
+    `replaces behind a nonce gap a transaction that pays a priority fee of ${tip} wei: the node takes the fees the ` +
+      "adapter raises",
+    { requires: ["CounterLane", "VisiblePool", "ReplaceByFee"] },
+    Effect.gen(function*() {
+      const { given, then, when } = yield* make({ policy: { feeMultiplier: 1 } })
+      yield* given.aMarketThatPays({ maxFeePerGas: gwei(10), maxPriorityFeePerGas: tip })
+      yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+      yield* given.aTransactionTheNodeHoldsBehindAGap("payment-2")
+      yield* when.theFeeIsBumped("payment-2")
+      yield* then.aReplacementIsSent("payment-2")
+      yield* then.theReplacementPays("payment-2", { maxFeePerGas: gwei(11), maxPriorityFeePerGas: tip + BigInt(1) })
+      yield* when.theHeldExecutionIsReleased("payment-1")
+      yield* then.itIsSentToTheNode("payment-1")
+      yield* when.blocksAreProducedUntilTheyLand(["payment-1", "payment-2"])
+      yield* then.theOriginalIsMined("payment-1")
+      yield* then.theReplacementIsMined("payment-2")
+      yield* then.theOriginalIsNeverMined("payment-2")
+    })
   )
 
 // With nonce n unused and nonce n + 1 in the pool, the pending transaction count is n on go-ethereum, Bor, reth,
-// Nethermind and Anvil. Erigon answers n + 2 (reported and taken on trust). Only the sequencer of the workflow knows a gap
-const countsNoTransactionBehindAGap = (target: Worlds.Target) =>
-  story(
-    target,
-    "leaves a transaction behind a nonce gap out of the pending transaction count",
-    {},
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1", { holdBeforeBroadcast: true })
-        yield* session.start("payment-2")
-        yield* told(session, "payment-2", "Broadcast")
-        const [held] = yield* signed(session, "payment-1")
-        const [queued] = yield* signed(session, "payment-2")
-        yield* status(session, queued, "Pending")
-        expect(queued.sequence).toBe(held.sequence! + BigInt(1))
-        expect(yield* session.nextSequence).toBe(held.sequence)
-        yield* session.release("payment-1")
-        yield* landing(session, ["payment-1", "payment-2"])
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed", hash: held.hash })
-        expect(yield* session.outcome("payment-2")).toMatchObject({ _tag: "Confirmed", hash: queued.hash })
-      })
-  )
+// Nethermind and Anvil. Erigon answers n + 2 (reported and taken on trust). Only the sequencer of the workflow knows a
+// gap
+const countsNoTransactionBehindAGap = Story.story(
+  "leaves a transaction behind a nonce gap out of the pending transaction count",
+  { requires: ["CounterLane", "VisiblePool"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+    yield* given.aTransactionTheNodeHoldsBehindAGap("payment-2")
+    yield* then.theyUseConsecutiveSequences("payment-1", "payment-2")
+    yield* then.thePendingCountStopsAt("payment-1")
+    yield* when.theHeldExecutionIsReleased("payment-1")
+    yield* then.itIsSentToTheNode("payment-1")
+    yield* when.blocksAreProducedUntilTheyLand(["payment-1", "payment-2"])
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.theOriginalIsMined("payment-2")
+  })
+)
 
 // go-ethereum and Bor keep 64 transactions of an account behind a nonce gap (`txpool.accountqueue`,
 // `core/txpool/legacypool/legacypool.go`). They answer a hash for the next ones and drop them
 const QUEUED = 64
 const DROPPED = 2
 
-const landsWhatTheQueueDropped = (target: Worlds.Target) =>
-  story(
-    target,
-    `lands the transactions the node drops beyond the ${QUEUED} it queues behind a nonce gap, once the gap is filled`,
-    { policy: { rebroadcastAfter: "2 seconds" } },
-    (session) =>
-      Effect.gen(function*() {
-        const later = Array.from({ length: QUEUED + DROPPED }, (_, index) => `payment-${index + 2}`)
-        yield* session.start("payment-1", { holdBeforeBroadcast: true })
-        // one after the other: each takes the nonce after the last one
-        for (const key of later) {
-          yield* session.start(key)
-          yield* signed(session, key)
-        }
-        // the node answered a hash for every one of them
-        yield* Effect.forEach(later, (key) => told(session, key, "Broadcast"), { discard: true })
-        const attempts = later.map((key) => session.attempts(key)[0]!)
-        yield* session.until(
-          `${DROPPED} transactions to be dropped`,
-          Effect.map(
-            Effect.forEach(attempts, session.statusOf, { concurrency: 8 }),
-            (statuses) => statuses.filter((each) => each === "NotFound").length === DROPPED
-          )
-        )
-        // the ones with the highest nonces
-        const statuses = yield* Effect.forEach(attempts, session.statusOf, { concurrency: 8 })
-        expect(statuses.slice(0, QUEUED)).toStrictEqual(Array.from({ length: QUEUED }, () => "Pending"))
-        // the pending transaction count stops at the gap
-        expect(yield* session.nextSequence).toBe(session.attempts("payment-1")[0]!.sequence)
-        yield* session.release("payment-1")
-        yield* landing(session, ["payment-1", ...later])
-        for (const [index, key] of later.entries()) {
-          expect(yield* session.outcome(key)).toMatchObject({ _tag: "Confirmed", hash: attempts[index]!.hash })
-        }
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed" })
-      })
-  )
+const landsWhatTheQueueDropped = Story.story(
+  `lands the transactions the node drops beyond the ${QUEUED} it queues behind a nonce gap, once the gap is filled`,
+  { requires: ["CounterLane", "VisiblePool"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make({ policy: { rebroadcastAfter: "2 seconds" } })
+    const later = Array.from({ length: QUEUED + DROPPED }, (_, index) => `payment-${index + 2}`)
+    yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+    yield* given.transactionsSentOneAfterTheOther(later)
+    yield* then.theNodeKeepsAllButTheLast(later, DROPPED)
+    yield* then.thePendingCountStopsAt("payment-1")
+    yield* when.theHeldExecutionIsReleased("payment-1")
+    yield* then.itIsSentToTheNode("payment-1")
+    // the workflow sends the dropped ones again every `rebroadcastAfter`: the node keeps them once the queue has room
+    yield* when.blocksAreProducedUntilTheyLand(["payment-1", ...later])
+    for (const key of ["payment-1", ...later]) yield* then.theOriginalIsMined(key)
+  })
+)
 
 // Bor refuses a priority fee under 25 gwei (`txpool.pricelimit`). A chain whose last blocks hold no transaction
 // reports a reward of 0, so the fee strategy needs the floor the relayer gives it on Polygon
-const replacesAnAttemptUnderTheMinimumOfBor = (target: Worlds.Target) =>
-  story(
-    target,
-    "replaces an attempt Bor refuses for a priority fee under 25 gwei by one at the minimum of the network",
-    {},
-    (session) =>
-      Effect.gen(function*() {
-        // the default of Bor, which the world lowers for the other stories
-        yield* session.call("miner_setGasPrice", [hex(Worlds.BOR_MINIMUM_TIP)])
-        yield* session.start("payment-1")
-        const [refused] = yield* signed(session, "payment-1")
-        expect(yield* session.refusal(refused)).toBe("FeeTooLow")
-        expect(yield* session.statusOf(refused)).toBe("NotFound")
-        // what the relayer estimates on Polygon, where it knows the minimum
-        const history = yield* session.run(Effect.flatMap(
-          EvmRpc.EvmRpc,
-          (rpc) => rpc.feeHistory({ blockCount: 10, newestBlock: "latest", rewardPercentiles: [25, 50, 75] })
-        )).pipe(Effect.orDie)
-        const market = EvmRelayer.defaultFees({
-          baseFeePerGas: history.baseFeePerGas[history.baseFeePerGas.length - 1]!,
-          rewards: history.reward ?? [],
-          minimumPriorityFeePerGas: Worlds.BOR_MINIMUM_TIP
-        })
-        expect(market.maxPriorityFeePerGas).toBeGreaterThanOrEqual(Worlds.BOR_MINIMUM_TIP)
-        yield* session.setMarket(market)
-        yield* session.bump("payment-1", 1)
-        yield* told(session, "payment-1", "Replaced")
-        const replacement = (yield* signed(session, "payment-1", 2))[1]!
-        expect(session.raw(replacement).fees).toStrictEqual(market)
-        yield* landing(session, ["payment-1"])
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed", hash: replacement.hash })
-        // the refused attempt never reached the node: no `Broadcast` was told for it
-        expect(tags(session, "payment-1")).toStrictEqual(["Prepared", "Signed", "Signed", "Replaced", "Confirmed"])
-      })
-  )
+const replacesAnAttemptUnderTheMinimumOfBor = Story.story(
+  "replaces an attempt Bor refuses for a priority fee under 25 gwei by one at the minimum of the network",
+  { requires: ["ReplaceByFee"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.aNodeThatAsksForAPriorityFeeOf(Worlds.BOR_MINIMUM_TIP)
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.theNodeRefusesTheAttempt("payment-1", 1, "FeeTooLow")
+    yield* when.theMarketFollowsTheEstimateOfTheRelayer(Worlds.BOR_MINIMUM_TIP)
+    yield* when.theFeeIsBumped("payment-1")
+    yield* then.aReplacementIsSent("payment-1")
+    yield* then.theReplacementPaysTheMarket("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theReplacementIsMined("payment-1")
+    yield* then.theOriginalIsNeverMined("payment-1")
+    // the refused attempt never reached the node: no `Broadcast` was told for it
+    yield* then.theHooksWereToldBesideInclusions("payment-1", ["Prepared", "Signed", "Signed", "Replaced", "Confirmed"])
+  })
+)
 
-const confirmsAtOnceOnNitro = (target: Worlds.Target) =>
-  story(
-    target,
-    "confirms a transaction the sequencer put in a block before it answered the broadcast",
-    {},
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1")
-        const outcome = yield* session.outcome("payment-1")
-        const [attempt] = yield* signed(session, "payment-1")
-        expect(outcome).toMatchObject({ _tag: "Confirmed", hash: attempt.hash, attempts: [attempt] })
-        // no `Included` either: the receipt exists when the broadcast answers, and the story asks for no confirmation
-        expect(tags(session, "payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Confirmed"])
-        // the node answers `nonce too low` to the same bytes, and knows their hash: the adapter reads a success
-        expect(yield* session.refusal(attempt)).toBe("Accepted")
-        expect(yield* session.nextSequence).toBe(attempt.sequence! + BigInt(1))
-        // The dev node has neither a safe nor a finalized block. The adapter counts confirmations and reads no tag
-        expect(yield* reads(session, "safe")).toBe(false)
-        expect(yield* reads(session, "finalized")).toBe(false)
-      })
-  )
+const confirmsAtOnceOnNitro = Story.story(
+  "confirms a transaction the sequencer put in a block before it answered the broadcast",
+  {},
+  Effect.gen(function*() {
+    const { then, when } = yield* make()
+    yield* when.aTransactionIsSubmitted("payment-1")
+    // no block is asked for
+    yield* then.theOriginalIsMined("payment-1")
+    // no `Included` either: the receipt exists when the broadcast answers, and the story asks for no confirmation
+    yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Broadcast", "Confirmed"])
+    // the node answers `nonce too low` to the same bytes, and knows their hash: the adapter reads a success
+    yield* then.aBroadcastAnswers("payment-1", 1, "Accepted")
+    yield* then.theAccountMovedPast("payment-1")
+    // the dev node has neither a safe nor a finalized block
+    yield* then.theNodeReadsAt("safe", false)
+    yield* then.theNodeReadsAt("finalized", false)
+  })
+)
 
 // A Nitro sequencer queues nothing: it waits about 1 second for the nonces below, then answers `nonce too high`.
 // During that second it answers `already known` to the same bytes, and still drops them
-const landsBehindAGapOnNitro = (target: Worlds.Target) =>
-  story(
-    target,
-    "lands a transaction the sequencer refused behind a nonce gap, once a filler has used the nonce before it",
-    { policy: { rebroadcastAfter: "6 seconds" } },
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1", { holdBeforeBroadcast: true })
-        yield* session.start("payment-2")
-        const [refused] = yield* signed(session, "payment-2")
-        // the broadcast of the workflow and its 2 retries each wait 1 second for the nonce: the story sends after them
-        yield* Effect.sleep("4 seconds")
-        expect(yield* session.refusal(refused)).toBe("NonceTooHigh")
-        expect(yield* session.statusOf(refused)).toBe("NotFound")
-        expect(tags(session, "payment-2")).not.toContain("Broadcast")
-        yield* session.cancel("payment-1")
-        yield* session.release("payment-1")
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Cancelled", sequence: "Filled" })
-        // the workflow sends the refused attempt again every `rebroadcastAfter`
-        expect(yield* session.outcome("payment-2")).toMatchObject({ _tag: "Confirmed", hash: refused.hash })
-        expect(tags(session, "payment-2")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Confirmed"])
-      })
-  )
+const landsBehindAGapOnNitro = Story.story(
+  "lands a transaction the sequencer refused behind a nonce gap, once a filler has used the nonce before it",
+  { requires: ["CounterLane", "FillSequence"] },
+  Effect.gen(function*() {
+    // the broadcast of the workflow and its 2 retries each wait 1 second for the nonce, and so does the one of the
+    // story: the workflow sends again after them
+    const { given, then, when } = yield* make({ policy: { rebroadcastAfter: "6 seconds" } })
+    yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+    yield* when.aTransactionIsSubmitted("payment-2")
+    yield* then.theNodeRefusesTheAttempt("payment-2", 1, "NonceTooHigh")
+    yield* then.theHooksWereTold("payment-2", ["Prepared", "Signed"])
+    yield* when.theExecutionIsCancelled("payment-1")
+    yield* when.theHeldExecutionIsReleased("payment-1")
+    yield* then.aFillerIsSigned("payment-1")
+    yield* then.theSequenceIsFilled("payment-1")
+    yield* then.theOriginalIsNeverMined("payment-1")
+    // the workflow sends the refused attempt again every `rebroadcastAfter`
+    yield* then.theOriginalIsMined("payment-2")
+    yield* then.theHooksWereTold("payment-2", ["Prepared", "Signed", "Broadcast", "Confirmed"])
+  })
+)
 
-// Nitro has no replacement: a transaction it takes is in a block. `replace` still serves an attempt it refused
-const replacesARefusedAttemptOnNitro = (target: Worlds.Target) =>
-  story(
-    target,
-    "replaces an attempt the sequencer refused for a fee under its base fee",
+// Nitro has no replacement of a transaction it took: that one is in a block. `replace` still serves an attempt it
+// refused
+const replacesARefusedAttemptOnNitro = Story.story(
+  "replaces an attempt the sequencer refused for a fee under its base fee",
+  { requires: ["ReplaceByFee"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
     // the base fee of the dev node is 0.1 gwei
-    { market: { maxFeePerGas: gwei(0.05), maxPriorityFeePerGas: BigInt(0) } },
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1")
-        const [refused] = yield* signed(session, "payment-1")
-        expect(yield* session.refusal(refused)).toBe("FeeTooLow")
-        yield* session.setMarket(Worlds.MARKET)
-        yield* session.bump("payment-1", 1)
-        const replacement = (yield* signed(session, "payment-1", 2))[1]!
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed", hash: replacement.hash })
-        expect(session.raw(replacement).fees).toStrictEqual(Worlds.MARKET)
-        expect(yield* session.statusOf(refused)).toBe("SequenceTaken")
-        expect(tags(session, "payment-1")).toStrictEqual(["Prepared", "Signed", "Signed", "Replaced", "Confirmed"])
-      })
-  )
+    yield* given.aMarketThatPays({ maxFeePerGas: gwei(0.05), maxPriorityFeePerGas: BigInt(0) })
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.theNodeRefusesTheAttempt("payment-1", 1, "FeeTooLow")
+    yield* when.theMarketPays(Worlds.MARKET)
+    yield* when.theFeeIsBumped("payment-1")
+    yield* then.aReplacementIsSent("payment-1")
+    yield* then.theReplacementPaysTheMarket("payment-1")
+    yield* then.theReplacementIsMined("payment-1")
+    yield* then.theOriginalIsNeverMined("payment-1")
+    yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Signed", "Replaced", "Confirmed"])
+  })
+)
 
-const cannotCancelASequencedAttemptOnNitro = (target: Worlds.Target) =>
-  story(
-    target,
-    "ends confirmed when cancelled after the broadcast: the attempt is in a block, and the filler is refused",
-    { confirmations: 1 },
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1")
-        yield* told(session, "payment-1", "Included")
-        const [attempt] = yield* signed(session, "payment-1")
-        yield* session.cancel("payment-1")
-        yield* session.until("the filler of payment-1", Effect.sync(() => session.filler("payment-1") !== undefined))
-        const filler = session.filler("payment-1")!
-        expect(yield* session.refusal(filler)).toBe("InvalidNonce")
-        // one more block confirms the block of the attempt
-        yield* session.produceBlock
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed", hash: attempt.hash })
-        expect(yield* session.statusOf(filler)).toBe("SequenceTaken")
-        expect(tags(session, "payment-1")).toStrictEqual([
-          "Prepared",
-          "Signed",
-          "Broadcast",
-          "Included",
-          "Signed",
-          "Confirmed"
-        ])
-      })
-  )
+const cannotCancelASequencedAttemptOnNitro = Story.story(
+  "ends confirmed when cancelled after the broadcast: the attempt is in a block, and the filler is refused",
+  { requires: ["CounterLane", "FillSequence"] },
+  Effect.gen(function*() {
+    const { then, when } = yield* make({ confirmations: 1 })
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.itIsIncluded("payment-1")
+    yield* when.theExecutionIsCancelled("payment-1")
+    yield* then.aBroadcastAnswers("payment-1", "filler", "InvalidNonce")
+    // one more block confirms the block of the attempt
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.oneHashPerSequenceIsStored("payment-1")
+    yield* then.theHooksWereTold("payment-1", ["Prepared", "Signed", "Broadcast", "Included", "Signed", "Confirmed"])
+  })
+)
 
 // octez-evm-node answers a hash to every transaction of a nonce, and puts in a block the first one it received
-const keepsTheFirstSubmittedOnEtherlink = (target: Worlds.Target) =>
-  story(
-    target,
-    "ends with the first attempt when the node takes a replacement and mines the transaction it received first",
-    {},
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1")
-        yield* told(session, "payment-1", "Broadcast")
-        const [original] = yield* signed(session, "payment-1")
-        yield* status(session, original, "Pending")
-        yield* session.bump("payment-1", 1)
-        // the node accepted the replacement, so the hooks are told of it
-        yield* told(session, "payment-1", "Replaced")
-        const replacement = (yield* signed(session, "payment-1", 2))[1]!
-        expect(replacement.fee).toBeGreaterThan(original.fee)
-        yield* status(session, replacement, "Pending")
-        yield* session.produceBlock
-        expect(yield* session.outcome("payment-1")).toMatchObject({
-          _tag: "Confirmed",
-          hash: original.hash,
-          attempts: [original, replacement]
-        })
-        expect(yield* session.statusOf(replacement)).toBe("SequenceTaken")
-        expect(yield* session.refusal(replacement)).toBe("InvalidNonce")
-        // the node refuses the `safe` tag and answers the `finalized` one. The adapter counts confirmations
-        expect(yield* reads(session, "safe")).toBe(false)
-        expect(yield* reads(session, "finalized")).toBe(true)
-      })
-  )
+const keepsTheFirstSubmittedOnEtherlink = Story.story(
+  "ends with the first attempt when the node takes a replacement and mines the transaction it received first",
+  { requires: ["ManualBlocks", "VisiblePool"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.aTransactionPendingInThePool("payment-1")
+    yield* when.theFeeIsBumped("payment-1")
+    // the node accepted the replacement, so the hooks are told of it
+    yield* then.theNodeHoldsAReplacementBesideTheOriginal("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMinedDespiteItsReplacement("payment-1")
+    yield* then.oneHashPerSequenceIsStored("payment-1")
+    yield* then.aBroadcastAnswers("payment-1", 2, "InvalidNonce")
+    // the node refuses the `safe` tag and answers the `finalized` one
+    yield* then.theNodeReadsAt("safe", false)
+    yield* then.theNodeReadsAt("finalized", true)
+  })
+)
 
-const cannotCancelAPendingAttemptOnEtherlink = (target: Worlds.Target) =>
-  story(
-    target,
-    "ends confirmed when cancelled while pending: the node mines the attempt, which it received before the filler",
-    {},
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1")
-        yield* told(session, "payment-1", "Broadcast")
-        const [original] = yield* signed(session, "payment-1")
-        yield* status(session, original, "Pending")
-        yield* session.cancel("payment-1")
-        yield* session.until("the filler of payment-1", Effect.sync(() => session.filler("payment-1") !== undefined))
-        const filler = session.filler("payment-1")!
-        yield* status(session, filler, "Pending")
-        yield* session.produceBlock
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Confirmed", hash: original.hash })
-        expect(yield* session.statusOf(filler)).toBe("SequenceTaken")
-      })
-  )
+const cannotCancelAPendingAttemptOnEtherlink = Story.story(
+  "ends confirmed when cancelled while pending: the node mines the attempt, which it received before the filler",
+  { requires: ["ManualBlocks", "VisiblePool"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.aTransactionPendingInThePool("payment-1")
+    yield* when.theExecutionIsCancelled("payment-1")
+    yield* then.theNodeHoldsAFillerBesideTheOriginal("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.oneHashPerSequenceIsStored("payment-1")
+  })
+)
 
 // octez-evm-node takes a transaction behind a nonce gap, shows it by hash, and drops it at the next block
-const landsBehindAGapOnEtherlink = (target: Worlds.Target) =>
-  story(
-    target,
-    "sends again a transaction the node dropped behind a nonce gap, and lands it after the filler of the gap",
-    { policy: { rebroadcastAfter: "1 second" } },
-    (session) =>
-      Effect.gen(function*() {
-        yield* session.start("payment-1", { holdBeforeBroadcast: true })
-        yield* session.start("payment-2")
-        yield* told(session, "payment-2", "Broadcast")
-        const [queued] = yield* signed(session, "payment-2")
-        yield* status(session, queued, "Pending")
-        yield* session.produceBlock
-        yield* status(session, queued, "NotFound")
-        yield* session.cancel("payment-1")
-        yield* session.release("payment-1")
-        yield* landing(session, ["payment-1", "payment-2"])
-        expect(yield* session.outcome("payment-1")).toMatchObject({ _tag: "Cancelled", sequence: "Filled" })
-        expect(yield* session.outcome("payment-2")).toMatchObject({ _tag: "Confirmed", hash: queued.hash })
-      })
-  )
+const landsBehindAGapOnEtherlink = Story.story(
+  "sends again a transaction the node dropped behind a nonce gap, and lands it after the filler of the gap",
+  { requires: ["ManualBlocks", "VisiblePool"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make({ policy: { rebroadcastAfter: "1 second" } })
+    yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+    yield* given.aTransactionPendingInThePool("payment-2")
+    yield* when.aBlockIsProduced()
+    yield* then.theNodeNoLongerKnowsIt("payment-2")
+    yield* when.theExecutionIsCancelled("payment-1")
+    yield* when.theHeldExecutionIsReleased("payment-1")
+    yield* then.aFillerIsSigned("payment-1")
+    yield* when.blocksAreProducedUntilTheyLand(["payment-1", "payment-2"])
+    yield* then.theSequenceIsFilled("payment-1")
+    yield* then.theOriginalIsNeverMined("payment-1")
+    yield* then.theOriginalIsMined("payment-2")
+  })
+)
 
 // `--tx-pool-tx-per-addr-limit` of octez-evm-node, 16 by default
 const PER_SENDER = 16
 
-const landsBeyondTheSenderLimitOfEtherlink = (target: Worlds.Target) =>
-  story(
-    target,
-    `lands a transaction the node refused beyond the ${PER_SENDER} it keeps per sender, once a block made room`,
-    { policy: { rebroadcastAfter: "1 second" } },
-    (session) =>
-      Effect.gen(function*() {
-        const keys = Array.from({ length: PER_SENDER + 1 }, (_, index) => `payment-${index + 1}`)
-        for (const key of keys) {
-          yield* session.start(key)
-          yield* signed(session, key)
-        }
-        const taken = keys.slice(0, PER_SENDER)
-        yield* Effect.forEach(taken, (key) => told(session, key, "Broadcast"), { discard: true })
-        const [refused] = yield* signed(session, keys[PER_SENDER]!)
-        expect(yield* session.refusal(refused)).toBe("PoolFull")
-        expect(yield* session.statusOf(refused)).toBe("NotFound")
-        expect(tags(session, keys[PER_SENDER]!)).not.toContain("Broadcast")
-        yield* landing(session, keys)
-        for (const key of keys) expect(yield* session.outcome(key)).toMatchObject({ _tag: "Confirmed" })
-      })
-  )
+const landsBeyondTheSenderLimitOfEtherlink = Story.story(
+  `lands a transaction the node refused beyond the ${PER_SENDER} it keeps per sender, once a block made room`,
+  { requires: ["ManualBlocks", "VisiblePool"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make({ policy: { rebroadcastAfter: "1 second" } })
+    const taken = Array.from({ length: PER_SENDER }, (_, index) => `payment-${index + 1}`)
+    const beyond = `payment-${PER_SENDER + 1}`
+    yield* given.transactionsSentOneAfterTheOther(taken)
+    yield* when.aTransactionIsSubmitted(beyond)
+    yield* then.theNodeRefusesTheAttempt(beyond, 1, "PoolFull")
+    yield* when.blocksAreProducedUntilTheyLand([...taken, beyond])
+    for (const key of [...taken, beyond]) yield* then.theOriginalIsMined(key)
+  })
+)
 
-export const anvil: ReadonlyArray<Story.Story> = [
-  replacesATinyPriorityFee(Worlds.anvilWorld, BigInt(0)),
-  countsNoTransactionBehindAGap(Worlds.anvilWorld)
-]
+export const anvil: ReadonlyArray<Story.Story> = [replacesATinyPriorityFee(BigInt(0)), countsNoTransactionBehindAGap]
 
 // the block producer of `geth --dev` takes no priority fee under 1 wei
-export const geth: ReadonlyArray<Story.Story> = [
-  replacesATinyPriorityFee(Worlds.gethWorld, BigInt(1)),
-  landsWhatTheQueueDropped(Worlds.gethWorld)
-]
+export const geth: ReadonlyArray<Story.Story> = [replacesATinyPriorityFee(BigInt(1)), landsWhatTheQueueDropped]
 
 export const reth: ReadonlyArray<Story.Story> = [
-  replacesATinyPriorityFee(Worlds.rethWorld, BigInt(0)),
-  replacesATinyPriorityFee(Worlds.rethWorld, BigInt(1)),
-  countsNoTransactionBehindAGap(Worlds.rethWorld)
+  replacesATinyPriorityFee(BigInt(0)),
+  replacesATinyPriorityFee(BigInt(1)),
+  countsNoTransactionBehindAGap
 ]
 
 export const bor: ReadonlyArray<Story.Story> = [
-  replacesATinyPriorityFee(Worlds.borWorld, BigInt(1)),
-  replacesAnAttemptUnderTheMinimumOfBor(Worlds.borWorld),
-  landsWhatTheQueueDropped(Worlds.borWorld)
+  replacesATinyPriorityFeeBehindAGap(BigInt(1)),
+  replacesAnAttemptUnderTheMinimumOfBor,
+  landsWhatTheQueueDropped
 ]
 
 export const nitro: ReadonlyArray<Story.Story> = [
-  confirmsAtOnceOnNitro(Worlds.nitroWorld),
-  landsBehindAGapOnNitro(Worlds.nitroWorld),
-  replacesARefusedAttemptOnNitro(Worlds.nitroWorld),
-  cannotCancelASequencedAttemptOnNitro(Worlds.nitroWorld)
+  confirmsAtOnceOnNitro,
+  landsBehindAGapOnNitro,
+  replacesARefusedAttemptOnNitro,
+  cannotCancelASequencedAttemptOnNitro
 ]
 
 export const etherlink: ReadonlyArray<Story.Story> = [
-  keepsTheFirstSubmittedOnEtherlink(Worlds.etherlinkWorld),
-  cannotCancelAPendingAttemptOnEtherlink(Worlds.etherlinkWorld),
-  landsBehindAGapOnEtherlink(Worlds.etherlinkWorld),
-  landsBeyondTheSenderLimitOfEtherlink(Worlds.etherlinkWorld)
+  keepsTheFirstSubmittedOnEtherlink,
+  cannotCancelAPendingAttemptOnEtherlink,
+  landsBehindAGapOnEtherlink,
+  landsBeyondTheSenderLimitOfEtherlink
 ]
