@@ -17,13 +17,14 @@ import {
   TransactionBuilder,
   xdr
 } from "@stellar/stellar-sdk"
+import * as Arr from "effect/Array"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import { accountEntry as decodeAccount } from "../src/internal/accountChange.ts"
 import { accountKey } from "./utils/ledgerMeta.ts"
-import { fund, layer, payment, poll, url } from "./utils/quickstart.ts"
+import { adminUrl, fund, layer, LEDGER_LIMIT, payment, poll, setLedgerLimit, url } from "./utils/quickstart.ts"
 
 // fresh keys, funded by the local friendbot only
 const sender = Keypair.random()
@@ -341,17 +342,34 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
       expect(yield* rpc.getTransaction({ hash })).toMatchObject({ status: "SUCCESS", feeBump: true })
     }).pipe(Effect.provide(layer)))
 
-  it.live("replaces a queued transaction only with a fee bump of 10 times its fee", () =>
-    Effect.gen(function*() {
-      const relayer = yield* StellarRelayer.StellarRelayer
-      const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
-      const operations = [payment(receiver, "1")] as const
-      // a ledger that closes between two broadcasts takes the queued transaction: start again with the next one
-      const attempt = Effect.gen(function*() {
-        const inner = yield* relayer.sign({ signer, operations })
+  // A ledger that holds 10 operations has no room for a transaction of 11, which the validator queues: every
+  // answer below is the one of a queued transaction, whenever the ledgers close
+  it.live.skipIf(adminUrl === "")(
+    "replaces a queued transaction only with a fee bump of 10 times its fee",
+    () =>
+      Effect.gen(function*() {
+        const relayer = yield* StellarRelayer.StellarRelayer
+        const signer = yield* StellarSigner.fromPrivateKey({ key: Redacted.make(sender.secret()) })
+        // the base fee, whatever the fee bumps of another suite did to the recent fees of the node
+        const inner = yield* relayer.sign({
+          signer,
+          operations: Arr.makeBy(11, () => payment(receiver, "1")) as Arr.NonEmptyArray<StellarXdr.StellarOperationXdr>,
+          fees: { fee: BigInt(100) }
+        })
         const low = yield* relayer.feeBump({ signer, signed: inner.signed, fees: { fee: BigInt(999) } })
-        const high = yield* relayer.feeBump({ signer, signed: inner.signed, replaces: inner.signed })
-        const higher = yield* relayer.feeBump({ signer, signed: inner.signed, replaces: high.signed })
+        const high = yield* relayer.feeBump({
+          signer,
+          signed: inner.signed,
+          replaces: inner.signed,
+          fees: { fee: BigInt(1_000) }
+        })
+        const higher = yield* relayer.feeBump({
+          signer,
+          signed: inner.signed,
+          replaces: high.signed,
+          fees: { fee: BigInt(10_000) }
+        })
+        yield* setLedgerLimit(10)
         yield* relayer.broadcast(inner)
         const refused = yield* Effect.result(relayer.broadcast(low))
         yield* relayer.broadcast(high)
@@ -359,20 +377,16 @@ describe.skipIf(url === "")("StellarRelayer on quickstart", { concurrent: false,
         yield* relayer.broadcast(high)
         yield* relayer.broadcast(inner)
         yield* relayer.broadcast(higher)
-        return { inner, higher, refused }
-      })
-      const { higher, inner, refused } = yield* Effect.retry(attempt, {
-        while: (error) => error._tag === "StellarBroadcastError" && error.reason._tag !== "Refused",
-        times: 10
-      })
-      expect(refused).toMatchObject({
-        _tag: "Failure",
-        failure: { reason: { _tag: "Refused", code: "txInsufficientFee" } }
-      })
-      expect(yield* relayer.awaitConfirmation({ ...higher, poll })).toMatchObject({ _tag: "Confirmed" })
-      // the inner transaction entered the ledger once, inside the last fee bump
-      expect(yield* relayer.fetchSequence({ address: signer.address })).toMatchObject({ sequence: inner.sequence })
-    }).pipe(Effect.provide(layer)))
+        yield* setLedgerLimit(LEDGER_LIMIT)
+        expect(refused).toMatchObject({
+          _tag: "Failure",
+          failure: { reason: { _tag: "Refused", code: "txInsufficientFee" } }
+        })
+        expect(yield* relayer.awaitConfirmation({ ...higher, poll })).toMatchObject({ _tag: "Confirmed" })
+        // the inner transaction entered the ledger once, inside the last fee bump
+        expect(yield* relayer.fetchSequence({ address: signer.address })).toMatchObject({ sequence: inner.sequence })
+      }).pipe(Effect.ensuring(Effect.orDie(setLedgerLimit(LEDGER_LIMIT))), Effect.provide(layer))
+  )
 
   it.live("reads that another transaction used the sequence number of one that was never sent", () =>
     Effect.gen(function*() {
