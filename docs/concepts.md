@@ -628,6 +628,15 @@ neither observe nor replace during that time, and a `cancel` or a `bump` waits. 
 runs no execution. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL
 dialects were not run.
 
+A runner that stops running for longer than `shardLockExpiration` without dying, as a process that receives SIGSTOP
+or a virtual machine that is paused, loses its executions to another runner. `ClusterWorkflowEngine` of effect 4.2.0
+does not fence it: when it runs again it still writes to the journal of these executions until it reads that it lost
+them. An activity whose result is stored is not run again, and an activity that both runners run signs or sends the
+same transaction, as after a kill. A step the two runners decided differently is stored twice, and a later replay
+reads both: one `bump` was seen to sign two replacements, the second with its own `Signed` and `Replaced` events. The
+attempts of a business key share one sequence, so one of them lands at most. Keep `shardLockExpiration` above the
+longest pause of a runner.
+
 [retention]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/Retention.ts
 
 [transaction-workflow]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/TransactionWorkflow.ts

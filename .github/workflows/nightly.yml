@@ -38,6 +38,81 @@ jobs:
           # about 15 milliseconds per sequence on each of the three lanes
           STORY_EXPLORE_RUNS: "20000"
 
+  # Every process-kill story, with the kills after each record that a pull request leaves out, then runners killed at
+  # random while several executions run together. The seed is printed, and
+  # `packages/workflow/test/stories/README.md` tells how to replay a round that breaks an invariant
+  process-kills:
+    name: Process kills (${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [anvil, geth, stellar]
+        include:
+          - node: anvil
+            test: packages/evm/test/EvmSubmission.crash
+          - node: geth
+            test: packages/evm/test/EvmSubmission.crash
+          - node: stellar
+            test: packages/stellar/test/StellarSubmission.crash
+    env:
+      WORKFLOW_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start PostgreSQL
+        run: |
+          # each story creates its own database, and its runners hold a pool each
+          docker run --detach --name postgres --publish 5432:5432 --env POSTGRES_PASSWORD=postgres postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 -c max_connections=300 # postgres:17-alpine
+          timeout 60 bash -c 'until docker exec postgres psql --username postgres --command "SELECT 1"; do sleep 1; done'
+      - name: Install Foundry
+        if: matrix.node == 'anvil'
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: v1.9.0
+      - name: Start Anvil
+        if: matrix.node == 'anvil'
+        run: |
+          anvil --silent &
+          timeout 30 bash -c 'until cast block-number --rpc-url http://127.0.0.1:8545; do sleep 1; done'
+          echo "ANVIL_RPC_URL=http://127.0.0.1:8545" >> "$GITHUB_ENV"
+      - name: Start go-ethereum
+        if: matrix.node == 'geth'
+        run: |
+          # the period keeps the dev chain from producing a block by itself: the stories commit each block
+          docker run --detach --publish 8545:8545 ethereum/client-go@sha256:0574f31f1fa9b8327b59eea5ec347c4d3e9ea9ec63e958c8ed0c7a2c9d0a31e2 --dev --dev.period 1000000000 --http --http.addr 0.0.0.0 --http.api eth,net,web3,debug,txpool,testing,miner # ethereum/client-go:v1.17.12
+          block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
+          timeout 60 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 1; done"
+          echo "GETH_RPC_URL=http://127.0.0.1:8545" >> "$GITHUB_ENV"
+      - name: Start Stellar quickstart
+        if: matrix.node == 'stellar'
+        run: |
+          docker run -d -p 8000:8000 stellar/quickstart@sha256:a61ce821add98adb4f3e3d6e757b2615dd169a2b39c7e30cd47cfa95074f97d9 --local --enable rpc # stellar/quickstart:v693-b1627.1-latest
+          health='{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
+          timeout 180 bash -c "until curl -sf -H 'content-type: application/json' -d '$health' http://127.0.0.1:8000/rpc | grep -q healthy; do sleep 2; done"
+          # friendbot starts after the RPC: fund an account nobody holds the key of
+          timeout 60 bash -c 'until curl -sf "http://127.0.0.1:8000/friendbot?addr=GD7777777777777777777777777777777777777777777777777773DB"; do sleep 2; done'
+          echo "QUICKSTART_RPC_URL=http://127.0.0.1:8000/rpc" >> "$GITHUB_ENV"
+      - name: Every kill point
+        run: pnpm vitest run ${{ matrix.test }}.stories.test.ts --reporter=verbose
+        env:
+          STORY_CRASH_ALL: "1"
+      - name: Random kills
+        if: always()
+        run: |
+          seed=$(( (RANDOM << 15) | RANDOM ))
+          echo "::notice title=Random kills (${{ matrix.node }})::STORY_CRASH_SEED=$seed STORY_CRASH_KILLS=$STORY_CRASH_KILLS"
+          STORY_CRASH_SEED=$seed pnpm vitest run ${{ matrix.test }}.random.test.ts --reporter=verbose
+        env:
+          # about 3 seconds per kill
+          STORY_CRASH_KILLS: "400"
+      - name: No runner is left alive
+        if: always()
+        run: |
+          if pgrep --full --list-full crashRunner; then exit 1; fi
+
   nitro:
     name: Nitro
     runs-on: ubuntu-latest
