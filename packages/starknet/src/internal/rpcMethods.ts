@@ -94,23 +94,28 @@ export const getEvents = JsonRpc.method({
   })
 })
 
+// an optional field that some nodes answer as `null`
+const absentWhenNull = <A extends string>(schema: Schema.Codec<A, A>) =>
+  Schema.optionalKey(Schema.NullOr(schema)).pipe(
+    Schema.decodeTo(
+      Schema.optionalKey(schema),
+      SchemaTransformation.transformOptional<A, A | null>({
+        decode: Option.filter(Predicate.isNotNull),
+        encode: identity
+      })
+    )
+  )
+
 /** @internal */
 export const getTransactionStatus = JsonRpc.method({
   name: "starknet_getTransactionStatus",
   params: Schema.Struct({ transaction_hash: StarknetTransactionHash }),
   result: Schema.Struct({
     finalityStatus: Schema.Literals(["RECEIVED", "CANDIDATE", "PRE_CONFIRMED", "ACCEPTED_ON_L2", "ACCEPTED_ON_L1"]),
-    executionStatus: Schema.optionalKey(Schema.Literals(["SUCCEEDED", "REVERTED"])),
+    // Madara 0.11.0-alpha.9 answers `"execution_status": null` for a transaction it has only received
+    executionStatus: absentWhenNull(Schema.Literals(["SUCCEEDED", "REVERTED"])),
     // starknet-devnet 0.7.1 answers `"failure_reason": null` for a transaction that did not revert
-    failureReason: Schema.optionalKey(Schema.NullOr(Schema.String)).pipe(
-      Schema.decodeTo(
-        Schema.optionalKey(Schema.String),
-        SchemaTransformation.transformOptional<string, string | null>({
-          decode: Option.filter(Predicate.isNotNull),
-          encode: identity
-        })
-      )
-    )
+    failureReason: absentWhenNull(Schema.String)
   }).pipe(
     Schema.encodeKeys({
       finalityStatus: "finality_status",

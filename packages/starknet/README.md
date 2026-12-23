@@ -147,6 +147,32 @@ const main = program.pipe(
 
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).
 
+## Local suites
+
+`test/StarknetSubmission.stories.test.ts` runs the behaviour stories of `@effect-blockchain/workflow` (`packages/workflow/test/stories`) on three kinds of node. A story that a node cannot run is skipped with the reason its world declares.
+
+| world                               | variables                                | what it is                                                                                                                                                                                                           |
+| ----------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a model of the Starknet sequencer   | none                                     | `test/utils/sequencerModel.ts`, a JSON-RPC server in the process of the test. It keeps a mempool under the rules of the Apollo sequencer and words a refusal as Juno does. It runs no contract.                      |
+| starknet-devnet 0.12.0, demand mode | `STARKNET_DEVNET_DEMAND_RPC_URL`         | A node that executes a transaction when it receives it, runs `__validate__` first, and closes a block on request. It holds no transaction in a pool, so the stories of replacement and of the nonce gap are skipped. |
+| Madara 0.11.0-alpha.9               | `MADARA_RPC_URL`, `MADARA_ADMIN_RPC_URL` | A sequencer with a mempool: a transaction ahead of the nonce of its account waits as `RECEIVED`. It refuses every second transaction at a nonce it holds, so the stories of replacement are skipped.                 |
+
+The rules of the model are read in the source of the sequencer and of Juno, at the defaults of the code: a nonce window of 200, a raise of 10% of both the tip and the L2 gas price to replace a transaction, a time to live of 60 seconds, and the error codes and messages. No local node reproduces them, and only the testnet suite below confirms them on a network. `test/StarknetSubmission.model.test.ts` checks `replace` and the reasons of `broadcast` against the model.
+
+The worlds of starknet-devnet and Madara run once per account contract: OpenZeppelin, Argent 0.4.0, Argent 0.5.0 and Braavos 1.2.0. The classes are the ones the wallets deploy, read once on Starknet Sepolia and committed under `test/fixtures/accounts` (1.7 MB, gzip). `STARKNET_SEPOLIA_RPC_URL=<url> pnpm --filter @effect-blockchain/starknet fetch-account-classes` reads them again. `test/StarknetSubmission.fillers.devnet.test.ts` sends the filler of `fill` from each of them.
+
+```sh
+image=starknetfoundation/starknet-devnet-rs:0.12.0-seed0
+docker run --detach --publish 5050:5050 $image --state-archive-capacity full
+docker run --detach --publish 5051:5050 $image --state-archive-capacity full --block-generation-on demand
+docker run --detach --publish 9944:9944 --publish 9943:9943 ghcr.io/madara-alliance/madara:v0.11.0-alpha.9 \
+  --name ci --devnet --base-path /tmp/madara --rpc-external --rpc-admin --rpc-admin-external \
+  --chain-config-override chain_id=MADARA_LAB,block_time=600s
+STARKNET_DEVNET_RPC_URL=http://127.0.0.1:5050 STARKNET_DEVNET_DEMAND_RPC_URL=http://127.0.0.1:5051 \
+  MADARA_RPC_URL=http://127.0.0.1:9944 MADARA_ADMIN_RPC_URL=http://127.0.0.1:9943 \
+  pnpm vitest run packages/starknet/test --no-file-parallelism
+```
+
 ## Testnet suite
 
 `test/StarknetSubmission.sepolia.test.ts` runs `StarknetSubmission` on Starknet Sepolia, where the sequencer has a mempool and the accounts are the contracts of the wallets. It is run by hand from the root of the repository, is skipped without its variables and is no CI job.
@@ -173,9 +199,16 @@ STARKNET_SEPOLIA_RPC_URL=<url> STARKNET_SEPOLIA_ACCOUNT_ADDRESS=<address> STARKN
 | confirms an invocation through the workflow                                                  | key     | `TransactionWorkflow` lands an `INVOKE` and reads `Confirmed`.                                                                                                                                        |
 | replaces an attempt waiting in the mempool, and only the replacement lands                   | key     | The sequencer takes a replacement that raises the tip and the L2 gas price by exactly its minimum of 10%, and only the replacement lands.                                                             |
 | is refused a replacement one FRI below the 10% rule, and the attempt in the mempool lands    | key     | A replacement one FRI short on either fee is refused with `InvalidNonce` or `ReplacementUnderpriced`, and the attempt it did not replace lands.                                                       |
-| fills a nonce with an INVOKE that runs no call, when the account contract takes one          | key     | The account validates the empty `INVOKE` of `fill`, which uses its nonce. With `braavos`, the node refuses it with `ValidationFailure` and the nonce stays free.                                      |
+| fills a nonce with an INVOKE that runs no call, when the account contract takes one          | key     | The account validates the empty `INVOKE` of `fill`, which uses its nonce. With `braavos`, a node that validates first refuses it with `ValidationFailure` and the nonce stays free.                   |
 
 The two replacement scenarios park an attempt one nonce ahead of the account, which the sequencer holds in its mempool. A node that holds no transaction ahead of the nonce, as starknet-devnet, skips them as not exercised.
+
+What the local suites leave to this one:
+
+- The two replacement scenarios stay necessary. The 10% rule, its rounding and the error a refused replacement gets are read in the source of the sequencer and reproduced by the model. Only a network confirms that production runs these values.
+- The filler scenario stays necessary for a Braavos account. starknet-devnet answers `ValidationFailure` to its broadcast. Madara takes it and drops it when it builds a block. Only a network tells what the gateway of the sequencer answers.
+- The nonce scenario stays necessary. No local node has an `l1_accepted` block, and it checks the endpoint of a provider.
+- The confirmation scenario and the fee estimate of an empty call list are now covered locally for the four account classes. They remain as a check of a deployed account, whose class may differ from the committed ones, and of the provider.
 
 ## License
 

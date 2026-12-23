@@ -114,7 +114,8 @@ describe.skipIf(url === "")("StarknetRelayer on starknet-devnet", { concurrent: 
       // the estimate runs the calls: it refuses the ones that revert
       expect(yield* Effect.flip(relayer.sign({ signer, calls }))).toMatchObject({
         _tag: "StarknetSimulationError",
-        reason: { _tag: "SimulationFailed", error: expect.any(String) },
+        // the reason of the revert, which the node gives in the `data` of its error
+        reason: { _tag: "SimulationFailed", error: expect.stringContaining("ERC20: insufficient balance") },
         cause: { reason: { _tag: "Rejected" }, code: 41 }
       })
       const { signed: fees } = yield* relayer.sign({ signer, calls: [transfer(TO, BigInt(1))] })

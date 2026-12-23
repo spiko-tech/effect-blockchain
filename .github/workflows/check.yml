@@ -149,13 +149,37 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/setup
       - name: Start starknet-devnet
+        # the image passes `--seed 0` itself. The second node closes a block only on request, for the stories
         run: |
-          docker run --detach --publish 5050:5050 shardlabs/starknet-devnet-rs@sha256:837a1286939a98cfadd0804a98397df4f1de5b773d3ebb94bcb9cc5fe8e8f004 --seed 0 --state-archive-capacity full # shardlabs/starknet-devnet-rs:0.7.1
-          timeout 60 bash -c 'until curl --silent --fail http://127.0.0.1:5050/is_alive; do sleep 1; done'
+          image=starknetfoundation/starknet-devnet-rs@sha256:887dd3097d6a4a037f1c53a697a59019eeb3fcd61030a53bf1fa811607fd3555 # starknetfoundation/starknet-devnet-rs:0.12.0-seed0
+          docker run --detach --publish 5050:5050 "$image" --state-archive-capacity full
+          docker run --detach --publish 5051:5050 "$image" --state-archive-capacity full --block-generation-on demand
+          timeout 60 bash -c 'until curl --silent --fail http://127.0.0.1:5050/is_alive && curl --silent --fail http://127.0.0.1:5051/is_alive; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/starknet/test/StarknetRelayer.devnet.test.ts packages/starknet/test/StarknetSubmission.devnet.test.ts packages/starknet/test/StarknetIndexer.devnet.test.ts --no-file-parallelism
+        run: pnpm vitest run packages/starknet/test/StarknetRelayer.devnet.test.ts packages/starknet/test/StarknetSubmission.devnet.test.ts packages/starknet/test/StarknetIndexer.devnet.test.ts packages/starknet/test/StarknetSubmission.fillers.devnet.test.ts packages/starknet/test/StarknetSubmission.stories.test.ts --no-file-parallelism
         env:
           STARKNET_DEVNET_RPC_URL: http://127.0.0.1:5050
+          STARKNET_DEVNET_DEMAND_RPC_URL: http://127.0.0.1:5051
+
+  starknet-madara:
+    name: Starknet Madara
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Start Madara
+        # a block time of 10 minutes: only `madara_closeBlock` of the admin RPC closes a block
+        run: |
+          docker run --detach --publish 9944:9944 --publish 9943:9943 ghcr.io/madara-alliance/madara@sha256:3c931fa515bbd3760fd5cbc0bcdceb557d3edbd44bec0231cdf52dd6abb475f6 --name ci --devnet --base-path /tmp/madara --rpc-external --rpc-admin --rpc-admin-external --chain-config-override chain_id=MADARA_LAB,block_time=600s # ghcr.io/madara-alliance/madara:v0.11.0-alpha.9
+          block='{"jsonrpc":"2.0","id":1,"method":"starknet_blockNumber","params":[]}'
+          timeout 120 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:9944 | grep --quiet result; do sleep 1; done"
+      - name: Test
+        run: pnpm vitest run packages/starknet/test/StarknetSubmission.stories.test.ts
+        env:
+          MADARA_RPC_URL: http://127.0.0.1:9944
+          MADARA_ADMIN_RPC_URL: http://127.0.0.1:9943
 
   stellar-quickstart:
     name: Stellar quickstart

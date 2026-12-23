@@ -42,7 +42,8 @@
     "check": "tsc -b tsconfig.json",
     "test": "vitest",
     "coverage": "vitest --coverage",
-    "record-fixtures": "node --env-file-if-exists=../../.env scripts/record-fixtures.ts"
+    "record-fixtures": "node --env-file-if-exists=../../.env scripts/record-fixtures.ts",
+    "fetch-account-classes": "node --env-file-if-exists=../../.env scripts/fetch-account-classes.ts"
   },
   "dependencies": {
     "@effect-blockchain/core": "workspace:*"

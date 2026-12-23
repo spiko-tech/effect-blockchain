@@ -17,6 +17,7 @@ import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
+import { hash } from "starknet"
 import { transactionHash } from "../src/internal/transactionHash.ts"
 
 const ADDRESS = StarknetAddress.make("0x064b48806902a367c8598f4f95c305e8c1a1acba5f082d294a43793113115691")
@@ -605,6 +606,38 @@ describe("StarknetSubmission", () => {
         expect(filler.hash).toBe(transactionHash(filler.signed))
         expect(filler.signed.signature).toHaveLength(2)
       }))
+
+    scenario(
+      "signs the calls of fillerCalls, for an account that refuses an INVOKE without a call",
+      (h) =>
+        Effect.gen(function*() {
+          const call = { contractAddress: ADDRESS, entrypoint: "transfer", calldata: [ADDRESS, "0x0", "0x0"] }
+          const { fill: signFiller } = StarknetSubmission.make({
+            network: "Starknet",
+            signer: h.signer,
+            fillerCalls: [call]
+          })
+          const first = yield* h.first
+          const filler = yield* signFiller({
+            intent,
+            prepared,
+            sequence: BigInt(7),
+            attempts: [first],
+            policy: yield* policyOf()
+          })
+          expect(filler.signed.calldata).toStrictEqual([
+            "0x1",
+            ADDRESS,
+            hash.getSelectorFromName("transfer"),
+            "0x3",
+            ADDRESS,
+            "0x0",
+            "0x0"
+          ])
+          expect(filler.nonce).toBe(BigInt(7))
+          expect(h.calls).toStrictEqual([])
+        })
+    )
   })
 
   describe("isFinal", () => {

@@ -37,7 +37,10 @@ const getRangeMethod = {
 }
 
 type Body = { id: number; method: string; params?: Schema.Json }
-type Reply = { readonly result: Schema.Json } | { readonly error: { code: number; message: string } } | Response
+type Reply =
+  | { readonly result: Schema.Json }
+  | { readonly error: { code: number; message: string; data?: Schema.Json } }
+  | Response
 type Node = Record<
   string,
   (params: Schema.Json | undefined, signal: AbortSignal | null | undefined) => Reply | Promise<Reply>
@@ -316,6 +319,14 @@ describe("JsonRpc", () => {
           code
         })
       }
+    }))
+
+  it.effect("keeps the data of a JSON-RPC error, where a node details its refusal", () =>
+    Effect.gen(function*() {
+      const data = { transaction_index: 0, execution_error: "u256_sub Overflow" }
+      const detailed = yield* failure(() => ({ error: { code: 41, message: "Transaction execution error", data } }))
+      expect(JsonRpc.errorDataOf(detailed)).toStrictEqual([data])
+      expect(JsonRpc.errorDataOf(yield* failure(() => ({ error: { code: 41, message: "no" } })))).toStrictEqual([])
     }))
 
   describe("a JSON-RPC error in a non-2xx reply", () => {

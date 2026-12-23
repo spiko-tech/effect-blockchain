@@ -1,0 +1,332 @@
+// A model of the Starknet sequencer behind a full node, for the tests: a JSON-RPC server that keeps a mempool under
+// the rules of the Apollo sequencer and answers a refusal as Juno words it. It runs no contract and checks no
+// signature: every transaction it takes into a block succeeds.
+//
+// The rules are read in the source, at the defaults of the code, and no local node reproduces them. Production may
+// run other values: only the suite on Starknet Sepolia (`StarknetSubmission.sepolia.test.ts`) confirms them.
+//
+// - Gateway, https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_gateway/src/stateful_transaction_validator.rs
+//   a nonce is taken when `account nonce <= nonce <= account nonce + 200` (`max_allowed_nonce_gap`), and an L2 gas
+//   price when it is at least the price of the block (`min_gas_price_percentage` of 100). It then runs
+//   `__validate__` (`run_validate_entry_point`), whose failure is the gateway code `VALIDATE_FAILURE`.
+// - Mempool, https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_mempool/src/mempool.rs
+//   a transaction replaces the one of its nonce when both its tip and its L2 gas price are at least 10% above, each
+//   raise rounded up (`fee_escalation_percentage`), and a transaction leaves after 60 seconds (`transaction_ttl`).
+// - Gateway errors, https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_gateway/src/errors.rs
+// - Juno, https://github.com/NethermindEth/juno/blob/d067a3f/rpc/v10/adapt_transaction.go
+//   `MakeJSONErrorFromGatewayError` gives the JSON-RPC code of each gateway code, the gateway message as `data`, and
+//   the code 63 to a gateway code it does not know.
+import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
+import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
+import * as Effect from "effect/Effect"
+import * as http from "node:http"
+import { transactionHash } from "../../src/internal/transactionHash.ts"
+
+// the chain ID the model answers: no public network has it
+export const NETWORK: StarknetNetwork.StarknetNetwork = {
+  name: "SequencerModel",
+  chainId: "SN_MODEL",
+  confirmations: 0,
+  feeTokenAddress: StarknetNetwork.STRK_TOKEN_ADDRESS
+}
+
+// `max_allowed_nonce_gap` of the gateway
+export const MAX_NONCE_GAP = BigInt(200)
+// `fee_escalation_percentage` of the mempool
+export const FEE_ESCALATION_PERCENT = BigInt(10)
+// `transaction_ttl` of the mempool, in milliseconds
+export const TRANSACTION_TTL = 60_000
+
+// the price of a unit of L2 gas when the model starts, in FRI
+export const L2_GAS_PRICE = BigInt(1_000_000_000)
+
+const hex = (value: bigint) => `0x${value.toString(16)}`
+
+interface Pooled {
+  readonly hash: string
+  readonly address: bigint
+  readonly nonce: bigint
+  readonly tip: bigint
+  readonly l2GasPrice: bigint
+  // when the mempool took it, in milliseconds
+  receivedAt: number
+}
+
+interface RpcError {
+  readonly code: number
+  readonly message: string
+  readonly data?: string
+}
+
+// the JSON-RPC errors of Juno (`rpc/rpccore/rpccore.go`)
+const INVALID_NONCE = { code: 52, message: "Invalid transaction nonce" }
+const DUPLICATE_TX = { code: 59, message: "A transaction with the same hash already exists in the mempool" }
+const UNEXPECTED = { code: 63, message: "An unexpected error occurred" }
+const TXN_HASH_NOT_FOUND = { code: 29, message: "Transaction hash not found" }
+const VALIDATION_FAILURE = { code: 55, message: "Account validation failed" }
+
+interface WireTransaction {
+  readonly type: "INVOKE"
+  readonly sender_address: string
+  readonly calldata: ReadonlyArray<string>
+  readonly nonce: string
+  readonly tip: string
+  readonly signature: ReadonlyArray<string>
+  readonly resource_bounds: Record<
+    "l1_gas" | "l2_gas" | "l1_data_gas",
+    { readonly max_amount: string; readonly max_price_per_unit: string }
+  >
+}
+
+type BlockId = "latest" | "pre_confirmed" | "l1_accepted" | { readonly block_number: number }
+
+/**
+ * The state of the model and what a test does to it beside its JSON-RPC.
+ */
+export interface Model {
+  // answers one JSON-RPC request: the result, or the error
+  readonly handle: (method: string, params: any) => { readonly result: unknown } | { readonly error: RpcError }
+  // closes one block with what the mempool holds and can land
+  readonly produceBlock: () => void
+  // lets the time to live of a transaction of the mempool pass: the mempool forgets it
+  readonly expire: (hash: string) => void
+  // the price of a unit of L2 gas, of the next blocks and of the estimates
+  readonly setL2GasPrice: (price: bigint) => void
+}
+
+export interface Options {
+  readonly clock?: (() => number) | undefined
+  // the accounts refuse an `INVOKE` that runs no call
+  readonly refusesNoCall?: boolean | undefined
+  // a price under the one of the block is refused as Madara 0.11.0-alpha.9 words it, under the code 55
+  readonly madaraWording?: boolean | undefined
+}
+
+export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = false }: Options = {}): Model => {
+  let head = BigInt(0)
+  let l2GasPrice = L2_GAS_PRICE
+  // the next nonce of each account, after the last block
+  const nonces = new Map<bigint, bigint>()
+  // the next nonce of each account after each block that moved it
+  const history = new Map<bigint, Array<{ readonly block: bigint; readonly nonce: bigint }>>()
+  const pool = new Map<string, Pooled>()
+  const landed = new Map<string, bigint>()
+
+  const nonceOf = (address: bigint) => nonces.get(address) ?? BigInt(0)
+  const pooledAt = (address: bigint, nonce: bigint) =>
+    [...pool.values()].find((each) => each.address === address && each.nonce === nonce)
+
+  // `remove_expired_txs`, which the mempool runs before it adds or gives transactions
+  const evict = () => {
+    for (const each of pool.values()) if (clock() - each.receivedAt > TRANSACTION_TTL) pool.delete(each.hash)
+  }
+
+  // `increased_enough`: the raise is rounded up, so 0 needs none
+  const increasedEnough = (existing: bigint, incoming: bigint) =>
+    incoming >= existing + (existing * FEE_ESCALATION_PERCENT + BigInt(99)) / BigInt(100)
+
+  const add = (wire: WireTransaction): { readonly result: unknown } | { readonly error: RpcError } => {
+    evict()
+    const bound = (name: "l1_gas" | "l2_gas" | "l1_data_gas") => ({
+      maxAmount: BigInt(wire.resource_bounds[name].max_amount),
+      maxPricePerUnit: BigInt(wire.resource_bounds[name].max_price_per_unit)
+    })
+    const senderAddress = StarknetAddress.make(`0x${BigInt(wire.sender_address).toString(16).padStart(64, "0")}`)
+    const incoming: Pooled = {
+      hash: transactionHash({
+        type: "INVOKE",
+        chainId: NETWORK.chainId,
+        senderAddress,
+        calldata: wire.calldata,
+        nonce: BigInt(wire.nonce),
+        resourceBounds: { l1Gas: bound("l1_gas"), l2Gas: bound("l2_gas"), l1DataGas: bound("l1_data_gas") },
+        tip: BigInt(wire.tip)
+      }),
+      address: BigInt(senderAddress),
+      nonce: BigInt(wire.nonce),
+      tip: BigInt(wire.tip),
+      l2GasPrice: bound("l2_gas").maxPricePerUnit,
+      receivedAt: clock()
+    }
+    // `validate_tx_l2_gas_price_within_threshold`: the gateway code `GAS_PRICE_TOO_LOW`, which Juno does not know
+    if (incoming.l2GasPrice < l2GasPrice) {
+      if (madaraWording) {
+        return {
+          error: {
+            ...VALIDATION_FAILURE,
+            data: `Resource bounds were not satisfied: Max L2Gas price (${incoming.l2GasPrice}) is lower than the ` +
+              `actual gas price: ${l2GasPrice}.`
+          }
+        }
+      }
+      return {
+        error: {
+          ...UNEXPECTED,
+          data: `Transaction L2 gas price ${incoming.l2GasPrice} is below the required threshold ${l2GasPrice}.`
+        }
+      }
+    }
+    // `validate_nonce`
+    const accountNonce = nonceOf(incoming.address)
+    if (incoming.nonce < accountNonce || incoming.nonce > accountNonce + MAX_NONCE_GAP) {
+      return {
+        error: {
+          ...INVALID_NONCE,
+          data: `Invalid transaction nonce. Expected: ${hex(accountNonce)} <= nonce <= ${
+            hex(accountNonce + MAX_NONCE_GAP)
+          }, got: ${hex(incoming.nonce)}.`
+        }
+      }
+    }
+    // `MempoolError::DuplicateTransaction`
+    if (pool.has(incoming.hash)) return { error: DUPLICATE_TX }
+    const existing = pooledAt(incoming.address, incoming.nonce)
+    if (existing !== undefined) {
+      // `MempoolError::DuplicateNonce`, which the gateway words with its `Debug` and gives the code of a used nonce
+      if (
+        !increasedEnough(existing.tip, incoming.tip) || !increasedEnough(existing.l2GasPrice, incoming.l2GasPrice)
+      ) {
+        return {
+          error: {
+            ...INVALID_NONCE,
+            data:
+              `MempoolError(DuplicateNonce { address: ContractAddress(PatriciaKey(${senderAddress})), nonce: Nonce(${
+                hex(incoming.nonce)
+              }) })`
+          }
+        }
+      }
+    }
+    // `run_validate_entry_point`, after the checks of the mempool. The message is the one a Braavos 1.2.0 account
+    // gives on starknet-devnet 0.12.0
+    if (refusesNoCall && BigInt(wire.calldata[0] ?? "0x0") === BigInt(0)) {
+      return { error: { ...VALIDATION_FAILURE, data: "The `validate` entry point panicked with: Index out of bounds" } }
+    }
+    if (existing !== undefined) pool.delete(existing.hash)
+    pool.set(incoming.hash, incoming)
+    return { result: { transaction_hash: incoming.hash } }
+  }
+
+  const produceBlock = () => {
+    evict()
+    head += BigInt(1)
+    for (const address of new Set([...pool.values()].map((each) => each.address))) {
+      let nonce = nonceOf(address)
+      // a nonce the mempool does not hold, or holds under the price of the block, keeps the later ones waiting
+      for (let next = pooledAt(address, nonce); next !== undefined; next = pooledAt(address, nonce)) {
+        if (next.l2GasPrice < l2GasPrice) break
+        pool.delete(next.hash)
+        landed.set(next.hash, head)
+        nonce += BigInt(1)
+      }
+      if (nonce === nonceOf(address)) continue
+      nonces.set(address, nonce)
+      history.set(address, [...(history.get(address) ?? []), { block: head, nonce }])
+    }
+  }
+
+  const nonceAt = (address: bigint, block: BlockId) => {
+    if (typeof block === "string") return nonceOf(address)
+    const moves = (history.get(address) ?? []).filter((each) => each.block <= BigInt(block.block_number))
+    return moves[moves.length - 1]?.nonce ?? BigInt(0)
+  }
+
+  const handle: Model["handle"] = (method, params) => {
+    switch (method) {
+      case "starknet_chainId":
+        return { result: `0x${Buffer.from(NETWORK.chainId).toString("hex")}` }
+      case "starknet_blockNumber":
+        return { result: Number(head) }
+      case "starknet_getNonce":
+        return { result: hex(nonceAt(BigInt(params.contract_address), params.block_id)) }
+      // the model runs nothing: an `INVOKE` uses the same gas whatever it calls
+      case "starknet_estimateFee":
+        return {
+          result: (params.request as ReadonlyArray<unknown>).map(() => ({
+            l1_gas_consumed: "0x0",
+            l1_gas_price: hex(l2GasPrice),
+            l1_data_gas_consumed: "0x80",
+            l1_data_gas_price: hex(l2GasPrice),
+            l2_gas_consumed: hex(BigInt(1_000_000)),
+            l2_gas_price: hex(l2GasPrice),
+            overall_fee: hex(l2GasPrice * BigInt(1_000_128)),
+            unit: "FRI"
+          }))
+        }
+      case "starknet_addInvokeTransaction":
+        return add(params.invoke_transaction)
+      case "starknet_getTransactionStatus": {
+        evict()
+        const hash = String(params.transaction_hash)
+        if (landed.has(hash)) return { result: { finality_status: "ACCEPTED_ON_L2", execution_status: "SUCCEEDED" } }
+        return pool.has(hash) ? { result: { finality_status: "RECEIVED" } } : { error: TXN_HASH_NOT_FOUND }
+      }
+      case "starknet_getTransactionReceipt": {
+        const hash = String(params.transaction_hash)
+        const block = landed.get(hash)
+        if (block === undefined) return { error: TXN_HASH_NOT_FOUND }
+        return {
+          result: {
+            type: "INVOKE",
+            transaction_hash: hash,
+            block_number: Number(block),
+            block_hash: hex(block),
+            actual_fee: { amount: "0x0", unit: "FRI" },
+            finality_status: "ACCEPTED_ON_L2",
+            execution_status: "SUCCEEDED",
+            messages_sent: [],
+            events: []
+          }
+        }
+      }
+      default:
+        return { error: { code: -32601, message: "Method not found" } }
+    }
+  }
+
+  return {
+    handle,
+    produceBlock,
+    expire: (hash) => {
+      const pooled = pool.get(hash)
+      if (pooled !== undefined) pooled.receivedAt = clock() - TRANSACTION_TTL - 1
+      evict()
+    },
+    setL2GasPrice: (price) => {
+      l2GasPrice = price
+    }
+  }
+}
+
+// Serves a new model over HTTP on a port of the loopback interface, until the scope closes. Juno answers a JSON-RPC
+// error with the status 200
+export const start = (options?: Options) =>
+  Effect.acquireRelease(
+    Effect.callback<{ readonly server: http.Server; readonly model: Model }>((resume) => {
+      const model = make(options)
+      const server = http.createServer((request, response) => {
+        const chunks: Array<Buffer> = []
+        request.on("data", (chunk: Buffer) => chunks.push(chunk))
+        request.on("end", () => {
+          const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString())
+          response.setHeader("content-type", "application/json")
+          response.end(JSON.stringify({ jsonrpc: "2.0", id, ...model.handle(method, params ?? {}) }))
+        })
+      })
+      server.listen(0, "127.0.0.1", () => resume(Effect.succeed({ server, model })))
+    }),
+    ({ server }) =>
+      Effect.sync(() => {
+        server.closeAllConnections()
+        server.close()
+      })
+  ).pipe(Effect.map(({ model, server }) => {
+    const address = server.address()
+    if (address === null || typeof address === "string") throw new Error("the model listens on no port")
+    return {
+      url: `http://127.0.0.1:${address.port}`,
+      produceBlock: Effect.sync(model.produceBlock),
+      expire: (hash: string) => Effect.sync(() => model.expire(hash)),
+      setL2GasPrice: (price: bigint) => Effect.sync(() => model.setL2GasPrice(price))
+    }
+  }))

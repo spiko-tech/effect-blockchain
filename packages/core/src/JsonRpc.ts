@@ -165,6 +165,17 @@ export const errorsOf = (error: unknown): ReadonlyArray<Error> =>
     : []
 
 /**
+ * The `data` member of each JSON-RPC error object under `error`, in the order of {@link errorsOf}: where a node
+ * details a refusal, as a revert reason. An error object without `data` gives none.
+ *
+ * @since 0.6.1
+ * @category errors
+ * @internal
+ */
+export const errorDataOf = (error: unknown): ReadonlyArray<unknown> =>
+  errorsOf(error).flatMap((each) => each instanceof JsonRpcError && each.data !== undefined ? [each.data] : [])
+
+/**
  * What `makeError` receives. `cause` never contains the endpoint URL.
  *
  * @since 0.1.0
@@ -441,10 +452,19 @@ const fromCode = { Unavailable, InvalidResponse, Lagging, Pruned, Rejected }
 
 // `bigint` codes for a `parseBody` that reads integers as `bigint`
 const ErrorReply = Schema.Struct({
-  error: Schema.Struct({ code: Schema.Union([Schema.Number, Schema.BigInt]), message: Schema.String })
+  error: Schema.Struct({
+    code: Schema.Union([Schema.Number, Schema.BigInt]),
+    message: Schema.String,
+    data: Schema.optional(Schema.Unknown)
+  })
 })
 
-class JsonRpcError extends Data.TaggedError("JsonRpcError")<{ readonly code: number; readonly message: string }> {}
+// `data` is the member of the same name of the JSON-RPC error object, where a node details a refusal
+class JsonRpcError extends Data.TaggedError("JsonRpcError")<{
+  readonly code: number
+  readonly message: string
+  readonly data?: unknown
+}> {}
 
 // not a `Cause.TimeoutError`, which `retryTransient` always retries: a timed-out attempt falls back at once
 class AttemptTimeout extends Data.TaggedError("AttemptTimeout")<{ readonly timeout: Duration.Duration }> {
@@ -501,7 +521,7 @@ export const make = Effect.fnUntraced(function*<Info, E extends ErrorShape, J = 
   const jsonRpcErrorOf = (json: J) =>
     Option.map(
       Schema.decodeUnknownOption(ErrorReply)(json),
-      ({ error }) => new JsonRpcError({ code: Number(error.code), message: error.message })
+      ({ error }) => new JsonRpcError({ code: Number(error.code), message: error.message, data: error.data })
     )
 
   const classify = (error: SendError): { readonly reason: Reason; readonly code?: number | undefined } => {

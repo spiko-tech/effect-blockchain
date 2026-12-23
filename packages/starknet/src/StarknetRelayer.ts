@@ -68,6 +68,7 @@ import * as Context from "effect/Context"
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Predicate from "effect/Predicate"
 import type * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import { hash as starknetHash } from "starknet"
@@ -141,9 +142,10 @@ export interface StarknetSignedTransaction {
 
 /**
  * The node refuses the nonce (`INVALID_TRANSACTION_NONCE`): it is already used, or too far ahead of the account's next
- * one. A node in front of the Starknet sequencer also answers this, where the spec has
- * {@link ReplacementUnderpriced}, when its mempool holds another transaction at this nonce that this one does not
- * replace.
+ * one. The Starknet sequencer takes a nonce up to 200 above the account's
+ * ([`validate_nonce`](https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_gateway/src/stateful_transaction_validator.rs#L264-L319)).
+ * A node also answers this code, where the spec has {@link ReplacementUnderpriced}, when its mempool holds another
+ * transaction at this nonce: `broadcast` tells the two apart when the node says so, see `ReplacementUnderpriced`.
  *
  * @since 0.2.0
  * @category reasons
@@ -160,7 +162,10 @@ export class InsufficientFunds extends Schema.TaggedError<InsufficientFunds>()("
 
 /**
  * The resource bounds are below what validating the transaction needs or below the current prices
- * (`INSUFFICIENT_RESOURCES_FOR_VALIDATE`), or the fee is below the node's minimum (`FEE_BELOW_MINIMUM`).
+ * (`INSUFFICIENT_RESOURCES_FOR_VALIDATE`), or the fee is below the node's minimum (`FEE_BELOW_MINIMUM`). It is also
+ * a price of L2 gas below the one of the block, which two nodes answer under another code: Juno gives the
+ * sequencer's `GAS_PRICE_TOO_LOW` the code 63 (`UNEXPECTED_ERROR`), and Madara 0.11.0-alpha.9 the code 55
+ * (`VALIDATION_FAILURE`). Both are told by the text of the error's `data`.
  *
  * @since 0.2.0
  * @category reasons
@@ -181,9 +186,12 @@ export class ValidationFailure extends Schema.TaggedError<ValidationFailure>()("
  * `tip` and the `maxPricePerUnit` of `l2Gas` are at least 10% above its own, each rounded up: a `tip` of 0 needs no
  * raise, and the other resource bounds do not count
  * ([`should_replace_tx`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_mempool/src/mempool.rs#L808-L837),
- * Starknet 0.14.4). That sequencer reports a refused replacement as {@link InvalidNonce}
+ * Starknet 0.14.4). That sequencer reports a refused replacement under the code of {@link InvalidNonce}, with its
+ * `DuplicateNonce` error as text
  * ([`mempool_client_err_to_deprecated_gw_err`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_gateway/src/errors.rs#L241-L243)),
- * and so does starknet-devnet 0.7.1, which has no mempool and refuses every second transaction at a nonce.
+ * which Juno answers as the error's `data`: `broadcast` reads it, and the like of Madara 0.11.0-alpha.9, as this
+ * reason. A node that gives no such text answers `InvalidNonce`. starknet-devnet has no mempool: a second
+ * transaction at a nonce meets a used nonce there.
  *
  * @since 0.2.0
  * @category reasons
@@ -227,7 +235,8 @@ export class StarknetBroadcastError extends Schema.TaggedError<StarknetBroadcast
 }) {}
 
 /**
- * The estimate ran the transaction and it failed (`TRANSACTION_EXECUTION_ERROR`): `error` is the node's message.
+ * The estimate ran the transaction and it failed (`TRANSACTION_EXECUTION_ERROR`): `error` is the revert reason, the
+ * innermost message of the `execution_error` of the error's `data`, or the node's message when it gives none.
  *
  * @since 0.3.0
  * @category reasons
@@ -362,8 +371,10 @@ export class StarknetRelayer extends Context.Service<StarknetRelayer, {
   ) => Effect.Effect<StarknetTransactionStatus, StarknetRpc.StarknetRpcError>
 }>()("@effect-blockchain/starknet/StarknetRelayer") {}
 
-// `__validate__` and `__validate_deploy__` of an OpenZeppelin account, one Stark curve signature check, use 130,240 L2
-// gas: the estimate is made with `SKIP_VALIDATE` and leaves them out
+// The estimate is made with `SKIP_VALIDATE` and leaves out `__validate__` and `__validate_deploy__`. With one Stark
+// curve signature, they use 130,240 L2 gas on an OpenZeppelin account and 170,240 on an Argent 0.4.0 account
+// (starknet-devnet 0.12.0), about 290,000 to 310,000 on an Argent 0.5.0 account and 390,000 to 430,000 on a Braavos
+// 1.2.0 account (traces of Starknet Sepolia, December 2026). The margin of the fee strategy covers what is above
 const VALIDATION_L2_GAS = BigInt(300_000)
 
 const feesWith = (multiplier: number) => {
@@ -385,7 +396,8 @@ const feesWith = (multiplier: number) => {
 /**
  * The library's fee strategy: each resource is bounded by 1.5 times its estimated amount at 1.5 times its estimated
  * price, which keeps the transaction includable while prices rise, with no tip. The L2 gas amount first gains 300,000
- * for the account's validation, which the estimate leaves out: over twice what a single signature check uses.
+ * for the account's validation, which the estimate leaves out: over twice what the signature check of an
+ * OpenZeppelin account uses.
  *
  * @since 0.3.0
  * @category fees
@@ -438,13 +450,51 @@ const refusals: ReadonlyMap<number | undefined, () => StarknetBroadcastReason> =
 const codesOf = (error: StarknetRpc.StarknetRpcError): ReadonlyArray<number | undefined> =>
   JsonRpc.errorsOf(error).map((each) => each instanceof StarknetRpc.StarknetRpcError ? each.code : undefined)
 
+// A refusal that a node answers under the code of another one, told by the text of the `data` of its error.
+// The mempool holds a transaction at the nonce: `MempoolError(DuplicateNonce { .. })` of the sequencer through Juno
+// (code 52), and "A transaction with this nonce already exists in the transaction pool" of Madara 0.11.0-alpha.9
+const HELD_NONCE = /DuplicateNonce|nonce already exists in the transaction pool/
+// The price of L2 gas is below the one of the block: "Transaction L2 gas price 1 is below the required threshold 2."
+// of the sequencer through Juno (code 63,
+// https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_gateway/src/stateful_transaction_validator.rs#L377-L409),
+// and "Resource bounds were not satisfied: Max L2Gas price (1) is lower than the actual gas price: 2." of Madara
+// 0.11.0-alpha.9 (code 55)
+const PRICE_TOO_LOW = /gas price \d+ is below the required threshold|price \(\d+\) is lower than the actual gas price/
+
+// the `data` of the JSON-RPC errors of each endpoint that is text
+const detailsOf = (error: StarknetRpc.StarknetRpcError): ReadonlyArray<string> =>
+  JsonRpc.errorDataOf(error).filter(Predicate.isString)
+
+const refusalOf = (cause: StarknetRpc.StarknetRpcError): StarknetBroadcastReason | undefined => {
+  const codes = codesOf(cause)
+  const details = detailsOf(cause)
+  if (details.some((detail) => PRICE_TOO_LOW.test(detail))) return new InsufficientResources()
+  if (codes.includes(INVALID_TRANSACTION_NONCE) && details.some((detail) => HELD_NONCE.test(detail))) {
+    return new ReplacementUnderpriced()
+  }
+  return refusals.get(codes.find((code) => refusals.has(code)))?.()
+}
+
+// `CONTRACT_EXECUTION_ERROR` of the Starknet JSON-RPC spec v0.10: a message, or a call frame that holds the error of
+// the call it made. The innermost message is the revert reason
+const innermostError = (error: unknown): string | undefined =>
+  Predicate.isString(error)
+    ? error
+    : Predicate.isObject(error) && "error" in error
+    ? innermostError(error.error)
+    : undefined
+
 // `TRANSACTION_EXECUTION_ERROR` of `starknet_estimateFee`, from any endpoint tried
 const toSimulationError = (cause: StarknetRpc.StarknetRpcError) => {
   const refusal = JsonRpc.errorsOf(cause).find((each) =>
     each instanceof StarknetRpc.StarknetRpcError && each.code === 41
   )
   if (refusal === undefined) return cause
-  const error = refusal.cause instanceof Error ? refusal.cause.message : refusal.message
+  const reason = JsonRpc.errorDataOf(refusal).flatMap((data) => {
+    const error = innermostError(Predicate.isObject(data) && "execution_error" in data ? data.execution_error : data)
+    return error === undefined ? [] : [error]
+  })[0]
+  const error = reason ?? (refusal.cause instanceof Error ? refusal.cause.message : refusal.message)
   return new StarknetSimulationError({ reason: new SimulationFailed({ error }), cause })
 }
 
@@ -593,7 +643,7 @@ export const layer = (options: {
             const hash = yield* computed
             if ((yield* rpc.getTransactionStatus({ transactionHash: hash })) !== null) return hash
           }
-          const reason = refusals.get(codes.find((code) => refusals.has(code)))?.()
+          const reason = refusalOf(cause)
           return yield* reason === undefined ? cause : new StarknetBroadcastError({ reason, cause })
         }
       )

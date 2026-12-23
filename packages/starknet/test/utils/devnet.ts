@@ -1,4 +1,4 @@
-// What the tests against a local devnet share: they run with `starknet-devnet --seed 0`, then
+// What the tests against a local devnet share: they run with starknet-devnet 0.12.0 started with `--seed 0`, then
 // `STARKNET_DEVNET_RPC_URL=http://127.0.0.1:5050 pnpm vitest run`, and are skipped otherwise.
 import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import { STRK_TOKEN_ADDRESS } from "@effect-blockchain/starknet/StarknetNetwork"
