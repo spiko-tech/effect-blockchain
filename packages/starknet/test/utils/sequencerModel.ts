@@ -98,9 +98,11 @@ export interface Options {
   readonly clock?: (() => number) | undefined
   // the accounts refuse an `INVOKE` that runs no call
   readonly refusesNoCall?: boolean | undefined
+  // a price under the one of the block is refused as Madara 0.11.0-alpha.9 words it, under the code 55
+  readonly madaraWording?: boolean | undefined
 }
 
-export const make = ({ clock = Date.now, refusesNoCall = false }: Options = {}): Model => {
+export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = false }: Options = {}): Model => {
   let head = BigInt(0)
   let l2GasPrice = L2_GAS_PRICE
   // the next nonce of each account, after the last block
@@ -148,6 +150,15 @@ export const make = ({ clock = Date.now, refusesNoCall = false }: Options = {}):
     }
     // `validate_tx_l2_gas_price_within_threshold`: the gateway code `GAS_PRICE_TOO_LOW`, which Juno does not know
     if (incoming.l2GasPrice < l2GasPrice) {
+      if (madaraWording) {
+        return {
+          error: {
+            ...VALIDATION_FAILURE,
+            data: `Resource bounds were not satisfied: Max L2Gas price (${incoming.l2GasPrice}) is lower than the ` +
+              `actual gas price: ${l2GasPrice}.`
+          }
+        }
+      }
       return {
         error: {
           ...UNEXPECTED,

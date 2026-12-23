@@ -30,8 +30,8 @@ const feesOf = (price: bigint, tip: bigint): StarknetRelayer.StarknetFees => ({
 })
 
 // a new model, the relayer over it, and the submission of one account
-const setup = Effect.gen(function*() {
-  const model = yield* SequencerModel.start()
+const setupWith = Effect.fnUntraced(function*(options?: SequencerModel.Options) {
+  const model = yield* SequencerModel.start(options)
   const chain = yield* Layer.build(
     StarknetRelayer.layer({ confirmations: 0 }).pipe(
       Layer.provideMerge(
@@ -60,6 +60,8 @@ const setup = Effect.gen(function*() {
     Effect.map(relayer.fetchTransactionStatus({ hash }), (status) => status._tag)
   return { model, chain, submission, relayer, sign, answer, statusOf }
 })
+
+const setup = setupWith()
 
 const PRICE = SequencerModel.L2_GAS_PRICE
 
@@ -154,6 +156,36 @@ describe("StarknetSubmission on the sequencer model", () => {
       expect(refusal.reason._tag).toBe("InsufficientResources")
       expect((refusal.cause as StarknetRpc.StarknetRpcError).code).toBe(63)
       expect(StarknetSubmission.isFinal(refusal, "broadcast")).toBe(false)
+    }).pipe(Effect.scoped))
+
+  // Madara 0.11.0-alpha.9 gives both refusals the code 55: only the text of `data` tells the price, which a later
+  // broadcast can meet, from the validation of the account, which is final
+  it.live("a price under the one of the block, answered as a validation failure, is an InsufficientResources", () =>
+    Effect.gen(function*() {
+      const { chain, model, relayer, sign, submission } = yield* setupWith({ madaraWording: true, refusesNoCall: true })
+      yield* model.setL2GasPrice(PRICE * BigInt(2))
+      const error = yield* Effect.flip(relayer.broadcast(yield* sign(BigInt(0), feesOf(PRICE, BigInt(0)))))
+      expect(error).toBeInstanceOf(StarknetRelayer.StarknetBroadcastError)
+      const refusal = error as StarknetRelayer.StarknetBroadcastError
+      expect(refusal.reason._tag).toBe("InsufficientResources")
+      const cause = refusal.cause as StarknetRpc.StarknetRpcError
+      expect(cause.code).toBe(55)
+      expect(JsonRpc.errorDataOf(cause)).toStrictEqual([
+        `Resource bounds were not satisfied: Max L2Gas price (${PRICE}) is lower than the actual gas price: ${
+          PRICE * BigInt(2)
+        }.`
+      ])
+      expect(StarknetSubmission.isFinal(refusal, "broadcast")).toBe(false)
+      // the account refuses an `INVOKE` without a call under the same code: that one stays final
+      const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
+      const prepared = { ...feesOf(PRICE * BigInt(2), BigInt(0)), overallFee: BigInt(0) }
+      const filler = yield* Effect.provide(
+        submission.fill({ intent, prepared, sequence: BigInt(0), attempts: [], policy }),
+        chain
+      )
+      const refused = yield* Effect.flip(Effect.provide(submission.broadcast(filler), chain))
+      expect(refused).toMatchObject({ _tag: "StarknetBroadcastError", reason: { _tag: "ValidationFailure" } })
+      expect(StarknetSubmission.isFinal(refused, "broadcast")).toBe(true)
     }).pipe(Effect.scoped))
 
   it.live("the mempool forgets a transaction after its time to live, and takes it again", () =>
