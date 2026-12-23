@@ -274,26 +274,45 @@ const confirmsThroughALoadBalancedProvider = (first: "Live" | "Stale") =>
     })
   )
 
-const leavesNoGapWhenAReadFails = (role: "Sequence" | "Prepare") =>
-  Story.story(
-    `leaves no sequence unused when the provider fails the ${
-      role === "Sequence" ? "read of the sequence during the allocation" : "reads of prepare"
-    } for longer than the retries of one call`,
-    { requires: role === "Sequence" ? ["ProviderFaults", "Sequences"] : ["ProviderFaults", "PrepareReads"] },
-    Effect.gen(function*() {
-      const steps = yield* Story.make()
-      const { given, then, when } = steps
-      yield* given.aProviderThatAnswers(503, role, "ForOneCall")
-      yield* when.aTransactionIsSubmitted("payment-1")
-      yield* then.itIsSentToTheNode("payment-1")
-      yield* itLandsOnce(steps, "payment-1")
-      yield* then.theHooksWereToldBesideInclusions("payment-1", sent)
-      yield* when.aTransactionIsSubmitted("payment-2")
-      yield* then.itIsSentToTheNode("payment-2")
-      yield* itLandsOnce(steps, "payment-2")
-      if (steps.world.capabilities.has("Sequences")) yield* then.theyUseConsecutiveSequences("payment-1", "payment-2")
-    })
-  )
+// Two payments, the first through the failure: one transaction each, at consecutive sequences
+const leavesNoGap = (steps: Story.Steps) =>
+  Effect.gen(function*() {
+    const { then, when } = steps
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.itIsSentToTheNode("payment-1")
+    yield* itLandsOnce(steps, "payment-1")
+    yield* then.theHooksWereToldBesideInclusions("payment-1", sent)
+    yield* when.aTransactionIsSubmitted("payment-2")
+    yield* then.itIsSentToTheNode("payment-2")
+    yield* itLandsOnce(steps, "payment-2")
+    if (steps.world.capabilities.has("Sequences")) yield* then.theyUseConsecutiveSequences("payment-1", "payment-2")
+  })
+
+export const leavesNoGapWhenTheSequenceReadFails = Story.story(
+  "leaves no sequence unused when the provider fails the read of the sequence, from the allocation on, for longer than" +
+    " the retries of one call",
+  { requires: ["ProviderFaults", "Sequences"] },
+  Effect.gen(function*() {
+    const steps = yield* Story.make()
+    yield* steps.given.aProviderThatFailsTheReadsOfTheSequenceFromTheNextAllocation(503)
+    yield* leavesNoGap(steps)
+    // the step that read the sequence met every failure, at each endpoint, and its next try got through
+    const { endpoints, requestsPerCall } = steps.extension.session.provider
+    yield* steps.then.theProviderFailed("Sequence", endpoints * requestsPerCall)
+  })
+)
+
+export const leavesNoGapWhenPrepareFails = Story.story(
+  "leaves no sequence unused when the provider fails the reads of prepare for longer than the retries of one call",
+  { requires: ["ProviderFaults", "PrepareReads"] },
+  Effect.gen(function*() {
+    const steps = yield* Story.make()
+    yield* steps.given.aProviderThatAnswers(503, "Prepare", "ForOneCall")
+    yield* leavesNoGap(steps)
+    const { endpoints, requestsPerCall } = steps.extension.session.provider
+    yield* steps.then.theProviderFailed("Prepare", endpoints * requestsPerCall)
+  })
+)
 
 // the stories that tell another one again with one value changed: a world whose transactions take seconds to be
 // final leaves them out, with `withoutTwins`
@@ -313,8 +332,8 @@ export const stories: ReadonlyArray<Story.Story> = [
   provesNothingFromALaggingTransactionRead,
   confirmsThroughALoadBalancedProvider("Live"),
   tellsNoReorganisationALaggingNodeSuggests,
-  leavesNoGapWhenAReadFails("Sequence"),
-  leavesNoGapWhenAReadFails("Prepare"),
+  leavesNoGapWhenTheSequenceReadFails,
+  leavesNoGapWhenPrepareFails,
   ...twins
 ]
 

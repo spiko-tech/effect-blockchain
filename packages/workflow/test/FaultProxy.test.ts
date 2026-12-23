@@ -8,6 +8,7 @@ const makeNode = async () => {
   const state = {
     head: 10,
     count: 3,
+    early: 3,
     mined: new Set<string>(),
     requests: [] as Array<string>,
     bodies: [] as Array<string>
@@ -23,7 +24,7 @@ const makeNode = async () => {
       case "countAt":
         return entry.params[0] > state.head
           ? { jsonrpc: "2.0", id: entry.id, error: { code: -32000, message: "header not found" } }
-          : reply(entry.params[0] >= 11 ? 4 : 3)
+          : reply(entry.params[0] >= 11 ? 4 : state.early)
       case "known":
         return reply(state.mined.has(entry.params[0]) ? { block: state.head } : null)
       case "stamped":
@@ -189,10 +190,19 @@ describe("FaultProxy", () => {
     "answers nothing and keeps the socket open until the client gives up or the proxy is reset",
     scene(async ({ call, node, proxy, send }) => {
       proxy.script({ method: "send", fault: { _tag: "Drop", how: "Hang" } })
-      await expect(send(entry("send"), AbortSignal.timeout(100))).rejects.toThrow()
+      const held = async (requests: number) => {
+        while (proxy.received().length < requests) await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      // the client gives up on a request the proxy holds: one it has not received yet would prove nothing
+      const client = new AbortController()
+      const abandoned = send(entry("send"), client.signal).then(() => "answered", () => "abandoned")
+      await held(1)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      client.abort()
+      expect(await abandoned).toBe("abandoned")
       const pending = send(entry("send")).then(() => "answered", () => "closed")
       // the reset closes the socket of a request the proxy holds: one it has not received yet would be answered
-      while (proxy.received().length < 2) await new Promise((resolve) => setTimeout(resolve, 5))
+      await held(2)
       proxy.reset()
       expect(await pending).toBe("closed")
       expect(node.state.requests).toStrictEqual([])
@@ -240,6 +250,10 @@ describe("FaultProxy", () => {
     "answers as a node that stopped following the chain, then as the node again",
     scene(async ({ call, node, proxy }) => {
       expect((await call("count")).result).toBe(3)
+      // the node answers a read of the state, which then changes before the freeze: the read is asked again at the head
+      // that freezes, and not answered from before
+      expect((await call("countAt", [10])).result).toBe(3)
+      node.state.early = 7
       await proxy.show("Stale")
       node.mine("0xa")
       expect((await call("head")).result).toBe(10)
@@ -250,7 +264,7 @@ describe("FaultProxy", () => {
       expect((await call("count")).result).toBe(3)
       // asked at the frozen head, and refused past it
       expect((await call("countAt", [12])).error).toStrictEqual({ code: 24, message: "no block" })
-      expect((await call("countAt", [10])).result).toBe(3)
+      expect((await call("countAt", [10])).result).toBe(7)
       // never seen by the stale node
       expect((await call("known", ["0xa"])).result).toBe(null)
       // the answer of the node, with the frozen head
@@ -258,6 +272,7 @@ describe("FaultProxy", () => {
       // a method the stale view does not name goes to the node
       expect((await call("send")).result).toBe("send done")
       expect(proxy.received().map(({ view }) => view)).toStrictEqual([
+        "Live",
         "Live",
         "Stale",
         "Stale",

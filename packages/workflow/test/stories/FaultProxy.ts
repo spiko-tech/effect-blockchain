@@ -370,7 +370,14 @@ export const start = async (options: {
     script: (rule) => void rules.push({ rule, seen: 0 }),
     show: async (shown, first = "Live", methods) => {
       if (view === "Live" && shown !== "Live") {
-        const answers = new Map(latest)
+        // A read of the state the node answered before now may be older than the head that freezes: an `atHead` method
+        // is asked again at that head
+        const answers = new Map(
+          [...latest].filter(([key]) => {
+            const how = stale[key.slice(0, key.indexOf(" "))]
+            return !(typeof how === "object" && "atHead" in how)
+          })
+        )
         for (const { method, params } of options.freeze ?? []) {
           const reply = await forward(
             upstream.pathname + upstream.search,

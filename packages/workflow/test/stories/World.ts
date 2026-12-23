@@ -268,6 +268,9 @@ export interface Session {
     options?: { readonly holdBeforeBroadcast?: boolean | undefined; readonly intent?: Intent | undefined }
   ) => Effect.Effect<void>
   readonly release: (key: string) => Effect.Effect<void>
+  // Runs the effect once, when the sequencer is next asked for a sequence and before it reads the chain: `prepare` is
+  // over by then, so a fault it starts meets the reads of the allocation and of the steps after it
+  readonly beforeNextAllocation: (effect: Effect.Effect<void>) => Effect.Effect<void>
   // Sends the `cancel` signal, and returns once the execution took it into account or ended: what the chain does next
   // meets a cancelled execution. It returns at once for an execution that is not started or that is held, which reads
   // the signal later

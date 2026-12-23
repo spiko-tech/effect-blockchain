@@ -237,6 +237,20 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           )
         )
       ),
+    // The fault starts when the sequencer is asked for the sequence of the next execution. A read of the sequence that
+    // `prepare` makes, as the one of a fee estimate, is answered before it
+    aProviderThatFailsTheReadsOfTheSequenceFromTheNextAllocation: (status: number) =>
+      step(
+        "given",
+        `a provider that answers HTTP ${status} to the reads of the sequence of one call, retries included, once the` +
+          " sequencer is asked for the next sequence",
+        Effect.andThen(
+          need("ProviderFaults"),
+          session.beforeNextAllocation(Effect.suspend(() =>
+            session.provider.fail("Sequence", { _tag: "Status", status }, { times: session.provider.requestsPerCall })
+          ))
+        )
+      ),
     // a JSON-RPC error object as a provider words it, in a reply of the HTTP status it uses
     aProviderThatAnswersAnError: (
       role: World.ProviderRole,
@@ -867,6 +881,15 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           const received = session.provider.received(role, expected.endpoint)
           expect({ requests: received.length, forwarded: received.filter(({ forwarded }) => forwarded).length })
             .toStrictEqual({ requests: expected.requests, forwarded: expected.forwarded })
+        })
+      ),
+    theProviderFailed: (role: World.ProviderRole, requests: number) =>
+      step(
+        "then",
+        `the provider failed ${requests} of ${role}`,
+        Effect.gen(function*() {
+          yield* need("ProviderFaults")
+          expect(session.provider.received(role).filter(({ fault }) => fault !== undefined)).toHaveLength(requests)
         })
       ),
     // The first broadcast the provider received reached the node, its answer did not reach the workflow, and the

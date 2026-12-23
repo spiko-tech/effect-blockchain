@@ -55,6 +55,7 @@ type Shared = Pick<
   World.Session,
   | "start"
   | "release"
+  | "beforeNextAllocation"
   | "cancel"
   | "bump"
   | "outcome"
@@ -118,6 +119,8 @@ export const make = Effect.fnUntraced(function*<
     { readonly reached: Deferred.Deferred<void>; readonly released: Deferred.Deferred<void> }
   >()
   const intents = new Map<string, World.Intent>()
+  // what `beforeNextAllocation` was given, run once when the sequencer is next asked for a sequence
+  const beforeAllocation: Array<Effect.Effect<void>> = []
   // the attempt numbers of each key whose broadcasts are kept from the node, and the attempts kept so far
   const withheld = new Map<string, Set<number>>()
   const kept = new Map<string, Map<string, A>>()
@@ -191,11 +194,15 @@ export const make = Effect.fnUntraced(function*<
       Sequencer.Sequencer.of({
         ...inner,
         allocate: (allocation) =>
-          Effect.tap(inner.allocate(allocation), (sequence) =>
-            Effect.sync(() => {
-              if (sequence === undefined) return
-              allocations.push({ _tag: "Allocated", executionId: allocation.key, order: recorded++ })
-            })),
+          Effect.suspend(() => Effect.all(beforeAllocation.splice(0), { discard: true })).pipe(
+            Effect.andThen(inner.allocate(allocation)),
+            Effect.tap((sequence) =>
+              Effect.sync(() => {
+                if (sequence === undefined) return
+                allocations.push({ _tag: "Allocated", executionId: allocation.key, order: recorded++ })
+              })
+            )
+          ),
         release: (allocation) =>
           Effect.suspend(() => {
             allocations.push({ _tag: "Released", executionId: allocation.key, order: recorded++ })
@@ -310,6 +317,7 @@ export const make = Effect.fnUntraced(function*<
           yield* until(`the Signed hook of ${key}`, Effect.map(Deferred.isDone(hold.reached), (done) => done))
         }
       }),
+    beforeNextAllocation: (effect) => Effect.sync(() => void beforeAllocation.push(effect)),
     release: (key) =>
       Effect.suspend(() => {
         const hold = holds.get(key)
