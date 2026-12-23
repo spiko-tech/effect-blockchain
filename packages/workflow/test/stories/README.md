@@ -222,6 +222,7 @@ alone. It is written with the shared steps. `Story.make` also answers `extension
 the session of that chain has, as the fees of an attempt: `session`, the `step` and `need` of the core, and `observe`,
 which tells the end check that a step named an attempt. The world of the chain gives its own session back from the
 shared one, as `sessionOf` of `packages/evm/test/utils/worlds.ts`. The rules above hold for these steps too.
+A chain with many steps of its own gives them a vocabulary, as `packages/stellar/test/stories/StellarStory.ts`.
 
 ### Adding a capability
 

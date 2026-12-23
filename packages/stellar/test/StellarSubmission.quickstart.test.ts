@@ -132,8 +132,9 @@ const withoutFirstBroadcast = (instead: (attempt: StellarSubmission.StellarSubmi
   }
 }
 
-// Each scenario has its own accounts, engine and sequencer. They run one at a time, after the relayer's tests: the
-// fee bumps raise the recent fees of the node, and friendbot serves two requests at a time
+// Each scenario has its own accounts, engine and sequencer. They run one at a time: friendbot serves two requests at
+// a time. The replacement of a transaction a validator queues, and the fee cap, are stories of
+// `StellarSubmission.stories.test.ts`
 describe.skipIf(url === "")("StellarSubmission on quickstart", { concurrent: false, timeout: 90_000 }, () => {
   it.live("confirms a payment, and ends with Failed for a classic operation that fails in its ledger", () =>
     Effect.gen(function*() {
@@ -336,66 +337,6 @@ describe.skipIf(url === "")("StellarSubmission on quickstart", { concurrent: fal
           })
         }
         expect(yield* relayer.fetchSequence({ address: signer.address })).toMatchObject({ sequence: first?.sequence })
-      }).pipe(Effect.provide(h.layer))
-    }))
-
-  it.live("replaces a transaction a validator still queues, on a bump signal", () =>
-    Effect.gen(function*() {
-      const [signer, to] = yield* Effect.all([funded, funded], { concurrency: 2 })
-      const h = yield* workflowOver({ signer, fee: BigInt(100) })
-      yield* Effect.gen(function*() {
-        // A ledger closes every second: the fee bump must reach the validator before the next one takes the
-        // transaction. When it does not, the transaction is confirmed alone and the next execution tries again
-        const replaced = yield* Effect.gen(function*() {
-          for (let run = 1; run <= 10; run++) {
-            const key = `payment-${run}`
-            // stored before the execution starts: it replaces attempt 1 as soon as it is broadcast
-            yield* TransactionWorkflow.bump(h.transactions, { key, attempt: 1 })
-            const outcome = yield* h.execute(key, payment(to.address, "1"))
-            expect(outcome._tag).toBe("Confirmed")
-            if (h.tags(key).includes("Replaced")) return { key, outcome }
-          }
-          return undefined
-        })
-        if (replaced?.outcome._tag !== "Confirmed") return expect(replaced).toBeDefined()
-        const { key, outcome } = replaced
-        const [first, bump] = outcome.attempts
-        // the validator took the fee bump while it held the transaction, and the ledger holds the fee bump
-        expect(h.tags(key)).toStrictEqual(["Prepared", "Signed", "Broadcast", "Signed", "Replaced", "Confirmed"])
-        expect(outcome.hash).toBe(bump?.hash)
-        expect(bump).toMatchObject({ inner: first?.hash, fee: BigInt(2_000) })
-        expect(yield* (yield* StellarRpc.StellarRpc).getTransaction({ hash: outcome.hash })).toMatchObject({
-          status: "SUCCESS",
-          feeBump: true
-        })
-      }).pipe(Effect.provide(h.layer))
-    }))
-
-  it.live("stops replacing at the fee cap, then signs again once the attempt expired", () =>
-    Effect.gen(function*() {
-      const [signer, to] = yield* Effect.all([funded, funded], { concurrency: 2 })
-      const h = yield* workflowOver({
-        signer,
-        fee: BigInt(100),
-        validity: 5,
-        // the fee bump of a payment that offers 100 stroops costs 2 000
-        policy: { replaceAfter: "1 second", feeCap: BigInt(1_999) },
-        submission: withoutFirstBroadcast()
-      })
-      yield* Effect.gen(function*() {
-        const outcome = yield* h.execute("payment-1", payment(to.address, "1"))
-        expect(outcome).toMatchObject({ _tag: "Confirmed", attempts: [{ fee: BigInt(100) }, { fee: BigInt(100) }] })
-        expect(h.tags("payment-1")).toStrictEqual([
-          "Prepared",
-          "Signed",
-          "Broadcast",
-          "Stuck",
-          "Expired",
-          "Signed",
-          "Broadcast",
-          "Confirmed"
-        ])
-        expect(h.events.find((event) => event._tag === "Stuck")).toMatchObject({ reason: "FeeCapReached" })
       }).pipe(Effect.provide(h.layer))
     }))
 

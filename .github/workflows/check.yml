@@ -167,18 +167,21 @@ jobs:
         uses: ./.github/actions/setup
       - name: Start quickstart
         run: |
-          docker run -d -p 8000:8000 stellar/quickstart@sha256:a61ce821add98adb4f3e3d6e757b2615dd169a2b39c7e30cd47cfa95074f97d9 --local --enable rpc # stellar/quickstart:v693-b1627.1-latest
+          # 11626 is the admin port of the validator: the tests lower the ledger limit through it to hold a transaction
+          docker run -d -p 8000:8000 -p 11626:11626 stellar/quickstart@sha256:a61ce821add98adb4f3e3d6e757b2615dd169a2b39c7e30cd47cfa95074f97d9 --local --enable rpc # stellar/quickstart:v693-b1627.1-latest
           health='{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
           timeout 180 bash -c "until curl -sf -H 'content-type: application/json' -d '$health' http://127.0.0.1:8000/rpc | grep -q healthy; do sleep 2; done"
           # friendbot starts after the RPC: fund an account nobody holds the key of
           timeout 60 bash -c 'until curl -sf "http://127.0.0.1:8000/friendbot?addr=GD7777777777777777777777777777777777777777777777777773DB"; do sleep 2; done'
       - name: Test
-        # the submission scenarios run after the relayer's tests: their fee bumps raise the recent fees of the node
+        # one file at a time: each of them changes the ledger limit of the one validator
         run: |
           pnpm vitest run packages/stellar/test/StellarRelayer.quickstart.test.ts
           pnpm vitest run packages/stellar/test/StellarSubmission.quickstart.test.ts
+          pnpm vitest run packages/stellar/test/StellarSubmission.stories.test.ts
         env:
           QUICKSTART_RPC_URL: http://127.0.0.1:8000/rpc
+          QUICKSTART_ADMIN_URL: http://127.0.0.1:11626
 
   solana-test-validator:
     name: Solana test validator
