@@ -280,7 +280,9 @@ const signal = (
  * `Counter` lane are allocated. A `prepare`, a `sequence` or a `sign` that keeps failing stops before its next retry,
  * and a wait for a `Lease` lane stops at once. After a broadcast, the attempts can still land: the execution stops replacing them,
  * sends the `fill` transaction when the lane is a `Counter` and the chain has `fill`, keeps observing, and ends with
- * `Cancelled` or with the outcome of the attempt that landed first.
+ * `Cancelled` or with the outcome of the attempt that landed first. On a `Counter` lane where no `fill` transaction
+ * can be signed, the last attempt is still sent again after `rebroadcastAfter` of `NotFound`: only an attempt can use
+ * the sequence, which holds the later ones back.
  *
  * @since 0.1.0
  * @category signals
@@ -767,9 +769,12 @@ export const make = <
       while (true) {
         const all = filler === undefined ? attempts : [...attempts, filler]
         if (!Arr.isReadonlyArrayNonEmpty(all)) return yield* Effect.die("TransactionWorkflow: nothing to observe")
-        // a cancelled submission sends its filler again, and no longer its attempts
+        // A cancelled submission sends its filler again, and no longer its attempts. On a `Counter` lane that has no
+        // filler and will have none, only an attempt can use the sequence, which holds every later one back: the last
+        // attempt is still sent again
+        const unfillable = lane._tag === "Counter" && filler === undefined && (fill === undefined || fillClosed)
         const resend = filler ??
-          (ending === undefined
+          (ending === undefined || unfillable
             ? Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt !== withheld))
             : undefined)
         const failedAt = resend === undefined ? undefined : failedSends.get(resend)?.at

@@ -18,6 +18,26 @@ jobs:
     name: Check
     uses: ./.github/workflows/check.yml
 
+  # Sequences of chain events that no story tells, on the simulated chain: a larger budget than the one of a pull
+  # request, with a seed of the night. The seed is printed, and `packages/workflow/test/stories/README.md` tells how
+  # to replay a sequence that breaks an invariant
+  exploration:
+    name: Exploration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+      - name: Explore
+        run: |
+          seed=$(( (RANDOM << 15) | RANDOM ))
+          echo "::notice title=Exploration::STORY_EXPLORE_SEED=$seed STORY_EXPLORE_RUNS=$STORY_EXPLORE_RUNS"
+          STORY_EXPLORE_SEED=$seed pnpm vitest run packages/workflow/test/TransactionWorkflow.exploration.test.ts --reporter=verbose
+        env:
+          # about 15 milliseconds per sequence on each of the three lanes
+          STORY_EXPLORE_RUNS: "20000"
+
   nitro:
     name: Nitro
     runs-on: ubuntu-latest

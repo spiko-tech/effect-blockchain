@@ -133,11 +133,31 @@ export const reportsTheAttemptThatLandsAfterACancel = lanesWithoutFill.map(({ la
   )
 )
 
+// found by the exploration: without a filler, only an attempt can use the sequence, which holds the later ones back
+export const sendsTheAttemptAgainWhenTheFeeCapLeavesNoFiller = Story.story(
+  "sends its attempt again after a cancel when the fee cap leaves no filler: the attempt lands and uses the sequence",
+  { requires: ["CounterLane", "FillSequence", "WithholdBroadcast"] },
+  Effect.gen(function*() {
+    // a filler pays more than the attempt it replaces, which this cap does not allow
+    const { given, then, when } = yield* Story.make({ policy: { feeCapPercent: 100, rebroadcastAfter: "400 millis" } })
+    yield* given.theNextBroadcastsAreLostOnTheirWay(1)
+    yield* when.aTransactionIsSubmitted("payment-1")
+    yield* then.itIsSentToTheNode("payment-1")
+    yield* when.theExecutionIsCancelled("payment-1")
+    yield* then.itIsSentAgainAfterRebroadcastAfter("payment-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.noFillerWasSigned("payment-1")
+    yield* then.theHooksWereToldBesideInclusions("payment-1", ["Prepared", "Signed", "Broadcast", "Confirmed"])
+  })
+)
+
 export const stories: ReadonlyArray<Story.Story> = [
   cancelsBeforeTheBroadcast,
   cancelsWhilePending,
   fillsTheGapOfACancelledExecution,
   resendsAFillerWhoseBroadcastFailed,
+  sendsTheAttemptAgainWhenTheFeeCapLeavesNoFiller,
   ...cancelsBeforeTheBroadcastWithoutFill,
   ...cancelsAnAttemptThatThenExpires,
   ...reportsTheAttemptThatLandsAfterACancel
