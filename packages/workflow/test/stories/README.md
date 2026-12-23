@@ -387,3 +387,133 @@ sequencer are out of its reach. The runner it stops loses one execution in the m
 the memory engine can model it. A reorganisation is no deeper than the last confirmed block and forgets the
 transactions of the executions only, and a final refusal is answered only for a transaction the node never received:
 these are the premises of the promises, not faults the workflow survives.
+
+## Process kills
+
+The stories of `crash/` run the workflow in a runner that is a process of its own, kill it with SIGKILL and start
+another one on the same storage. They tell what a deployment gets back after a crash: the execution ends, the chain
+holds one transaction of the business key, and the hooks got one final event.
+
+```sh
+# a PostgreSQL server and a node: a world whose variables are not set is skipped
+docker run --detach --publish 5432:5432 --env POSTGRES_PASSWORD=postgres postgres:17-alpine -c max_connections=300
+export WORKFLOW_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
+ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.crash.stories.test.ts
+# with the kills after each record, as the night runs them
+STORY_CRASH_ALL=1 GETH_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.crash.stories.test.ts
+# the Lease lane, on the local Stellar network of `packages/stellar/test/utils/quickstart.ts`
+QUICKSTART_RPC_URL=http://127.0.0.1:8000/rpc pnpm vitest run packages/stellar/test/StellarSubmission.crash.stories.test.ts
+# what the runners print
+WORKFLOW_RUNNER_LOGS=1 ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.crash.stories.test.ts -t "broadcast/1 ran"
+```
+
+### The runner and its storage
+
+A runner is `node <entry script of the chain>`, as `packages/evm/test/utils/crashRunner.ts`: `crash/RunnerProcess.ts` wires
+the workflows of the accounts over the real `Submission` of the chain with `ClusterWorkflowEngine` on
+`NodeClusterSocket` with SQL storage, `Sequencer.layerSql` and `TransactionHooks.layerTransactional`, all on one
+PostgreSQL database. It is the wiring of the package README for a deployment, and the one
+`TransactionWorkflow.runners.test.ts` already kills: the memory engine keeps nothing across a process, and
+`Sequencer.layerSql` runs on PostgreSQL only. Each story has its own database.
+
+The test process is a client of the cluster (`clientOnly`): it stores the request of a business key, a `cancel` or a
+`bump` in the database and reads the outcome there, whether a runner is alive or not. It drives the node directly:
+blocks, pool, the transactions of the accounts on the chain. The hook of the runner writes two tables:
+
+| table             | written                                           | a row is                     |
+| ----------------- | ------------------------------------------------- | ---------------------------- |
+| `hook_events`     | through the `SqlClient` of the hook activity      | one event that committed     |
+| `hook_deliveries` | through another connection, which commits at once | one call of the hook handler |
+
+### Why a session of its own
+
+`Executions.ts` runs the workflow in the test process, on the memory engine and the test clock, and its `World`
+answers each call of the `Submission`. A runner in another process shares none of it: it reaches the node by itself,
+and the test sees it through the database and the node only. `crash/World.ts` is therefore a second domain on the
+story core, with its own `Session` (`Processes.ts` is the part every chain shares) and its own vocabulary in
+`crash/Story.ts`. It uses the capabilities of `World.ts` to tell which stories a node can play, and `core/` imports
+neither.
+
+### Kill points
+
+A runner started with a kill point writes the point to a file and sends itself SIGKILL there. The point is an
+activity of the execution of one business key, and a side of its durable record:
+
+- `BeforeRecord`: the activity did its work and the engine has not stored its result. A new runner runs it again.
+  After `broadcast/1` this is the window where the node holds a transaction the journal does not know.
+- `AfterRecord`: the engine stored the result and the workflow has not read it. A new runner reads the record.
+
+`killPoints.ts` has one story per activity and side, in four families:
+
+| family       | activities                                                                                                                                                                        |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| confirmation | `prepare`, `hook:Prepared/1`, `sequence`, `sign/1`, `hook:Signed/1`, `cancel-check/1`, `broadcast/1`, `hook:Broadcast/1`, `observe/1`, `observe/2`, `release`, `hook:Confirmed/1` |
+| replacement  | `replace/1`, `hook:Signed/2`, `broadcast/2`, `hook:Replaced/1`                                                                                                                    |
+| fill         | `fill/1`, `hook:Signed/2`, `broadcast-fill`, `release`, `hook:Cancelled/1`                                                                                                        |
+| cancellation | `cancel-check/1`, `abandon/1`, `hook:Cancelled/1`                                                                                                                                 |
+
+These four families need a node that closes a block when the story asks and shows its pool, and the cancellation
+family a `Counter` lane: they run on Anvil and go-ethereum. `lease.ts` has the stories of a `Lease` lane, which run on
+the local Stellar network, where a ledger closes every second: a kill at each activity of a submission that lands
+except the ones that read the node, a kill where the account goes from one submission to the next (`release` of the
+first, `sequence` and `sign/1` of the second), a submission stored behind a dead holder, and a submission cancelled
+before it took the account.
+
+`restarts.ts` tells what happens around a dead runner: a block that takes the transaction, and a submission, a
+`cancel` and a `bump` stored while no runner is alive. It also has two runners alive on one storage: the first one
+stops running (SIGSTOP) and keeps its process, a second one at another address takes its executions once the shard
+locks of the first expired, and the first one then runs again.
+
+- It stops inside `broadcast/1`, after the node took the transaction and before the record: the second runner sends
+  the same transaction again, the first one reads the stored result when it runs again, and one transaction lands.
+- It stops while it waits for a block, and a `bump` comes: the story asks for one replacement, and requires
+  `FencedRunners`, a capability of the engine that every world declares absent. `ClusterWorkflowEngine` of effect
+  4.2.0 does not fence a runner that outlived its shard lock: the first runner stores an observation and the `bump`
+  under the names of its own history, and a replay that reads both histories signs a second replacement, about 1 run
+  in 9 on a busy machine. `STORY_CRASH_UNFENCED=1` runs the story, and `docs/concepts.md` tells what holds.
+
+A pull request runs the `BeforeRecord` stories, the stories of `lease.ts` on that side and the restarts. The night
+adds the `AfterRecord` ones with `STORY_CRASH_ALL`.
+
+Every story ends on `then.nothingIsLeftBehind()`, the invariants of `Invariants.ts`: every execution ended, one
+transaction of the key on the chain when it landed and none otherwise, the stored hash is the one on the chain, no
+allocation is held, each allocated sequence is used by one transaction, no sequence is used by two business keys,
+and the node holds nothing of the account outside a block.
+
+### What the hooks are told across a crash
+
+`then.theHooksWereTold` and the invariants assert what `docs/concepts.md` promises:
+
+- Each event is delivered at least once, with the same `idempotencyKey` and the same content each time. The handler
+  runs a second time for one event exactly when the runner died after the hook ran and before its record
+  (`BeforeRecord` of `hook:<Event>/n`), or while it ran. This holds for the final event too.
+- What a transactional hook writes through the `SqlClient` of its activity commits once per event: a delivery that
+  the kill interrupted left no row.
+- One final event commits per execution. It is the last one, and it tells the outcome the engine stores.
+
+### Random kills
+
+`Random.ts` plays rounds of 3 to 6 executions on one account, then on two, with 2 to 5 runners killed one after the
+other: at a kill point drawn from the seed, or from outside after a delay drawn from it. It draws blocks between the
+kills, cancels on a chain that has `fill` and bumps on one that replaces by fee. A last runner then ends every execution, and the invariants are checked.
+
+```sh
+STORY_CRASH_SEED=1754820862 STORY_CRASH_KILLS=200 ANVIL_RPC_URL=http://127.0.0.1:8545 \
+  pnpm vitest run packages/evm/test/EvmSubmission.crash.random.test.ts
+# the round a report names, alone
+STORY_CRASH_SEED=1754820862 STORY_CRASH_ROUND=3 ANVIL_RPC_URL=http://127.0.0.1:8545 \
+  pnpm vitest run packages/evm/test/EvmSubmission.crash.random.test.ts -t "one account"
+```
+
+The run prints its seed, drawn when `STORY_CRASH_SEED` is not set. The seed fixes the keys, the kill points, the
+actions and the delays of a round, all drawn before the round runs. What the runners do in real time is not fixed: a
+kill from outside lands where the runner is after its delay, and an action on an execution that ended by then does
+nothing. A round replayed from its seed can therefore pass: the report of a failing round lists what happened in it,
+with the times.
+
+### A runner for another chain
+
+Three files, as the ones of `packages/evm/test/utils`: `crashChain.ts` builds the workflows of the accounts over
+the `Submission` and is imported by the runner and by the test, `crashRunner.ts` is the entry script, and
+`crashWorlds.ts` is the session that drives the node. `node` runs the first two as they are, removing the types
+only: they import by relative path with the `.ts` extension, and use no enum.

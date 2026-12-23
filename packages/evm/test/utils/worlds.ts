@@ -69,7 +69,7 @@ const NITRO_DEV_ADDRESS = Schema.decodeSync(EvmAddress)("0x3f1Eae7D46d88F08fc2F8
 export type Call = <A = unknown>(method: string, params: Schema.Json) => Effect.Effect<A>
 
 // A method of the node outside `EvmRpc`. A JSON-RPC error is a defect: a story cannot go on without the node
-const callOf = (url: string): Call => (method, params) =>
+export const callOf = (url: string): Call => (method, params) =>
   Effect.promise(async () => {
     const response = await fetch(url, {
       method: "POST",
@@ -95,7 +95,7 @@ const awaiting = (what: string, condition: Effect.Effect<boolean>) =>
 type Declaration = ReturnType<typeof World.declare>
 
 // What differs between two nodes. The method of a capability the node lacks is `World.lacking`
-interface Node {
+export interface Node {
   readonly name: string
   readonly url: string
   readonly network: EvmNetwork.EvmNetworkInput
@@ -173,7 +173,7 @@ const funded = (call: Call, address: EvmAddress) =>
   )
 
 // Anvil 1.9.0: https://getfoundry.sh/anvil/reference
-const anvil = (url: string): Node => {
+export const anvil = (url: string): Node => {
   const call = callOf(url)
   const baseFee = (fee: bigint) => call("anvil_setNextBlockBaseFeePerGas", [hex(fee)])
   return {
@@ -239,7 +239,7 @@ const commitBlock = (call: Call) =>
 const GETH_MINIMUM_TIP = BigInt(1)
 
 // go-ethereum 1.17.12 in dev mode
-const geth = (url: string): Node => {
+export const geth = (url: string): Node => {
   const call = callOf(url)
   const minimumTip = (tip: bigint) => call("miner_setGasPrice", [hex(tip)])
   const produceBlock = commitBlock(call)
