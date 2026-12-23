@@ -809,6 +809,9 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
     then,
     world,
     // the sentences of the steps run so far, in order
-    steps
+    steps,
+    // For the steps a chain adds in its own package, as `README.md` tells: the session of the story, the step builder
+    // and the capability check of the core, and what tells the end check that a step observed an attempt
+    extension: { session, step, need, observe }
   }
 })

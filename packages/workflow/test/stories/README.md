@@ -214,6 +214,15 @@ steps:
 - A step that reads a transaction waiting in the node starts with `need("ManualBlocks")`. Without it, read the hooks
   with `then.theHooksWereToldBesideInclusions`, and assert in a step only what no block can change.
 
+### Steps and stories of one chain
+
+A story of what one node does differently lives in the package of its chain, as
+`packages/evm/test/utils/clientStories.ts`, and is given to `run` after the shared ones, for the world of that node
+alone. It is written with the shared steps. `Story.make` also answers `extension`, for the steps that read what only
+the session of that chain has, as the fees of an attempt: `session`, the `step` and `need` of the core, and `observe`,
+which tells the end check that a step named an attempt. The world of the chain gives its own session back from the
+shared one, as `sessionOf` of `packages/evm/test/utils/worlds.ts`. The rules above hold for these steps too.
+
 ### Adding a capability
 
 Add it to `World.Capability` and to `World.capabilities`, state its promise in the table above, and give every world

@@ -7,11 +7,13 @@
  * returns the `gas` and `fees` that `sign` takes, and `sign` given `nonce`, `gas` and `fees` sends no request.
  *
  * To replace a pending transaction, call `sign` with its `nonce` and `gas`, and with `maxFeePerGas` and
- * `maxPriorityFeePerGas` each 10% above its own, rounded up, and at least 1 wei above. That is always enough for geth,
- * which refuses with `ReplacementUnderpriced` a fee under 110% of the pending one, rounded down, or a fee that does
- * not rise (its default `txpool.pricebump`, `core/txpool/legacypool/list.go`). Take the fees of a new `estimateFees`
- * where they are higher. Either transaction can land until one is `Confirmed` or `Failed`, so keep following both
- * hashes.
+ * `maxPriorityFeePerGas` each 10% above its own, rounded up, and at least 1 wei above. That is always enough for
+ * go-ethereum, Bor, reth, Erigon and Nethermind, which refuse with `ReplacementUnderpriced` a fee under 110% of the
+ * pending one, rounded down, or a fee that does not rise (geth's default `txpool.pricebump`,
+ * `core/txpool/legacypool/list.go`). Take the fees of a new `estimateFees` where they are higher. Either transaction
+ * can land until one is `Confirmed` or `Failed`, so keep following both hashes. What each client answers to a
+ * broadcast is in
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#evm-clients).
  *
  * | status | meaning | final |
  * |---|---|---|
@@ -118,6 +120,8 @@ export interface EvmFees {
  * What a fee strategy decides from, read with `eth_feeHistory` over the last 10 blocks: `baseFeePerGas` is the base
  * fee of the next block and `rewards` holds, per block from the oldest, the priority fee paid at the 25th, 50th and
  * 75th percentiles of its gas. A node may return fewer blocks or no `rewards`, and an empty block reports zeros.
+ * `minimumPriorityFeePerGas` is the lowest priority fee the nodes of the network take, on the networks where the
+ * library knows one: 25 gwei on `Polygon` and `PolygonAmoy`.
  *
  * @since 0.3.0
  * @category models
@@ -125,6 +129,7 @@ export interface EvmFees {
 export interface EvmFeeEstimate {
   readonly baseFeePerGas: bigint
   readonly rewards: ReadonlyArray<ReadonlyArray<bigint>>
+  readonly minimumPriorityFeePerGas?: bigint | undefined
 }
 
 /**
@@ -198,12 +203,58 @@ export class FeeTooLow extends Schema.TaggedError<FeeTooLow>()("FeeTooLow", {}) 
 export class InsufficientFunds extends Schema.TaggedError<InsufficientFunds>()("InsufficientFunds", {}) {}
 
 /**
+ * The nonce is further above the sender's next nonce than the node queues: a Nitro sequencer queues none, and Erigon
+ * and Besu bound the distance. The transaction is accepted once the nonces below it are used.
+ *
+ * @since 0.15.0
+ * @category reasons
+ */
+export class NonceTooHigh extends Schema.TaggedError<NonceTooHigh>()("NonceTooHigh", {}) {}
+
+/**
+ * The node's pool has no room for the transaction: the pool is full, or the sender has reached the number of
+ * transactions the node keeps for one account. The transaction is accepted once the pool has room.
+ *
+ * @since 0.15.0
+ * @category reasons
+ */
+export class PoolFull extends Schema.TaggedError<PoolFull>()("PoolFull", {}) {}
+
+/**
+ * `gas` times `maxFeePerGas` is above the fee the node accepts over RPC, 1 ether by default on go-ethereum
+ * (`rpc.txfeecap`). The same node refuses the same transaction until its fee is lowered.
+ *
+ * @since 0.15.0
+ * @category reasons
+ */
+export class FeeTooHigh extends Schema.TaggedError<FeeTooHigh>()("FeeTooHigh", {}) {}
+
+/**
+ * The signed bytes break a rule of the chain, so no node takes them: a `gas` limit under the intrinsic gas or above
+ * the limit of a transaction or of a block, a priority fee above `maxFeePerGas`, a transaction type the chain does
+ * not have, or bytes that do not decode.
+ *
+ * @since 0.15.0
+ * @category reasons
+ */
+export class InvalidTransaction extends Schema.TaggedError<InvalidTransaction>()("InvalidTransaction", {}) {}
+
+/**
  * Why a node refused a transaction, the `reason` of an {@link EvmBroadcastError}, matched with `Effect.catchReason`.
  *
  * @since 0.3.0
  * @category reasons
  */
-export const EvmBroadcastReason = Schema.Union([InvalidNonce, ReplacementUnderpriced, FeeTooLow, InsufficientFunds])
+export const EvmBroadcastReason = Schema.Union([
+  InvalidNonce,
+  ReplacementUnderpriced,
+  FeeTooLow,
+  InsufficientFunds,
+  NonceTooHigh,
+  PoolFull,
+  FeeTooHigh,
+  InvalidTransaction
+])
 
 /**
  * @since 0.3.0
@@ -278,7 +329,8 @@ export class EvmRelayer extends Context.Service<EvmRelayer, {
   /**
    * Sends a signed transaction with `eth_sendRawTransaction` and returns its hash. Sending the same bytes again is
    * safe: a node answering that it already has the transaction, or that the nonce is used while it knows this hash,
-   * is a success.
+   * is a success. A hash does not prove that the node keeps the transaction: go-ethereum drops without an error what
+   * exceeds the 64 transactions it queues behind a nonce gap of one account.
    */
   readonly broadcast: (options: {
     readonly signed: EvmHexData
@@ -311,12 +363,21 @@ export const DEFAULT_POLL_INTERVAL: Duration.Duration = Confirmations.DEFAULT_PO
 // geth's default `miner.gasprice` (0.001 gwei): the lowest tip its block producers take
 const PRIORITY_FEE_FLOOR = BigInt(1_000_000)
 
+// Bor's default `txpool.pricelimit` and `miner.gasprice` (`BorDefaultTxPoolPriceLimit`, `params/protocol_params.go`,
+// Bor 2.13.2): a Polygon node answers `transaction gas price below minimum` under it, and a block without a
+// transaction reports a reward of 0
+const MINIMUM_PRIORITY_FEES: ReadonlyMap<number, bigint> = new Map([
+  [137, BigInt(25_000_000_000)],
+  [80002, BigInt(25_000_000_000)]
+])
+
 const FEE_HISTORY = { blockCount: 10, newestBlock: "latest", rewardPercentiles: [25, 50, 75] } as const
 
 /**
  * The library's fee strategy: the priority fee is the median over the blocks of their 50th percentile reward, at
- * least 0.001 gwei, and `maxFeePerGas` is twice the next base fee plus that priority fee. Doubling the base fee keeps
- * the transaction includable through 5 full blocks in a row, each raising the base fee by 12.5%.
+ * least 0.001 gwei and `minimumPriorityFeePerGas`, and `maxFeePerGas` is twice the next base fee plus that priority
+ * fee. Doubling the base fee keeps the transaction includable through 5 full blocks in a row, each raising the base
+ * fee by 12.5%.
  *
  * @since 0.3.0
  * @category fees
@@ -328,22 +389,63 @@ export const defaultFees = (estimate: EvmFeeEstimate): EvmFees => {
   )
   const maxPriorityFeePerGas = BigInt_.max(
     medians[Math.floor(medians.length / 2)] ?? PRIORITY_FEE_FLOOR,
-    PRIORITY_FEE_FLOOR
+    BigInt_.max(PRIORITY_FEE_FLOOR, estimate.minimumPriorityFeePerGas ?? BigInt(0))
   )
   return { maxFeePerGas: estimate.baseFeePerGas * BigInt(2) + maxPriorityFeePerGas, maxPriorityFeePerGas }
 }
 
-// the refusals of geth (`core/txpool/errors.go`, `core/error.go`), also used by erigon, reth and anvil, then those
-// of Nethermind (`AcceptTxResult`), Besu and anvil that differ
+// What each client answers to `eth_sendRawTransaction`, by reason. The first pattern that matches an answer wins, and
+// the answers of several endpoints are read together: a reason that proves more comes first. The messages were
+// measured on go-ethereum 1.17.12, Bor 2.13.2, reth 2.12.1, Nitro 3.13.0, octez-evm-node 0.69 and Anvil 1.9.0, read
+// in the binaries of Erigon 3.8.3 and Besu 26.12.1, and reported for Nethermind 2.3.0:
+// `packages/evm/test/EvmRefusals.test.ts` lists them by client.
 const alreadyKnown = /already known|AlreadyKnown|known transaction|already imported/i
 const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
   [/nonce too low|OldNonce/i, () => new InvalidNonce()],
-  [/replacement transaction underpriced|ReplacementNotAllowed/i, () => new ReplacementUnderpriced()],
-  [/insufficient funds|InsufficientFunds|exceeds transaction sender account balance/i, () => new InsufficientFunds()],
-  // `gas price below minimum` is geth's `ErrTxGasPriceTooLow`, for a priority fee under the node's `miner.gasprice`
+  // `could not replace existing tx` is Erigon's `NotReplaced`
   [
-    /underpriced|less than block base fee|FeeTooLow|gas price below (configured )?minimum/i,
+    /replacement transaction underpriced|ReplacementNotAllowed|could not replace existing tx/i,
+    () => new ReplacementUnderpriced()
+  ],
+  // `Cannot prepay transaction` is the kernel of Etherlink
+  [
+    /insufficient funds|InsufficientFunds|exceeds (transaction sender )?account balance|cannot prepay/i,
+    () => new InsufficientFunds()
+  ],
+  // `gas price below minimum` is geth's `ErrTxGasPriceTooLow`, for a priority fee under the node's `miner.gasprice`,
+  // and `underpriced` alone is what a full pool answers to a transaction cheaper than all it holds
+  [
+    /underpriced|(less than|below) (block|current) base fee|fee ?too ?low|gas price below (configured )?minimum/i,
     () => new FeeTooLow()
+  ],
+  // Nitro, Erigon (a nonce more than 64 above the account's) and Besu
+  [/nonce too high|nonce gap too large|nonce is too distant/i, () => new NonceTooHigh()],
+  // the last one is the 16 transactions octez-evm-node keeps per sender (`--tx-pool-tx-per-addr-limit`)
+  [/pool is full|limit of transaction for a user was reached/i, () => new PoolFull()],
+  [/exceeds the configured cap|fee cap exceeded/i, () => new FeeTooHigh()],
+  // A wrong chain ID is left out: it tells that the endpoint serves another chain, where the bytes may be valid.
+  // `gas limit ... is insufficient` and `Invalid EIP-1559 transaction` are octez-evm-node's
+  [
+    new RegExp(
+      [
+        "intrinsic ?gas",
+        "exceeds (block )?gas limit",
+        "gas limit (is )?too high",
+        "gas limit cap exceeded",
+        "gas limit reached",
+        "gas limit \\(\\d+\\) is insufficient",
+        "max priority fee per gas (higher than|exceeds) max fee per gas",
+        "InvalidMaxPriorityFeePerGas",
+        "transaction type not supported",
+        "invalid transaction type",
+        "only replay-protected",
+        "\\brlp\\b",
+        "failed to decode",
+        "invalid EIP-1559 transaction"
+      ].join("|"),
+      "i"
+    ),
+    () => new InvalidTransaction()
   ]
 ]
 
@@ -377,10 +479,12 @@ export const layer = (options: {
       const chainId = rpc.network.chainId
       const confirmations = options.confirmations ?? rpc.network.confirmations
       const gasPercent = BigInt(Math.round((options.gasMultiplier ?? 1.2) * 100))
+      const minimumPriorityFeePerGas = MINIMUM_PRIORITY_FEES.get(chainId)
       const strategyFees = Effect.map(rpc.feeHistory(FEE_HISTORY), (history) =>
         (options.fees ?? defaultFees)({
           baseFeePerGas: Arr.lastNonEmpty(history.baseFeePerGas),
-          rewards: history.reward ?? []
+          rewards: history.reward ?? [],
+          ...(minimumPriorityFeePerGas === undefined ? {} : { minimumPriorityFeePerGas })
         }))
       const estimateGas = (call: EvmRpc.EvmCallRequest) =>
         rpc.estimateGas(call).pipe(
