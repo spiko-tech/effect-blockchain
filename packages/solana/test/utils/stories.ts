@@ -130,13 +130,13 @@ export const readsNotFoundOnANodeBehindTheChain = Steps.story(
   { requires: ["PausableNode"] },
   Effect.gen(function*() {
     const { given, then, when } = yield* Steps.make()
-    yield* given.theSecondNodeStopped()
+    yield* given.theSecondNodeStoppedWhileTheChainGoesOn()
     yield* when.aTransactionIsSubmitted("payment-1")
     yield* then.itIsSentToTheNode("payment-1")
     yield* when.aBlockIsProduced()
     yield* then.theOriginalIsMined("payment-1")
-    yield* when.theSecondNodeRunsAgain()
-    yield* then.theSecondNodeBehindTheChainReadsNotFound("payment-1")
+    yield* when.theSecondNodeRunsAgainWithReadsWaiting("payment-1")
+    yield* then.theSecondNodeBehindTheChainReadNotFound("payment-1")
     yield* then.theSecondNodeReadsItAsConfirmed("payment-1")
   })
 )

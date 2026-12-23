@@ -135,6 +135,13 @@ const declaration: Pick<Definition, "capabilities" | "absent"> = {
 
 type Chain = Context.Context<SolanaRelayer.SolanaRelayer | SolanaRpc.SolanaRpc>
 
+// An `Included` observation of the adapter, and the finalized slot of the validator read right after it
+export interface Included {
+  readonly hash: string
+  readonly block: bigint
+  readonly finalized: bigint
+}
+
 // What the session of a story holds beside `World.Session`, for the steps of `steps.ts`
 export interface Node {
   readonly capabilities: ReadonlySet<Capability>
@@ -151,6 +158,8 @@ export interface Node {
   readonly validator: Chain
   // `hold`: the status reads of the workflow and of `statusOf` get no answer, until `release`
   readonly observations: { readonly hold: Effect.Effect<void>; readonly release: Effect.Effect<void> }
+  // every `Included` answer the adapter gave to the workflow and to `statusOf`, in order
+  readonly included: () => ReadonlyArray<Included>
   // the second node, when the world has one
   readonly second: {
     readonly chain: Chain
@@ -213,12 +222,21 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
     return amount
   }
   const adapter = SolanaSubmission.make({ signer })
+  const finalizedSlot = Context.get(validator, SolanaRpc.SolanaRpc).getSlot({ commitment: "finalized" })
   let held: Deferred.Deferred<void> | undefined
+  const included: Array<Included> = []
+  // The status reads of the workflow pass here: a story holds them, and each `Included` answer is recorded with the
+  // finalized slot read right after it. That slot only rises, so it bounds the one of the answer
   const submission: SolanaSubmission.SolanaSubmission = {
     ...adapter,
     observe: (observed) =>
-      Effect.suspend(() =>
-        held === undefined ? adapter.observe(observed) : Effect.andThen(Deferred.await(held), adapter.observe(observed))
+      Effect.suspend(() => held === undefined ? Effect.void : Deferred.await(held)).pipe(
+        Effect.andThen(adapter.observe(observed)),
+        Effect.tap((observation) =>
+          observation._tag !== "Included" ? Effect.void : Effect.map(finalizedSlot, (finalized) => {
+            included.push({ hash: observation.hash, block: observation.block, finalized })
+          })
+        )
       )
   }
   const resolved = yield* Effect.orDie(Submission.makePolicy({
@@ -302,6 +320,7 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
     policy: resolved,
     raw: executions.raw,
     validator,
+    included: () => included,
     observations: {
       hold: Effect.gen(function*() {
         held = yield* Deferred.make<void>()

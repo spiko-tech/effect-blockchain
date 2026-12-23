@@ -14,6 +14,10 @@ import * as Worlds from "./worlds.ts"
 
 // the fee of a transaction with one signature and no priority fee, in lamports
 const BASE_FEE = BigInt(5000)
+// The slots the validator produces while the second node is stopped. The node replays them in order when it runs
+// again, and asks the validator for the ones its socket did not keep: about a second, against the few milliseconds
+// of a read
+const LAG = BigInt(64)
 
 export const story: (
   name: string,
@@ -55,6 +59,7 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
   const firstOf = (key: string) => attemptsOf(key)[0]
   // the finalized balance of the account every transfer of the story pays
   const received = Effect.map(Effect.orDie(validator.rpc.getBalance({ address: node.recipient })), ({ value }) => value)
+  const head = Effect.orDie(validator.rpc.getSlot({ commitment: "confirmed" }))
   // the status of one transaction as a node answers it, without the adapter
   const statusOn = (
     rpc: SolanaRpc.SolanaRpc["Service"],
@@ -137,13 +142,31 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           expect(lowest[0] > seed.blockhashSlot || lowest[1] > seed.blockhashSlot).toBe(true)
         })
       ),
-    theSecondNodeStopped: () =>
+    // The node stops, and the validator produces LAG slots before the story goes on: what lands next is that far
+    // from the last slot the node replayed
+    theSecondNodeStoppedWhileTheChainGoesOn: () =>
       step(
         "given",
-        "the second node stopped",
-        Effect.andThen(need("PausableNode"), Effect.flatMap(secondNode, ({ pause }) => pause))
+        `the second node stopped, and the validator ${LAG} slots ahead of it`,
+        Effect.gen(function*() {
+          yield* need("PausableNode")
+          const { pause } = yield* secondNode
+          yield* pause
+          const stopped = yield* head
+          yield* session.until(
+            `slot ${stopped + LAG} of the validator`,
+            Effect.map(head, (slot) => slot >= stopped + LAG)
+          )
+        })
       )
   }
+
+  // what the second node answered to the reads it found waiting when it ran again
+  let behind: {
+    readonly read: SolanaRelayer.SolanaTransactionStatus
+    readonly slot: bigint
+    readonly status: unknown
+  } | undefined
 
   // an attempt signed for the second node after its ledger starts, and sent to no node
   let unsent: SolanaSubmission.SolanaAttempt | undefined
@@ -225,11 +248,23 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           )
         })
       ),
-    theSecondNodeRunsAgain: () =>
+    // The reads are sent while the node is stopped: it answers them as soon as it runs, from the last slot it
+    // replayed, before it replays the first of the slots it missed
+    theSecondNodeRunsAgainWithReadsWaiting: (key: string) =>
       step(
         "when",
-        "the second node runs again",
-        Effect.andThen(need("PausableNode"), Effect.flatMap(secondNode, ({ resume }) => resume))
+        `the second node runs again, with reads of the transaction of ${key} waiting for it`,
+        Effect.gen(function*() {
+          yield* need("PausableNode")
+          const { relayer, resume, rpc } = yield* secondNode
+          const attempt = firstOf(key)
+          const [read, { slot, status }] = yield* Effect.all([
+            Effect.orDie(relayer.fetchTransactionStatus(attempt)),
+            statusOn(rpc, attempt, true),
+            Effect.andThen(Effect.sleep("250 millis"), resume)
+          ], { concurrency: "unbounded" })
+          behind = { read, slot, status }
+        })
       )
   }
 
@@ -343,16 +378,19 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           expect(yield* session.statusOf(session.attempts(key)[0]!)).toBe("Confirmed")
         })
       ),
-    // the block the hooks were told is above the finalized slot: a fork could still drop it
+    // The adapter answered `Included` for the block the hooks were told, and the finalized slot read right after
+    // that answer was below the block: a fork could still drop it
     itsBlockIsNotFinalizedYet: (key: string) =>
       step(
         "then",
-        `the block that includes the transaction of ${key} is not finalized`,
+        `the block that includes the transaction of ${key} was not finalized when the hooks were told`,
         Effect.gen(function*() {
           yield* need("ConfirmedBeforeFinalized")
-          const finalized = yield* Effect.orDie(validator.rpc.getSlot({ commitment: "finalized" }))
-          const included = session.events(key).find((event) => event._tag === "Included")
-          expect(included?.block).toBeGreaterThan(finalized)
+          const told = session.events(key).find((event) => event._tag === "Included")
+          const answer = node.included().find(({ hash }) => hash === firstOf(key).hash)
+          expect(answer).toBeDefined()
+          expect(told).toMatchObject({ hash: answer?.hash, block: answer?.block })
+          expect(answer?.finalized).toBeLessThan(answer?.block ?? BigInt(0))
         })
       ),
     itsBlockIsFinalized: (key: string) =>
@@ -429,21 +467,18 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
       ),
     // The adapter reads the node first, then the node is asked for the slot it answers at: that slot is below the
     // block of the transaction, so the read of the adapter was too
-    theSecondNodeBehindTheChainReadsNotFound: (key: string) =>
+    // the raw answer carries the slot the node read at: below the block of the transaction, so the node was behind
+    theSecondNodeBehindTheChainReadNotFound: (key: string) =>
       step(
         "then",
-        `the second node, behind the block of ${key}, reads its transaction as NotFound`,
+        `the second node, behind the block of ${key}, read its transaction as NotFound`,
         Effect.gen(function*() {
-          yield* need("PausableNode")
-          const { relayer, rpc } = yield* secondNode
-          const attempt = firstOf(key)
           const outcome = yield* session.outcome(key)
           if (outcome._tag !== "Confirmed") return yield* Effect.die(new Error(`${key} is not confirmed`))
-          const read = yield* Effect.orDie(relayer.fetchTransactionStatus(attempt))
-          const { slot, status } = yield* statusOn(rpc, attempt, true)
-          expect(slot).toBeLessThan(outcome.block)
-          expect(status).toBeNull()
-          expect(read).toStrictEqual({ _tag: "NotFound" })
+          if (behind === undefined) return yield* Effect.die(new Error("the second node was read in no step"))
+          expect(behind.slot).toBeLessThan(outcome.block)
+          expect(behind.status).toBeNull()
+          expect(behind.read).toStrictEqual({ _tag: "NotFound" })
         })
       ),
     theSecondNodeReadsItAsConfirmed: (key: string) =>
