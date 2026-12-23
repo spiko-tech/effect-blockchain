@@ -431,9 +431,9 @@ describe("the exploration of the story core", () => {
       ].join("\n"))
       expect(found.shrinks).toBeGreaterThan(0)
 
-      // the `Replay` line of the report plays the shrunk sequence alone, whatever the other options
+      // the `Replay` line of the report plays the shrunk sequence alone, with its own seed and longest sequence
       const replayed = yield* Explore.explore(lamps(), faulty, { replay: found.replay, runs: 1, seed: 99 })
-      expect(replayed).toMatchObject({ _tag: "Failed", sequence: found.sequence, failure: found.failure })
+      expect(replayed).toMatchObject({ _tag: "Failed", seed: 7, sequence: found.sequence, failure: found.failure })
       // the same seed finds the same sequence
       expect(yield* Explore.explore(lamps(), faulty, { runs: 200, seed: 7 })).toStrictEqual(found)
     }).pipe(Effect.provide(faulty.layer)))
@@ -539,7 +539,7 @@ describe("the exploration of the story core", () => {
 
   it("prints a sequence as the source of a fixed test", () => {
     expect(Explore.print({ key: "a/b", "fee-cap": BigInt(5), none: undefined, list: [1, null, true] })).toBe(
-      "{ key: \"a/b\", \"fee-cap\": BigInt(5), none: undefined, list: [1, null, true] }"
+      "{ key: \"a/b\", \"fee-cap\": BigInt(\"5\"), none: undefined, list: [1, null, true] }"
     )
     expect(Explore.printSequence({ config: {}, steps: [] })).toBe("{\n  config: {},\n  steps: [\n  ]\n}")
   })

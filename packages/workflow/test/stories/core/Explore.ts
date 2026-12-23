@@ -245,7 +245,8 @@ export const play = <Capability extends string, World, Config, Session, State>(
 
 // A value as the source of a test: the configuration and the arguments of a fixed sequence
 export const print = (value: unknown): string => {
-  if (typeof value === "bigint") return `BigInt(${value})`
+  // through a string: a number literal loses the digits of a bigint above 2 ** 53
+  if (typeof value === "bigint") return `BigInt("${value}")`
   if (typeof value === "string") return JSON.stringify(value)
   if (value === null || typeof value !== "object") return String(value)
   if (Array.isArray(value)) return `[${value.map(print).join(", ")}]`
@@ -311,6 +312,21 @@ export interface Failed<Config> {
 
 export type Explored<Config> = Passed | Failed<Config>
 
+// The parts of a `Replay` line, `<longest sequence>/<token of effect/Arbitrary>`. The token is a JSON array whose
+// second entry is the seed (effect 4.2.0, `internal/arbitrary/runner.ts`)
+const replayOf = (line: string) => {
+  const [, length, token = line] = /^(\d+)\/(.*)$/s.exec(line) ?? []
+  let seed: number | undefined
+  try {
+    const parsed: unknown = JSON.parse(token)
+    const recorded = Array.isArray(parsed) ? Number(parsed[1]) : Number.NaN
+    seed = Number.isSafeInteger(recorded) ? recorded : undefined
+  } catch {
+    seed = undefined
+  }
+  return { token, seed, steps: length === undefined ? undefined : Number(length) }
+}
+
 const int = (maximum: number) => Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum })))
 
 // Generates sequences and plays each of them. It answers the first one that breaks an invariant, shrunk, with its
@@ -323,8 +339,12 @@ export const explore = <Capability extends string, World, Config, Session, State
   Effect.gen(function*() {
     const { actions, leftOut } = actionsOf(exploration, world)
     if (actions.length === 0) return yield* Effect.die(new Error(`${world.name} can run no action`))
-    const seed = options.seed === "random" ? Math.floor(Math.random() * 0x1_0000_0000) : options.seed ?? 1
-    const steps = options.steps ?? 30
+    // a replay carries the longest sequence and the seed of the run that found it: the same token names another
+    // sequence under another length
+    const replayed = options.replay === undefined ? undefined : replayOf(options.replay)
+    const seed = replayed?.seed ??
+      (options.seed === "random" ? Math.floor(Math.random() * 0x1_0000_0000) : options.seed ?? 1)
+    const steps = replayed?.steps ?? options.steps ?? 30
     // one index per unit of weight: an action is drawn as often as its weight says
     const drawn = actions.flatMap((action, index) => Array.from({ length: action.weight ?? 1 }, () => index))
     const step = Arbitrary.flatMap(int(drawn.length - 1), (index): Arbitrary.Arbitrary<Step> => {
@@ -350,9 +370,9 @@ export const explore = <Capability extends string, World, Config, Session, State
           }
           return played.failure === undefined
         }),
-      options.replay === undefined
+      replayed === undefined
         ? { runs: options.runs ?? 100, seed, size: steps, maxShrinks: options.shrinks ?? 500 }
-        : { replay: options.replay }
+        : { replay: replayed.token }
     )
     if (result._tag === "Passed") {
       return { _tag: "Passed", seed, runs: result.runs, steps: ran, skipped, leftOut } satisfies Passed
@@ -392,7 +412,7 @@ export const explore = <Capability extends string, World, Config, Session, State
       "",
       `Found by sequence ${result.runs} of seed ${seed}, and shrunk ${result.shrinks} times from ` +
       `${result.initialInput.steps.length} steps.`,
-      `Replay: ${result.replay}`,
+      `Replay: ${steps}/${result.replay}`,
       "As a fixed test:",
       printSequence(sequence)
     ].join("\n")
@@ -403,7 +423,7 @@ export const explore = <Capability extends string, World, Config, Session, State
       shrinks: result.shrinks,
       sequence,
       failure,
-      replay: result.replay,
+      replay: `${steps}/${result.replay}`,
       report,
       leftOut
     } satisfies Failed<Config>

@@ -60,18 +60,18 @@ export const oneTransactionOnTheChain: Invariant = {
 
 export const outcomeMatchesTheChain: Invariant = {
   sentence: "the outcome of an execution matches the chain: `Confirmed` and `Failed` name the attempt that is in a " +
-    "confirmed block, and no other outcome is given while a transaction of the execution is in a block or can " +
+    "confirmed block and that block, and no other outcome is given while a transaction of the execution is in a block or can " +
     "still enter one, but the filler of a `Filled` sequence",
   check: perExecution((execution) => {
     const { key, outcome } = execution
     if (outcome === undefined) return []
     if (outcome._tag === "Confirmed" || outcome._tag === "Failed") {
       const landed = execution.attempts.find((attempt) => attempt.hash === outcome.hash)
-      return landed?.status === outcome._tag
+      return landed?.status === outcome._tag && landed.block === outcome.block
         ? []
         : [
-          `${key} ended ${outcome._tag} with ${outcome.hash}, which is ${
-            landed === undefined ? "none of its attempts" : landed.status
+          `${key} ended ${outcome._tag} with ${outcome.hash} in block ${outcome.block}, which is ${
+            landed === undefined ? "none of its attempts" : `${landed.status} in block ${landed.block}`
           }`
         ]
     }
@@ -111,7 +111,10 @@ export const allocationEndsOnce: Invariant = {
         : []),
       ...(ended.length > 0
         ? transactionsOf(execution).flatMap((attempt) =>
-          canStillLand(attempt) ? [`the allocation of ${key} ended while ${nameOf(attempt)} can still land`] : []
+          // a block that is not confirmed can leave the chain, and give its transaction back to the pool
+          canStillLand(attempt) || attempt.status === "Included"
+            ? [`the allocation of ${key} ended while ${nameOf(attempt)} can still land`]
+            : []
         )
         : [])
     ]

@@ -58,6 +58,8 @@ export interface AttemptState extends World.Attempt {
   // its number among the attempts of its key, 0 for a filler
   readonly number: number
   readonly status: World.Status
+  // the block it is in, when it is in one
+  readonly block: bigint | undefined
   // the node took it at least once: another node can hold it, and send it again
   readonly reached: boolean
   // a broadcast of it is kept from the node, and can still reach it
@@ -320,7 +322,7 @@ const open = (lane: Lane) =>
       id: key,
       outcome: "Success"
     })
-    // the status of one attempt alone, read for its own account
+    // the status of one attempt alone and its block, read for its own account
     const statusOf = (key: string, attempt: World.Attempt) =>
       Effect.map(
         Effect.orDie(chain.submission.observe({
@@ -328,7 +330,10 @@ const open = (lane: Lane) =>
           attempts: [executions.raw(attempt)],
           sequence: attempt.sequence
         })),
-        (observation): World.Status => observation._tag
+        (observation): { readonly status: World.Status; readonly block: bigint | undefined } => ({
+          status: observation._tag,
+          block: "block" in observation ? observation.block : undefined
+        })
       )
     const last = (key: string) => {
       const attempts = executions.attempts(key)
@@ -344,7 +349,7 @@ const open = (lane: Lane) =>
         return {
           ...attempt,
           number,
-          status: yield* statusOf(key, attempt),
+          ...(yield* statusOf(key, attempt)),
           reached: reached.has(attempt.hash),
           kept: kept.has(attempt.hash),
           pooled: pool.has(attempt.hash)
@@ -388,20 +393,19 @@ const open = (lane: Lane) =>
       ended.set(key, outcome)
       return outcome
     })
-    // The caller fills a sequence that an outcome reports as a `Gap`: a transaction of another signer is sent at the
-    // next sequence of the account, which the node refuses while it holds a transaction there
+    // The caller fills the sequences that an outcome reports as a `Gap`, and no other: a transaction of another
+    // signer is sent at the sequence of the attempts or of the filler of that outcome. The same one is sent again
+    // each time, and the node refuses it once the sequence is used
     const fillGaps = Effect.fnUntraced(function*() {
-      for (const account of accounts) {
-        const over = executions.executions().filter((each) => each.ended && accountOf(each.key) === account)
-        const outcomesOf = yield* Effect.forEach(over, (each) => outcomeOf(each.key))
-        if (!outcomesOf.some((outcome) => "sequence" in outcome && outcome.sequence === "Gap")) continue
-        const accountLane = chain.submission.lane(intentOf(`${account}/`))
-        if (accountLane._tag === "None") continue
-        rivals += 1
+      for (const { key } of executions.executions().filter((each) => each.ended)) {
+        const outcome = yield* outcomeOf(key)
+        if (!("sequence" in outcome) || outcome.sequence !== "Gap") continue
+        const sequence = outcome.attempts[0]?.sequence ?? outcome.filler?.sequence
+        if (sequence === undefined) continue
         const filling = yield* Effect.orDie(chain.submission.sign({
-          intent: { sender: account, id: `rival-${rivals}`, outcome: "Success" },
+          intent: { sender: accountOf(key), id: `gap of ${key}`, outcome: "Success" },
           prepared: { fee: MARKET_FEE },
-          sequence: yield* Effect.orDie(accountLane.floor),
+          sequence,
           previous: []
         }))
         yield* Effect.ignore(chain.submission.broadcast(filling))
