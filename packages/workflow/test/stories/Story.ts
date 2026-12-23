@@ -5,6 +5,7 @@
 // no step asserted, an attempt no step observed and an activity name used twice.
 import { expect } from "@effect/vitest"
 import * as Effect from "effect/Effect"
+import * as Predicate from "effect/Predicate"
 import type * as Scope from "effect/Scope"
 import * as Core from "./core/Story.ts"
 import * as World from "./World.ts"
@@ -26,16 +27,6 @@ export const Reporter = Core.Reporter
 
 export type Steps = Effect.Success<ReturnType<typeof make>>
 
-// the events that end an execution
-const finals: ReadonlyArray<World.Event["_tag"]> = [
-  "Confirmed",
-  "Failed",
-  "SequenceTaken",
-  "Rejected",
-  "Cancelled",
-  "Abandoned"
-]
-
 export const make = Effect.fnUntraced(function*(options?: World.Options) {
   const world = yield* World.World
   const session = yield* world.open(options)
@@ -47,6 +38,10 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
   const asserted = new Set<string>()
   // how many `Included` events of a key the story has waited for
   const inclusions = new Map<string, number>()
+  // how many `Replaced` events of a key a step has asserted
+  const replacements = new Map<string, number>()
+  // how many `replace` activities of a key a step has read the answer of
+  const replaces = new Map<string, number>()
   let answer: { readonly key: string; readonly answer: World.Answer } | undefined
 
   const first = (key: string) => {
@@ -83,6 +78,10 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
     yield* told(key, "Broadcast")
     yield* status(observe(first(key)), "Pending")
   })
+  // The activities of the key whose journal name starts with `prefix`, in the order the workflow started them. A step
+  // that depends on what an activity did waits for its end, and reads its result
+  const activities = (key: string, prefix: string) =>
+    session.activities.of(key).filter(({ name }) => name.startsWith(prefix))
   const produce = (blocks: number) => Effect.repeat(session.produceBlock, { times: blocks - 1 })
   const outcomeOf = Effect.fnUntraced(function*(key: string) {
     const outcome = yield* session.outcome(key)
@@ -143,6 +142,8 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         `a rival transaction at the sequence of ${key} that pays ${percent}% of its fee`,
         Effect.gen(function*() {
           yield* need("ReplaceByFee")
+          // the attempt and its rival wait in the pool
+          yield* need("ManualBlocks")
           const replaced = last(key)
           yield* session.outbid(key, percent)
           // the rival took the place of the attempt in the pool
@@ -219,25 +220,9 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         `the fee of ${key} is bumped`,
         Effect.suspend(() => session.bump(key, session.attempts(key).length))
       ),
-    // An execution that observes its attempts reads the signal at once and starts its next activity, which this step
-    // waits for: what the chain does next then meets a cancelled execution. Any other execution reads the signal
-    // before its next step
-    theExecutionIsCancelled: (key: string) =>
-      step(
-        "when",
-        `the execution of ${key} is cancelled`,
-        Effect.gen(function*() {
-          const observing = tags(key).includes("Broadcast") && !tags(key).some((tag) => finals.includes(tag))
-          const activities = session.activities.names().length
-          yield* session.cancel(key)
-          if (observing) {
-            yield* session.until(
-              `the cancel of ${key} to be read`,
-              Effect.sync(() => session.activities.names().length > activities)
-            )
-          }
-        })
-      ),
+    // `Session.cancel` returns once the execution took the signal into account, so that what the chain does next
+    // meets a cancelled execution. An execution that is not started or that is held reads the signal later
+    theExecutionIsCancelled: (key: string) => step("when", `the execution of ${key} is cancelled`, session.cancel(key)),
     theHeldExecutionIsReleased: (key: string) =>
       step("when", `the execution of ${key} is no longer held`, session.release(key)),
     theNodeDropsTheTransaction: (key: string) =>
@@ -402,7 +387,12 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
       step(
         "then",
         `the transaction of ${key} is pending in the pool`,
-        Effect.andThen(need("VisiblePool"), Effect.suspend(() => status(observe(last(key)), "Pending")))
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          // without it the transaction leaves the pool for a block by itself
+          yield* need("ManualBlocks")
+          yield* status(observe(last(key)), "Pending")
+        })
       ),
     // read once, right after the step that removed it: the workflow has not had the time to send it again
     theNodeNoLongerKnowsIt: (key: string) =>
@@ -410,6 +400,7 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         "then",
         `the node no longer knows the transaction of ${key}`,
         Effect.gen(function*() {
+          yield* need("ManualBlocks")
           expect(yield* session.statusOf(observe(last(key)))).toBe("NotFound")
         })
       ),
@@ -419,6 +410,7 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         "then",
         `the transaction of ${key} is in no block`,
         Effect.gen(function*() {
+          yield* need("ManualBlocks")
           expect(["Pending", "NotFound"]).toContain(yield* session.statusOf(observe(last(key))))
         })
       ),
@@ -429,13 +421,15 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         `a replacement of ${key} that pays more is pending in the pool`,
         Effect.gen(function*() {
           yield* need("VisiblePool")
+          yield* need("ManualBlocks")
           yield* status(yield* replacement(key), "Pending")
         })
       ),
     // the workflow announced a replacement at the same sequence, on a node that may show no pool
     aReplacementIsSent: (key: string) =>
       step("then", `a replacement of ${key} that pays more is sent to the node`, Effect.asVoid(replacement(key))),
-    // the workflow signed attempt number `number`, and the node refuses it as it refused the workflow
+    // The workflow signed attempt number `number` and its broadcast ended without success, the retries included: the
+    // node refuses it as it refused the workflow
     theNodeRefusesTheReplacement: (key: string, number: number, expected: Exclude<World.Answer, "Accepted">) =>
       step(
         "then",
@@ -445,8 +439,15 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
             `attempt ${number} of ${key}`,
             Effect.sync(() => session.attempts(key).length >= number)
           )
+          yield* session.until(
+            `the end of the broadcast of attempt ${number} of ${key}`,
+            Effect.sync(() => activities(key, `broadcast/${number}/`).some(({ ended }) => ended))
+          )
           const refused = observe(session.attempts(key)[number - 1]!)
           expect(session.attempts(key)).toHaveLength(number)
+          expect(activities(key, `broadcast/${number}/`).map(({ result }) => result)).toMatchObject([
+            { _tag: "StepFailed" }
+          ])
           expect(yield* session.broadcastAgain(refused)).toBe(expected)
           expect(yield* session.statusOf(refused)).toBe("NotFound")
           expect(count(key, "Replaced")).toBe(0)
@@ -464,16 +465,24 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         `no replacement was signed for ${key}`,
         Effect.sync(() => expect(session.attempts(key)).toHaveLength(1))
       ),
-    // `replace` of the chain was called and answered `NotReplaceableYet`: nothing is signed and nothing is told
+    // The next `replace` activity of the key no step has read ended, and it answered `NotReplaceableYet`: nothing is
+    // signed and nothing is told. Its end is waited for, so that the chain moves on only once the replacement is
+    // decided
     noReplacementIsSignedYet: (key: string) =>
       step(
         "then",
         `the chain signs no replacement for ${key} while its attempt can still land`,
         Effect.gen(function*() {
+          const read = replaces.get(key) ?? 0
+          replaces.set(key, read + 1)
           yield* session.until(
-            `the replace activity of ${key}`,
-            Effect.sync(() => session.activities.names().some((name) => name.startsWith("replace/")))
+            `the end of replace activity ${read + 1} of ${key}`,
+            Effect.sync(() => activities(key, "replace/")[read]?.ended === true)
           )
+          expect(activities(key, "replace/")[read]?.result).toMatchObject({
+            _tag: "Unreplaceable",
+            reason: "NotReplaceableYet"
+          })
           expect(session.attempts(key)).toHaveLength(1)
           expect(tags(key).filter((tag) => tag === "Stuck" || tag === "Replaced")).toStrictEqual([])
         })
@@ -540,6 +549,7 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         `a transaction that only uses the sequence of ${key} is pending in the pool`,
         Effect.gen(function*() {
           yield* need("FillSequence")
+          yield* need("ManualBlocks")
           yield* session.until(`the filler of ${key}`, Effect.sync(() => session.filler(key) !== undefined))
           const filler = observe(session.filler(key)!)
           expect(filler.sequence).toBe(first(key).sequence)
@@ -647,24 +657,37 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         `the execution of ${key} waits for the account, and signs nothing`,
         Effect.gen(function*() {
           yield* need("LeaseLane")
-          yield* told(key, "Prepared")
+          // the activity that asks the sequencer started, and does not end while the account is leased
+          yield* session.until(
+            `the wait of ${key} for the account`,
+            Effect.sync(() => activities(key, "sequence/").length > 0)
+          )
+          expect(activities(key, "sequence/").map(({ ended }) => ended)).toStrictEqual([false])
+          expect(session.allocations(key)).toStrictEqual([])
           expect(tags(key)).toStrictEqual(["Prepared"])
           expect(session.attempts(key)).toStrictEqual([])
         })
       ),
-    itWasSignedOnlyAfterTheEndOf: (later: string, earlier: string) =>
+    // The lease is what orders two executions of one account: the later one was given the account after the earlier
+    // one gave it back, and signed after that. The final hook event of the earlier one is not read: the workflow
+    // releases the lease before it emits it
+    itWasSignedOnlyAfterTheReleaseOf: (later: string, earlier: string) =>
       step(
         "then",
-        `${later} was signed only after ${earlier} ended`,
-        Effect.sync(() => {
-          const end = session.events(earlier).find((event) => finals.includes(event._tag))
+        `${later} was given the account, and signed, only after ${earlier} gave it back`,
+        Effect.gen(function*() {
+          yield* need("LeaseLane")
+          const end = session.allocations(earlier).find(({ _tag }) => _tag !== "Allocated")
+          const given = session.allocations(later).find(({ _tag }) => _tag === "Allocated")
           const signed = session.events(later).find((event) => event._tag === "Signed")
           expect(end).toBeDefined()
-          expect(signed?.order).toBeGreaterThan(end?.order ?? Infinity)
+          expect(given?.order).toBeGreaterThan(end?.order ?? Infinity)
+          expect(signed?.order).toBeGreaterThan(given?.order ?? Infinity)
         })
       ),
-    // The broadcast activity ended without an answer of the node, and the workflow observes the attempt: no
-    // `Broadcast` event was emitted
+    // The broadcast activity of the first attempt ended without an answer of the node, and the workflow observes the
+    // attempt: no `Broadcast` event was emitted. The node may hold the transaction, and a block may already have
+    // taken it where blocks come by themselves: the events after `Signed` are not read here
     theBroadcastGaveUp: (key: string) =>
       step(
         "then",
@@ -672,14 +695,16 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         Effect.gen(function*() {
           yield* session.until(
             `the first observation of ${key}`,
-            Effect.sync(() => session.activities.names().some((name) => name.startsWith("observe/")))
+            Effect.sync(() => activities(key, "observe/").length > 0)
           )
           observe(first(key))
-          expect(tags(key)).toStrictEqual(["Prepared", "Signed"])
+          expect(activities(key, "broadcast/1/")).toMatchObject([{ ended: true, result: { _tag: "StepFailed" } }])
+          expect(tags(key).slice(0, 2)).toStrictEqual(["Prepared", "Signed"])
+          expect(tags(key)).not.toContain("Broadcast")
         })
       ),
-    // A rebroadcast activity ran and ended, as the workflow started the activity after it: the one attempt of the
-    // key was sent again `rebroadcastAfter` after a broadcast that failed or that the node does not know
+    // A rebroadcast activity of the key ended with a broadcast that succeeded: the one attempt of the key was sent
+    // again `rebroadcastAfter` after a broadcast that failed or that the node does not know
     itIsSentAgainAfterRebroadcastAfter: (key: string) =>
       step(
         "then",
@@ -687,11 +712,9 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         Effect.gen(function*() {
           yield* session.until(
             `the rebroadcast of ${key}`,
-            Effect.sync(() => {
-              const names = session.activities.names()
-              const sent = names.map((name) => name.startsWith("rebroadcast/")).lastIndexOf(true)
-              return sent >= 0 && sent < names.length - 1
-            })
+            Effect.sync(() =>
+              activities(key, "rebroadcast/").some(({ ended, result }) => ended && Predicate.isTagged(result, "Done"))
+            )
           )
           expect(session.attempts(key)).toHaveLength(1)
         })
@@ -730,19 +753,26 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
     })
   })
 
-  // waits for one more `Replaced` event of the key, and answers the replacement it announces
+  // Waits for the next `Replaced` event of the key no step has asserted, which may be told already, and answers the
+  // replacement it announces
   const replacement = Effect.fnUntraced(function*(key: string) {
     yield* need("ReplaceByFee")
-    const before = session.attempts(key).length
-    yield* told(key, "Replaced", count(key, "Replaced") + 1)
+    const asserted = replacements.get(key) ?? 0
+    replacements.set(key, asserted + 1)
+    yield* told(key, "Replaced", asserted + 1)
+    const event = session.events(key).filter((each) => each._tag === "Replaced")[asserted]
     const attempts = session.attempts(key)
-    const replacement = observe(last(key))
-    const replaced = attempts[attempts.length - 2]
-    expect(attempts.length).toBeGreaterThanOrEqual(Math.max(before, 2))
-    expect(replacement.sequence).toBe(replaced?.sequence)
-    expect(replacement.fee).toBeGreaterThan(replaced?.fee ?? BigInt(0))
-    const event = [...session.events(key)].reverse().find((each) => each._tag === "Replaced")
-    expect(event).toMatchObject({ hash: replacement.hash, replaced: replaced?.hash, attempt: attempts.length })
+    // the event carries the number of attempts signed when it was emitted: the replacement is the last of them
+    const number = event?.attempt ?? 0
+    const replacement = attempts[number - 1]
+    const replaced = attempts[number - 2]
+    if (replacement === undefined || replaced === undefined) {
+      throw new Error(`the Replaced event of ${key} names attempt ${number} of ${attempts.length}`)
+    }
+    observe(replacement)
+    expect(replacement.sequence).toBe(replaced.sequence)
+    expect(replacement.fee).toBeGreaterThan(replaced.fee)
+    expect(event).toMatchObject({ hash: replacement.hash, replaced: replaced.hash })
     return replacement
   })
 

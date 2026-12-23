@@ -17,9 +17,10 @@ a domain that has no transaction, and checks its imports. The transaction layer 
 - `World.ts`: `World`, `Session`, `Capability`, `declare`, and the chain-neutral views of an attempt, an event and an
   outcome.
 - `Executions.ts`: The part of a session every chain shares: the workflow over the `Submission` of the chain, the hook
-  recorder, and the broadcasts a story withholds or makes fail.
+  recorder, the activities and the allocations of each execution, and the broadcasts a story withholds or makes fail.
 - `Story.ts`: `Story.story` and `Story.make`, which gives the steps.
-- `SimulatedWorld.ts`: The worlds of the simulated chain, one per lane.
+- `SimulatedWorld.ts`: The worlds of the simulated chain: one per lane whose blocks the story closes, and the ones
+  whose chain closes its blocks by itself.
 - `confirmation.ts`, `replacement.ts`, `cancellation.ts`, `expiry.ts`, `failure.ts`, `refusal.ts`, `lanes.ts`: The
   stories, one file per behaviour family. `all.ts` lists them all.
 - `runner.ts`: `run(worlds, stories)`, typed for this layer.
@@ -27,7 +28,7 @@ a domain that has no transaction, and checks its imports. The transaction layer 
 ## Running
 
 ```sh
-# the simulated chain, with a Counter, a Lease and a None lane
+# the simulated chain, with a Counter, a Lease and a None lane, with and without `ManualBlocks`
 pnpm vitest run packages/workflow/test/TransactionWorkflow.stories.test.ts
 
 # Anvil and go-ethereum: a world whose variable is not set is skipped
@@ -52,7 +53,10 @@ A world lives in the package of its chain, in two files that this directory neve
 - `packages/<chain>/test/<Chain>Submission.stories.test.ts` holds `run([world], stories)`, with `stories` from
   `@effect-blockchain/workflow/test/stories/all` and `run` from `@effect-blockchain/workflow/test/stories/runner`.
 
-`packages/evm/test/utils/worlds.ts` is the model for a real node, and `SimulatedWorld.ts` for the three lanes. A world
+`packages/evm/test/utils/worlds.ts` is the model for a real node, and `SimulatedWorld.ts` for the three lanes and for
+a chain that closes its blocks by itself: `SimulatedWorld.selfMining` runs every story that does not require
+`ManualBlocks`, with a block every second of the test clock on each lane and a block every millisecond of real time
+on the `Counter` lane. A world
 never edits a story file. When a story cannot run on a node, the world declares the capability absent with its reason.
 When a step asserts something that is false on a chain for a reason no capability names, open an issue or a pull
 request on the vocabulary: do not work around it in the world.
@@ -80,8 +84,20 @@ sequencer, so that two stories share nothing but the node.
 - `until(spans)`: The wait of the world: real time with a poll and a timeout on a node.
 
 `Executions.make` answers `start`, `release`, `cancel`, `bump`, `outcome`, `executions`, `attempts`, `filler`,
-`events`, `activities`, `statusOf`, `broadcastAgain`, `nextSequence`, `withhold`, `deliver`, `refuseBroadcasts` and
-`until`. The world adds the methods of its node:
+`events`, `activities`, `allocations`, `statusOf`, `broadcastAgain`, `nextSequence`, `withhold`, `deliver`,
+`refuseBroadcasts` and `until`. Three of them are what a step waits on:
+
+- `activities.of(key)`: The activities of the execution of the key, in the order the workflow started them, each with
+  its journal name, whether it ended and its result. `activities.names()` and `activities.reused()` cover the whole
+  session, and only the end check reads them.
+- `allocations(key)`: What the memory sequencer did for the execution of the key: `Allocated`, `Released` and
+  `Abandoned`, on the same `order` as the hook events. An end is recorded before the sequencer is asked and an
+  allocation after it answered, so an allocation with a higher `order` than an end was given after it.
+- `cancel(key)`: Sends the signal and returns once the execution took it into account or ended. It returns at once for
+  an execution that is not started or that is held. A `bump` and a `cancel` that are both sent before the workflow
+  reads either cannot be told apart: send one, wait for what it does, then send the other.
+
+The world adds the methods of its node:
 
 - `produceBlock` (every world): With `ManualBlocks`, close one block with what the node holds and can land. Without it,
   wait until the head of the node moved by one block.
@@ -183,6 +199,20 @@ A step is one sentence in `Story.ts`, built with `step(kind, sentence, effect)` 
 the sentence. A step that uses a capability starts with `need("<Capability>")`. A `then` step waits with
 `session.until` for what the workflow does later, and reads once what must already be true. Do not lower an
 expectation to make a world pass: add a capability, and let the world declare it absent.
+
+A step must hold on a node that closes its blocks in real time, where the workflow and the chain move between two
+steps:
+
+- Wait on the key: the hook events of the key, or `session.activities.of(key)`. A second execution starts activities
+  with the journal names of the first, so the names of the whole session tell nothing.
+- Wait for the end of an activity, and read its result, when the next step depends on what it did. An activity that
+  started may still sign or send.
+- Count what a step already asserted, as `itIsIncluded` and `aReplacementIsSent` do, and accept an event that was told
+  before the step ran.
+- Order two executions by what orders them in the workflow: the lease, read with `session.allocations`. The final
+  hook event of an execution is emitted after its lease is released.
+- A step that reads a transaction waiting in the node starts with `need("ManualBlocks")`. Without it, read the hooks
+  with `then.theHooksWereToldBesideInclusions`, and assert in a step only what no block can change.
 
 ### Adding a capability
 

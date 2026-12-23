@@ -1,7 +1,7 @@
 // The part of a `World.Session` every chain shares: the real `TransactionWorkflow` over the `Submission` of a chain,
 // on the memory engine and the memory sequencer, with hooks that record every event. Its `broadcast` passes through
-// this module, which is where an attempt is withheld from the node and a broadcast is made to fail. A world adds its
-// node to it.
+// this module, which is where an attempt is withheld from the node and a broadcast is made to fail. Its sequencer
+// passes through it as well, which is where an allocation is recorded. A world adds its node to it.
 import type * as Submission from "@effect-blockchain/core/Submission"
 import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
 import { recordActivities } from "@effect-blockchain/workflow/test/utils/harness"
@@ -58,6 +58,7 @@ type Shared = Pick<
   | "filler"
   | "events"
   | "activities"
+  | "allocations"
   | "statusOf"
   | "broadcastAgain"
   | "nextSequence"
@@ -93,7 +94,14 @@ export const make = Effect.fnUntraced(function*<
   const activities = recordActivities()
   const until = options.until(activities.spans)
 
-  const events: Array<ChainEvent> = []
+  // the order of what the session records: the hook events and the allocations share it
+  let recorded = 0
+  const events: Array<{ readonly event: ChainEvent; readonly order: number }> = []
+  const record = (event: ChainEvent) => Effect.sync(() => void events.push({ event, order: recorded++ }))
+  // what the sequencer did, by execution id
+  const allocations: Array<World.Allocation & { readonly executionId: string }> = []
+  // the execution id of each key a step named
+  const ids = new Map<string, string>()
   // Every attempt signed, by key and hash, from the moment its `Signed` hook is entered: a held execution has one
   // before its event is recorded
   const raws = new Map<string, { readonly key: string; readonly filler: boolean; readonly attempt: A }>()
@@ -153,7 +161,7 @@ export const make = Effect.fnUntraced(function*<
 
   const hooks = TransactionHooks.layer((event) => {
     if (!transactions.isEvent(event)) return Effect.die("an event of another workflow")
-    if (event._tag !== "Signed") return Effect.sync(() => void events.push(event))
+    if (event._tag !== "Signed") return record(event)
     raws.set(`${event.key} ${attemptOf(event.signed).hash}`, {
       key: event.key,
       filler: event.filler,
@@ -166,12 +174,40 @@ export const make = Effect.fnUntraced(function*<
     const changed = event.filler || options.onSigned === undefined
       ? Effect.void
       : options.onSigned(event.key, intents.get(event.key) ?? "Succeeds", event.signed)
-    return Effect.andThen(Effect.andThen(held, changed), Effect.sync(() => void events.push(event)))
+    return Effect.andThen(Effect.andThen(held, changed), record(event))
   })
+  // The memory sequencer. An end is recorded before the sequencer is asked and an allocation after it answered, so
+  // that an allocation recorded after an end was given after it
+  const sequencer = Layer.effect(
+    Sequencer.Sequencer,
+    Effect.map(Sequencer.Sequencer, (inner) =>
+      Sequencer.Sequencer.of({
+        ...inner,
+        allocate: (allocation) =>
+          Effect.tap(inner.allocate(allocation), (sequence) =>
+            Effect.sync(() => {
+              if (sequence === undefined) return
+              allocations.push({ _tag: "Allocated", executionId: allocation.key, order: recorded++ })
+            })),
+        release: (allocation) =>
+          Effect.suspend(() => {
+            allocations.push({ _tag: "Released", executionId: allocation.key, order: recorded++ })
+            return inner.release(allocation)
+          }),
+        abandon: (allocation) =>
+          Effect.suspend(() => {
+            const order = recorded++
+            return Effect.tap(inner.abandon(allocation), (reclaimed) =>
+              Effect.sync(() => {
+                if (reclaimed) allocations.push({ _tag: "Abandoned", executionId: allocation.key, order })
+              }))
+          })
+      }))
+  ).pipe(Layer.provide(Sequencer.layerMemory))
   const context = yield* Layer.buildWithScope(
     transactions.layer.pipe(
       Layer.provideMerge(WorkflowEngine.layerMemory),
-      Layer.provideMerge(Layer.mergeAll(Sequencer.layerMemory, hooks, Layer.succeed(Tracer.Tracer, activities.tracer))),
+      Layer.provideMerge(Layer.mergeAll(sequencer, hooks, Layer.succeed(Tracer.Tracer, activities.tracer))),
       Layer.provideMerge(options.layer)
     ),
     scope
@@ -226,6 +262,21 @@ export const make = Effect.fnUntraced(function*<
     if (found === undefined) throw new Error(`${attempt.hash} is no attempt of this session`)
     return found.attempt
   }
+  const idOf = Effect.fnUntraced(function*(key: string) {
+    const id = ids.get(key) ?? (yield* Effect.provide(transactions.executionId(key), context))
+    ids.set(key, id)
+    return id
+  })
+  const activitiesOf = (key: string) => {
+    const id = ids.get(key)
+    return id === undefined ? [] : activities.of(id)
+  }
+  // Whether the execution of the key took its `cancel` signal into account: the signal won the race of an
+  // observation or of the wait for a lease, or an activity read it between two steps
+  const tookCancel = (key: string) => {
+    const id = ids.get(key)
+    return id !== undefined && activities.took(id, "cancel")
+  }
   // the lane and the status of an attempt do not read the intent
   const anyIntent = intentOf("", "Succeeds")
   const lane = submission.lane(anyIntent)
@@ -236,6 +287,7 @@ export const make = Effect.fnUntraced(function*<
     until,
     start: (key, { holdBeforeBroadcast = false, intent = "Succeeds" } = {}) =>
       Effect.gen(function*() {
+        yield* idOf(key)
         if (holdBeforeBroadcast) {
           holds.set(key, { reached: yield* Deferred.make<void>(), released: yield* Deferred.make<void>() })
         }
@@ -255,8 +307,23 @@ export const make = Effect.fnUntraced(function*<
         if (hold === undefined) return Effect.die(`the execution of ${key} is not held`)
         return Effect.asVoid(Deferred.succeed(hold.released, undefined))
       }),
-    cancel: (key) => TransactionWorkflow.cancel(transactions, { key }).pipe(Effect.provide(context)),
-    bump: (key, attempt) => TransactionWorkflow.bump(transactions, { key, attempt }).pipe(Effect.provide(context)),
+    cancel: (key) =>
+      Effect.gen(function*() {
+        yield* idOf(key)
+        yield* TransactionWorkflow.cancel(transactions, { key }).pipe(Effect.provide(context))
+        const started = fibers.get(key)
+        const hold = holds.get(key)
+        if (started === undefined || (hold !== undefined && !(yield* Deferred.isDone(hold.released)))) return
+        yield* until(
+          `the cancel of ${key} to be read`,
+          Effect.sync(() => tookCancel(key) || started.every((fiber) => fiber.pollUnsafe() !== undefined))
+        )
+      }),
+    bump: (key, attempt) =>
+      Effect.andThen(
+        idOf(key),
+        TransactionWorkflow.bump(transactions, { key, attempt }).pipe(Effect.provide(context))
+      ),
     outcome: (key) =>
       Effect.gen(function*() {
         const started = fibersOf(key)
@@ -285,8 +352,11 @@ export const make = Effect.fnUntraced(function*<
       })),
     attempts: (key) => signed(key, false),
     filler: (key) => signed(key, true)[0],
-    events: (key) => events.flatMap((event, order) => event.key === key ? [eventOf(event, order)] : []),
-    activities,
+    events: (key) => events.flatMap(({ event, order }) => event.key === key ? [eventOf(event, order)] : []),
+    activities: { of: activitiesOf, names: activities.names, reused: activities.reused },
+    allocations: (key) =>
+      allocations.flatMap(({ executionId, ...allocation }) => executionId === ids.get(key) ? [allocation] : [])
+        .sort((a, b) => a.order - b.order),
     statusOf: (attempt) =>
       Effect.suspend(() =>
         submission.observe({ intent: anyIntent, attempts: [raw(attempt)], sequence: attempt.sequence })

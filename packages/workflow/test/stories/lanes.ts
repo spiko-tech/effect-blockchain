@@ -31,9 +31,9 @@ export const runsOneExecutionAtATime = Story.story(
     yield* when.theWithheldBroadcastsReachTheNode("payment-1")
     yield* when.aBlockIsProduced()
     yield* then.theOriginalIsMined("payment-1")
-    // the lease is given back with the outcome of the first execution
+    // the lease is given back once the first execution has its outcome
     yield* then.itIsSentToTheNode("payment-2")
-    yield* then.itWasSignedOnlyAfterTheEndOf("payment-2", "payment-1")
+    yield* then.itWasSignedOnlyAfterTheReleaseOf("payment-2", "payment-1")
     yield* then.theyUseConsecutiveSequences("payment-1", "payment-2")
     yield* when.aBlockIsProduced()
     yield* then.theOriginalIsMined("payment-2")

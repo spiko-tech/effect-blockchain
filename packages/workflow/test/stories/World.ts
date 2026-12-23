@@ -114,7 +114,7 @@ export type Status = "Pending" | "NotFound" | "Included" | "Confirmed" | "Failed
 export interface Event {
   readonly _tag: TransactionHooks.TransactionEvent["_tag"]
   readonly key: string
-  // the position of the event among all the events of the session, from 0
+  // when the event was recorded, among the events and the allocations of the session: a higher one came later
   readonly order: number
   // the number of attempts signed when the event was emitted
   readonly attempt: number
@@ -125,6 +125,23 @@ export interface Event {
   readonly sequence?: TransactionHooks.SequenceDisposition
   readonly signed?: Attempt
   readonly filler?: boolean
+}
+
+// One activity of an execution, by its journal name, as `observe/1/1`. `ended`: it gave its result, which is
+// `result`. An activity that a signal interrupted, as an observation, never ends
+export interface Activity {
+  readonly name: string
+  readonly ended: boolean
+  readonly result: unknown
+}
+
+// What the sequencer did for an execution on a lane with sequences. `Allocated` is recorded when `allocate` answers,
+// `Released` and `Abandoned` when the sequencer is asked: an allocation with a higher `order` than an end was given
+// after it
+export interface Allocation {
+  readonly _tag: "Allocated" | "Released" | "Abandoned"
+  // on the same scale as the `order` of an `Event`
+  readonly order: number
 }
 
 export type Outcome =
@@ -193,6 +210,9 @@ export interface Session {
     options?: { readonly holdBeforeBroadcast?: boolean | undefined; readonly intent?: Intent | undefined }
   ) => Effect.Effect<void>
   readonly release: (key: string) => Effect.Effect<void>
+  // Sends the `cancel` signal, and returns once the execution took it into account or ended: what the chain does next
+  // meets a cancelled execution. It returns at once for an execution that is not started or that is held, which reads
+  // the signal later
   readonly cancel: (key: string) => Effect.Effect<void>
   // sends the `bump` signal for the attempt number `attempt`
   readonly bump: (key: string, attempt: number) => Effect.Effect<void>
@@ -204,8 +224,16 @@ export interface Session {
   readonly attempts: (key: string) => ReadonlyArray<Attempt>
   readonly filler: (key: string) => Attempt | undefined
   readonly events: (key: string) => ReadonlyArray<Event>
-  // the journal keys the engine was asked for, and the ones asked twice in one run of a workflow body
-  readonly activities: { readonly names: () => ReadonlyArray<string>; readonly reused: () => ReadonlyArray<string> }
+  // `of`: the activities of the execution of the key, in the order the workflow started them. `names` and `reused`:
+  // the journal names the engine was asked for in the whole session, and the ones asked twice in one run of a
+  // workflow body. A step reads `of`, and the end check reads the other two
+  readonly activities: {
+    readonly of: (key: string) => ReadonlyArray<Activity>
+    readonly names: () => ReadonlyArray<string>
+    readonly reused: () => ReadonlyArray<string>
+  }
+  // what the sequencer did for the execution of the key, in order: nothing on a `None` lane
+  readonly allocations: (key: string) => ReadonlyArray<Allocation>
 
   // reads one attempt alone, with the `observe` of the chain adapter
   readonly statusOf: (attempt: Attempt) => Effect.Effect<Status>
