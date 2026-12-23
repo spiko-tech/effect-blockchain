@@ -5,12 +5,14 @@ import { SolanaGenesisHash } from "@effect-blockchain/solana/SolanaNetwork"
 import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import * as SolanaSigner from "@effect-blockchain/solana/SolanaSigner"
+import type * as Provider from "@effect-blockchain/workflow/test/stories/Provider"
 import {
   createKeyPairFromPrivateKeyBytes,
   getAddressFromPublicKey,
   getBase58Decoder,
   getBase58Encoder
 } from "@solana/kit"
+import * as Arr from "effect/Array"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
@@ -34,10 +36,11 @@ const call = (endpoint: string, method: string, params: ReadonlyArray<Schema.Jso
   ).pipe(Effect.map((reply) => Schema.decodeUnknownSync(Reply)(reply).result))
 
 // The relayer and the RPC of one node of a local cluster, which has its own genesis hash. `relayer` is what
-// `SolanaRelayer.layer` takes
+// `SolanaRelayer.layer` takes. With a `provider`, the requests go to its endpoints in place of the node
 export const layerOf = (
   endpoint: { readonly name: string; readonly url: string },
-  relayer?: Parameters<typeof SolanaRelayer.layer>[0]
+  relayer?: Parameters<typeof SolanaRelayer.layer>[0],
+  provider?: Provider.Provider
 ) =>
   Layer.unwrap(Effect.map(call(endpoint.url, "getGenesisHash", []), (genesisHash) =>
     SolanaRelayer.layer(relayer).pipe(
@@ -47,7 +50,11 @@ export const layerOf = (
           genesisHash: Schema.decodeSync(SolanaGenesisHash)(genesisHash),
           confirmations: 0
         },
-        endpoints: [{ name: endpoint.name, url: Redacted.make(endpoint.url) }]
+        endpoints: Arr.map(
+          provider?.endpoints ?? Arr.of(endpoint),
+          ({ name, url }) => ({ name, url: Redacted.make(url) })
+        ),
+        ...provider?.rpc
       })),
       Layer.provide(FetchHttpClient.layer)
     )))

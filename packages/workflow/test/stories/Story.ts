@@ -8,13 +8,17 @@ import * as Effect from "effect/Effect"
 import * as Predicate from "effect/Predicate"
 import type * as Scope from "effect/Scope"
 import * as Core from "./core/Story.ts"
+import type * as FaultProxy from "./FaultProxy.ts"
 import * as World from "./World.ts"
 
 export type Story = Core.Story<World.Capability, World.World>
 
 export const story: (
   name: string,
-  options: { readonly requires?: ReadonlyArray<World.Capability> | undefined },
+  options: {
+    readonly requires?: ReadonlyArray<World.Capability> | undefined
+    readonly knownFailure?: Core.KnownFailure<World.Capability> | undefined
+  },
   run: Effect.Effect<void, never, World.World | Scope.Scope>
 ) => Story = Core.story
 
@@ -193,6 +197,97 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         "given",
         "a node that refuses the next broadcast with a final error",
         Effect.andThen(need("RefuseBroadcastForGood"), session.refuseBroadcasts(1, "Final"))
+      ),
+    // The node takes the transaction and the workflow gets no answer: the connection closes, or nothing comes back
+    // before the timeout of the request
+    aProviderThatLosesTheAnswerOfTheNextBroadcast: (how: "Close" | "Hang") =>
+      step(
+        "given",
+        `a provider that sends the next broadcast to the node and ${
+          how === "Close" ? "closes the connection before the answer" : "never answers it"
+        }`,
+        Effect.andThen(
+          need("ProviderFaults"),
+          session.provider.fail("Broadcast", { _tag: "LoseAnswer", how }, { times: 1 })
+        )
+      ),
+    aProviderThatNeverForwardsTheNextBroadcast: () =>
+      step(
+        "given",
+        "a provider that lets the next broadcast time out and never sends it to the node",
+        Effect.andThen(
+          need("ProviderFaults"),
+          session.provider.fail("Broadcast", { _tag: "Drop", how: "Hang" }, { times: 1 })
+        )
+      ),
+    // `ForOneCall`: as many requests as one call of the chain layer sends before it gives up, so that only a retry of
+    // the workflow gets through
+    aProviderThatAnswers: (status: number, role: World.ProviderRole, requests: number | "ForOneCall") =>
+      step(
+        "given",
+        `a provider that answers HTTP ${status} to the next ${
+          requests === "ForOneCall" ? "requests of one call, retries included," : requests
+        } of ${role}`,
+        Effect.andThen(
+          need("ProviderFaults"),
+          Effect.suspend(() =>
+            session.provider.fail(role, { _tag: "Status", status }, {
+              times: requests === "ForOneCall" ? session.provider.requestsPerCall : requests
+            })
+          )
+        )
+      ),
+    // a JSON-RPC error object as a provider words it, in a reply of the HTTP status it uses
+    aProviderThatAnswersAnError: (
+      role: World.ProviderRole,
+      error: FaultProxy.ErrorObject,
+      options: { readonly status?: number | undefined; readonly requests: number }
+    ) =>
+      step(
+        "given",
+        `a provider that answers the JSON-RPC error ${error.code} (${error.message})${
+          options.status === undefined ? "" : ` with HTTP ${options.status}`
+        } to the next ${options.requests} of ${role}`,
+        Effect.andThen(
+          need("ProviderFaults"),
+          session.provider.fail(role, { _tag: "Error", error, status: options.status }, { times: options.requests })
+        )
+      ),
+    aProviderThatLagsBehindTheNode: () =>
+      step(
+        "given",
+        "a provider that lags behind the node: it answers the head, the sequence and the transactions it knew",
+        Effect.andThen(need("StaleProvider"), session.provider.lag())
+      ),
+    // two nodes behind one URL: the head and the sequence come from the node, and the transactions from a node that
+    // lags, which is the worst a load balancer can do to an adapter that reads them in separate requests
+    aProviderWhoseTransactionReadsLagBehindItsHead: () =>
+      step(
+        "given",
+        "a load-balanced provider that reads the head and the sequence on the node, and the transactions on a node" +
+          " that lags",
+        Effect.andThen(need("StaleProvider"), session.provider.lag("Transaction"))
+      ),
+    aLoadBalancedProviderWithAStaleNode: (first: "Live" | "Stale") =>
+      step(
+        "given",
+        `a load-balanced provider whose reads alternate between the node and a node that lags, the ${
+          first === "Live" ? "node" : "lagging one"
+        } first`,
+        Effect.andThen(need("StaleProvider"), session.provider.alternate(first))
+      ),
+    twoEndpointsWhereTheFirstIsDown: (how: "Close" | 503) =>
+      step(
+        "given",
+        `two endpoints where the first ${how === "Close" ? "closes every connection" : "answers HTTP 503"}`,
+        Effect.andThen(
+          need("TwoEndpoints"),
+          session.provider.fail(
+            "Any",
+            how === "Close" ? { _tag: "Drop", how: "Close" } : { _tag: "Status", status: 503 },
+            { endpoint: 0 }
+          )
+        )
       )
   }
 
@@ -259,6 +354,12 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         "when",
         `the broadcasts of ${key} reach the node after all`,
         Effect.andThen(need("WithholdBroadcast"), session.deliver(key))
+      ),
+    theProviderCatchesUp: () =>
+      step(
+        "when",
+        "the provider catches up with the node",
+        Effect.andThen(need("StaleProvider"), session.provider.recover)
       ),
     anotherTransactionUsesTheSequenceOf: (key: string) =>
       step(
@@ -730,6 +831,128 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         "then",
         `${later} holds the sequence after the one of ${earlier}`,
         Effect.sync(() => expect(sequenceOf(later)).toBe(sequenceOf(earlier) + BigInt(1)))
+      ),
+    // The invariants of a submission that ended `Confirmed`, read on the node itself: one transaction among the
+    // attempts and the filler is in a confirmed block, the outcome names it, none of the others can be told apart
+    // from a transaction that never landed, and the account moved by one sequence
+    exactlyOneTransactionIsOnChain: (key: string) =>
+      step(
+        "then",
+        `exactly one transaction of ${key} is on the node, the outcome names it, and no sequence is left unused`,
+        Effect.gen(function*() {
+          const outcome = yield* outcomeOf(key)
+          const filler = session.filler(key)
+          const all = [...session.attempts(key), ...(filler === undefined ? [] : [filler])].map(observe)
+          const statuses = yield* Effect.forEach(all, session.statusOf)
+          const landed = all.filter((_, index) => statuses[index] === "Confirmed")
+          expect(outcome).toMatchObject({ _tag: "Confirmed", hash: landed[0]?.hash })
+          expect(landed).toHaveLength(1)
+          for (const status of statuses.filter((each) => each !== "Confirmed")) {
+            expect(["SequenceTaken", "NotFound", "Expired"]).toContain(status)
+          }
+          const { sequence } = first(key)
+          if (sequence !== undefined) expect(yield* session.nextSequence).toBe(sequence + BigInt(1))
+        })
+      ),
+    // what the provider received of a role, and what it sent on to the node
+    theProviderReceived: (
+      role: World.ProviderRole,
+      expected: { readonly requests: number; readonly forwarded: number; readonly endpoint?: number | undefined }
+    ) =>
+      step(
+        "then",
+        `the provider received ${expected.requests} of ${role}, and the node ${expected.forwarded} of them`,
+        Effect.gen(function*() {
+          yield* need("ProviderFaults")
+          const received = session.provider.received(role, expected.endpoint)
+          expect({ requests: received.length, forwarded: received.filter(({ forwarded }) => forwarded).length })
+            .toStrictEqual({ requests: expected.requests, forwarded: expected.forwarded })
+        })
+      ),
+    // The first broadcast the provider received reached the node, its answer did not reach the workflow, and the
+    // broadcast activity of the first attempt ended: a block now finds the transaction in the node
+    theNodeTookTheBroadcastWhoseAnswerWasLost: (key: string) =>
+      step(
+        "then",
+        `the node took the first broadcast of ${key}, whose answer the workflow never got`,
+        Effect.gen(function*() {
+          yield* need("ProviderFaults")
+          yield* session.until(
+            `the end of the broadcast of ${key}`,
+            Effect.sync(() => activities(key, "broadcast/1/").some(({ ended }) => ended))
+          )
+          expect(session.provider.received("Broadcast")[0]).toMatchObject({ forwarded: true, answered: false })
+        })
+      ),
+    theNodeNeverGotTheFirstBroadcast: () =>
+      step(
+        "then",
+        "the node never got the first broadcast",
+        Effect.gen(function*() {
+          yield* need("ProviderFaults")
+          expect(session.provider.received("Broadcast")[0]).toMatchObject({ forwarded: false, answered: false })
+        })
+      ),
+    // the first endpoint sent nothing to the node, and the second one sent it the broadcast
+    itWentThroughTheSecondEndpoint: () =>
+      step(
+        "then",
+        "the node got nothing from the first endpoint, and the broadcast from the second",
+        Effect.gen(function*() {
+          yield* need("TwoEndpoints")
+          expect(session.provider.received("Any", 0).length).toBeGreaterThan(0)
+          expect(session.provider.received("Any", 0).filter(({ forwarded }) => forwarded)).toStrictEqual([])
+          expect(session.provider.received("Broadcast", 1).filter(({ forwarded }) => forwarded).length)
+            .toBeGreaterThan(0)
+        })
+      ),
+    // The transaction of the key is in a confirmed block of the node, which the provider does not show. The workflow
+    // reads the provider `reads` more times, and sends the attempt again when the story gave a `rebroadcastAfter`:
+    // it ends nothing, signs nothing and tells its hooks nothing new
+    itConcludesNothingWhileTheProviderLags: (key: string, options: { readonly rebroadcast: boolean }) =>
+      step(
+        "then",
+        `the node confirms the transaction of ${key}, and the workflow concludes nothing from the lagging provider${
+          options.rebroadcast ? ", which it sends the transaction again" : ""
+        }`,
+        Effect.gen(function*() {
+          yield* need("StaleProvider")
+          const attempt = observe(first(key))
+          yield* status(attempt, "Confirmed")
+          const lagging = () => session.provider.received("Any").filter(({ view }) => view === "Stale").length
+          const rebroadcasts = () => activities(key, "rebroadcast/").filter(({ ended }) => ended).length
+          const before = { reads: lagging(), rebroadcasts: rebroadcasts() }
+          const execution = () => session.executions().find((each) => each.key === key)
+          // An execution that ended stops reading: the wait ends there, for the assertion below to say what it concluded
+          yield* session.until(
+            `ten more reads of the lagging provider for ${key}`,
+            Effect.sync(() =>
+              execution()?.ended === true ||
+              (lagging() >= before.reads + 10 && (!options.rebroadcast || rebroadcasts() > before.rebroadcasts))
+            )
+          )
+          expect(execution()?.ended === true ? yield* session.outcome(key) : "no conclusion").toBe("no conclusion")
+          expect(session.attempts(key)).toStrictEqual([attempt])
+          expect(tags(key)).toStrictEqual(["Prepared", "Signed", "Broadcast"])
+        })
+      ),
+    // The transaction of the key is in a block that is not confirmed yet, and the workflow reads the lagging node of
+    // the provider ten more times: each of those reads knows nothing of the transaction
+    itStaysIncludedThroughTheLaggingReads: (key: string) =>
+      step(
+        "then",
+        `the workflow reads the lagging node ten more times while the transaction of ${key} waits for its confirmations`,
+        Effect.gen(function*() {
+          yield* need("StaleProvider")
+          expect(yield* session.statusOf(observe(first(key)))).toBe("Included")
+          const lagging = () => session.provider.received("Any").filter(({ view }) => view === "Stale").length
+          const before = lagging()
+          yield* session.until(
+            `ten more reads of the lagging node for ${key}`,
+            Effect.sync(() => lagging() >= before + 10)
+          )
+          expect(yield* session.statusOf(first(key))).toBe("Included")
+        })
       ),
     theAccountMovedPast: (key: string) =>
       step(

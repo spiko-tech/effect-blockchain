@@ -8,6 +8,7 @@ import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
 import type * as Core from "./core/Story.ts"
+import type * as FaultProxy from "./FaultProxy.ts"
 
 // What a world can do. A story names the ones it requires. `README.md` states what each one promises
 export type Capability =
@@ -41,6 +42,17 @@ export type Capability =
   | "FailAtPrepare"
   // a transaction of the account that is no attempt of the workflow lands at the sequence of one
   | "ForeignTransaction"
+  // a provider stands between the workflow and the node, and the story makes its requests fail
+  | "ProviderFaults"
+  // that provider can answer its reads as a node that stopped following the chain
+  | "StaleProvider"
+  // the chain layer has two endpoints, each behind a provider of its own
+  | "TwoEndpoints"
+  // `prepare` sends a read no other step sends, which the provider can fail alone
+  | "PrepareReads"
+  // The answer of the node to the read of a transaction carries the head of the node that answered, so an answer of
+  // a node that lags behind another one of its provider shows it
+  | "HeadInAnswers"
 
 export const capabilities: ReadonlyArray<Capability> = [
   "CounterLane",
@@ -60,8 +72,22 @@ export const capabilities: ReadonlyArray<Capability> = [
   "RefuseBroadcastForGood",
   "FailInBlock",
   "FailAtPrepare",
-  "ForeignTransaction"
+  "ForeignTransaction",
+  "ProviderFaults",
+  "StaleProvider",
+  "TwoEndpoints",
+  "PrepareReads",
+  "HeadInAnswers"
 ]
+
+// the decision of a world of a real node that `Provider.withProxy` does not decorate
+export const withoutProvider = {
+  ProviderFaults: "this world has no proxy in front of its node",
+  StaleProvider: "this world has no proxy in front of its node",
+  TwoEndpoints: "this world has no proxy in front of its node",
+  PrepareReads: "this world has no proxy in front of its node",
+  HeadInAnswers: "this world has no proxy in front of its node"
+} as const
 
 type Lane = Submission.Lane["_tag"]
 
@@ -186,6 +212,38 @@ export type Intent = "Succeeds" | "FailsInBlock" | "FailsAtPrepare"
 // `isFinal` of the chain accepts the error. `Swallowed`: the broadcast succeeds and nothing was sent
 export type Refusal = "Retryable" | "AnswerLost" | "Final" | "Swallowed"
 
+// The requests of the workflow a step names, whatever the chain calls them. `Broadcast` sends a transaction,
+// `Sequence` reads the next sequence of the account for an allocation, `Prepare` is a read only `prepare` makes,
+// `Transaction` reads one transaction by its hash, and `Any` is every request
+export type ProviderRole = "Broadcast" | "Sequence" | "Prepare" | "Transaction" | "Any"
+
+// What a session scripts of the provider between its workflow and the node: `ProviderFaults`, `StaleProvider` and
+// `TwoEndpoints`. An `endpoint` is the place of an endpoint in the list of the chain layer, from 0: every endpoint
+// when it is not given
+export interface Provider {
+  // how many endpoints the chain layer has
+  readonly endpoints: number
+  // the requests one call of the chain layer sends to an endpoint that keeps failing, before it gives up
+  readonly requestsPerCall: number
+  // The next `times` requests of the role fail with `fault` at each endpoint, and every later one when `times` is
+  // not given
+  readonly fail: (
+    role: ProviderRole,
+    fault: FaultProxy.Fault,
+    options?: { readonly times?: number | undefined; readonly endpoint?: number | undefined }
+  ) => Effect.Effect<void>
+  // `StaleProvider`: every endpoint answers its reads as a node that stopped following the chain now. With `only`,
+  // that node answers the reads of the role alone, and the node of the world the other ones
+  readonly lag: (only?: ProviderRole) => Effect.Effect<void>
+  // `StaleProvider`: the reads of every endpoint alternate between the node and a node that stopped following the
+  // chain now, and `first` answers the next one
+  readonly alternate: (first: "Live" | "Stale") => Effect.Effect<void>
+  // every endpoint forwards every request again: no fault is left, and the node answers the reads
+  readonly recover: Effect.Effect<void>
+  // the requests of the role an endpoint received since the session opened
+  readonly received: (role: ProviderRole, endpoint?: number) => ReadonlyArray<FaultProxy.Received>
+}
+
 export interface Options {
   // blocks under the head before a block is confirmed, 0 by default
   readonly confirmations?: number | undefined
@@ -235,11 +293,11 @@ export interface Session {
   // what the sequencer did for the execution of the key, in order: nothing on a `None` lane
   readonly allocations: (key: string) => ReadonlyArray<Allocation>
 
-  // reads one attempt alone, with the `observe` of the chain adapter
+  // reads one attempt alone, with the `observe` of the chain adapter, on the node itself
   readonly statusOf: (attempt: Attempt) => Effect.Effect<Status>
   // sends the attempt again with the `broadcast` of the chain adapter
   readonly broadcastAgain: (attempt: Attempt) => Effect.Effect<Answer>
-  // the next sequence the chain accepts for the account, `undefined` on a chain without sequences
+  // the next sequence the node accepts for the account, `undefined` on a chain without sequences
   readonly nextSequence: Effect.Effect<bigint | undefined>
 
   // The chain goes one block further. With `ManualBlocks` it closes one block with what the node holds and can
@@ -269,6 +327,8 @@ export interface Session {
   // `ForeignTransaction`: a transaction of the account that is no attempt lands at the sequence of the first attempt
   // of the key, in a confirmed block. The story withholds the attempts of the key first, so the node holds no rival
   readonly useSequence: (key: string) => Effect.Effect<void>
+  // the provider between the workflow and the node. Every method of it dies in a world without `ProviderFaults`
+  readonly provider: Provider
 
   // Waits for `condition`, in the time of the world: the test clock on a simulated chain, real time on a node. It
   // dies naming `what` when the wait is too long

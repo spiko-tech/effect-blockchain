@@ -28,18 +28,44 @@ export interface Definition<Capability extends string, World> extends Capabiliti
 }
 
 // A named story. `requires` lists the capabilities its steps use: a world that lacks one reports the story as
-// skipped, with the reason
+// skipped, with the reason. `knownFailure` is the defect that makes the story fail today: the runner reports it as
+// skipped with that reason, and runs it when `STORIES_KNOWN_FAILURES` is set. With `unless`, the defect only shows in
+// a world that lacks that capability, and the story runs in the other ones
+export interface KnownFailure<Capability extends string> {
+  readonly reason: string
+  readonly unless?: Capability | undefined
+}
+
 export interface Story<Capability extends string, World> {
   readonly name: string
   readonly requires: ReadonlyArray<Capability>
+  readonly knownFailure?: KnownFailure<Capability> | undefined
   readonly run: Effect.Effect<void, never, World | Scope.Scope>
 }
 
 export const story = <Capability extends string, World>(
   name: string,
-  options: { readonly requires?: ReadonlyArray<Capability> | undefined },
+  options: {
+    readonly requires?: ReadonlyArray<Capability> | undefined
+    readonly knownFailure?: KnownFailure<Capability> | undefined
+  },
   run: Effect.Effect<void, never, World | Scope.Scope>
-): Story<Capability, World> => ({ name, requires: options.requires ?? [], run })
+): Story<Capability, World> => ({
+  name,
+  requires: options.requires ?? [],
+  ...(options.knownFailure === undefined ? {} : { knownFailure: options.knownFailure }),
+  run
+})
+
+// the defect that makes `story` fail in `world` today
+export const knownFailure = <Capability extends string>(
+  story: { readonly knownFailure?: KnownFailure<Capability> | undefined },
+  world: Capabilities<Capability>
+): string | undefined =>
+  story.knownFailure === undefined ||
+    (story.knownFailure.unless !== undefined && world.capabilities.has(story.knownFailure.unless))
+    ? undefined
+    : story.knownFailure.reason
 
 // why `world` cannot run `story`: one line per capability it lacks
 export const unmet = <Capability extends string>(

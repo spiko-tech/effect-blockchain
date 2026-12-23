@@ -15,7 +15,10 @@ import * as StarknetRpc from "@effect-blockchain/starknet/StarknetRpc"
 import * as StarknetSigner from "@effect-blockchain/starknet/StarknetSigner"
 import * as StarknetSubmission from "@effect-blockchain/starknet/StarknetSubmission"
 import * as Executions from "@effect-blockchain/workflow/test/stories/Executions"
+import * as FaultProxy from "@effect-blockchain/workflow/test/stories/FaultProxy"
+import * as Provider from "@effect-blockchain/workflow/test/stories/Provider"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
+import * as Arr from "effect/Array"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
@@ -139,20 +142,27 @@ const account = Effect.fnUntraced(function*(
   { confirmations, kind, node }: Pick<Options, "kind" | "node"> & { readonly confirmations: number }
 ) {
   const network = StarknetNetwork.make(node.network)
-  const chain = yield* Layer.build(
+  const chainOf = (provider?: Provider.Provider) =>
     StarknetRelayer.layer({ confirmations, feeMultiplier: node.feeMultiplier }).pipe(
       Layer.provideMerge(
         StarknetRpc.layer({
           network,
-          endpoints: [{ name: node.name, url: Redacted.make(node.url) }],
+          endpoints: Arr.map(
+            provider?.endpoints ?? Arr.of(node),
+            ({ name, url }) => ({ name, url: Redacted.make(url) })
+          ),
           // a refusal the node words as an unexpected error is answered at once
-          retries: 0
+          retries: 0,
+          ...provider?.rpc
         })
       ),
       Layer.provide(FetchHttpClient.layer),
       Layer.orDie
     )
-  )
+  const chain = yield* Layer.build(chainOf())
+  // what the workflow runs on: the provider of the world when it has one
+  const provider = yield* Provider.Current
+  const provided = provider === undefined ? chain : yield* Layer.build(chainOf(provider))
   const relayer = yield* Effect.provide(StarknetRelayer.StarknetRelayer, chain)
   const rpc = yield* Effect.provide(StarknetRpc.StarknetRpc, chain)
 
@@ -211,7 +221,7 @@ const account = Effect.fnUntraced(function*(
     yield* executed(deployment.hash)
     yield* node.produceBlock(Effect.succeed([]))
   }
-  return { network, chain, relayer, address, signer, funder, to, executed }
+  return { network, chain, provided, relayer, address, signer, funder, to, executed }
 })
 
 // What the node answers to the filler of `StarknetSubmission.fill`, signed at the nonce of a new account of `kind`:
@@ -247,7 +257,7 @@ const fillAnswer = ({ fillerCalls, kind, node }: Options) =>
 const open = ({ fillerCalls, kind, node }: Options) =>
   Effect.fnUntraced(function*(options: World.Options = {}) {
     refused.length = 0
-    const { address, chain, executed, funder, network, relayer, signer, to } = yield* account({
+    const { address, chain, executed, funder, network, provided, relayer, signer, to } = yield* account({
       node,
       kind,
       confirmations: options.confirmations ?? 0
@@ -369,7 +379,8 @@ const open = ({ fillerCalls, kind, node }: Options) =>
           })
         },
         onSigned: (_key, intent) => intent === "FailsInBlock" ? approve(BigInt(0)) : Effect.void,
-        layer: Layer.succeedContext(chain),
+        layer: Layer.succeedContext(provided),
+        direct: Layer.succeedContext(chain),
         until
       })
     const made = yield* makeExecutions()
@@ -444,8 +455,52 @@ const definitionOf = (
 
 // what no Starknet node has, whatever it is
 const STARKNET = {
-  Expiry: "a Starknet transaction carries no expiry: it is valid until its nonce is used"
+  Expiry: "a Starknet transaction carries no expiry: it is valid until its nonce is used",
+  ...World.withoutProvider
 } as const
+
+// the params of `starknet_getNonce`, as `StarknetRpc` sends them: a block tag or a block number
+const NonceParams = Schema.Struct({
+  block_id: Schema.Union([Schema.String, Schema.Struct({ block_number: Schema.Number })]),
+  contract_address: Schema.String
+})
+
+// `TXN_HASH_NOT_FOUND` and, for a block a lagging node has not reached, `BLOCK_NOT_FOUND` (24) of the Starknet JSON-RPC
+// spec v0.10 (starknet_api_openrpc.json)
+const hashNotFound = () => new FaultProxy.ErrorReply({ code: 29, message: "Transaction hash not found" })
+
+// What `Provider.withProxy` needs of a Starknet node: the methods `StarknetRelayer` sends for each role, and the reads
+// a node that lags answers from its own head. Such a node reads a nonce at that head, and answers an error for a
+// transaction it has not seen yet
+export const providerOf = (upstream: string): Provider.Options => ({
+  upstream,
+  headInAnswers: {
+    absent: "`starknet_getTransactionStatus` answers `TXN_HASH_NOT_FOUND` for a transaction the node does not know," +
+      " without the head of that node"
+  },
+  methods: {
+    broadcast: ["starknet_addInvokeTransaction"],
+    sequence: ["starknet_getNonce"],
+    prepare: ["starknet_estimateFee"],
+    transaction: ["starknet_getTransactionStatus", "starknet_getTransactionReceipt"],
+    freeze: [{ method: "starknet_blockNumber" }],
+    stale: {
+      starknet_blockNumber: "Frozen",
+      starknet_getNonce: {
+        atHead: async (frozen, { params }) => {
+          const { block_id: block, contract_address: address } = Schema.decodeUnknownSync(NonceParams)(params)
+          const head = Number(await frozen("starknet_blockNumber"))
+          if (typeof block === "string") return { block_id: { block_number: head }, contract_address: address }
+          return block.block_number <= head
+            ? params
+            : new FaultProxy.ErrorReply({ code: 24, message: "Block not found" })
+        }
+      },
+      starknet_getTransactionStatus: { unknown: hashNotFound },
+      starknet_getTransactionReceipt: { unknown: hashNotFound }
+    }
+  }
+})
 
 // what the account contract decides
 const fillOf = (kind: Accounts.AccountKind, fillerCalls: Options["fillerCalls"]) =>
@@ -492,7 +547,7 @@ const devnet = (url: string): Node => {
   }
 }
 
-const devnetUrl = process.env.STARKNET_DEVNET_DEMAND_RPC_URL ?? ""
+export const devnetUrl = process.env.STARKNET_DEVNET_DEMAND_RPC_URL ?? ""
 
 // devnet executes a transaction when it receives it, into the block being built, and keeps no other one
 const NO_MEMPOOL = "starknet-devnet has no mempool: it executes a transaction into the block being built when it" +

@@ -24,6 +24,9 @@ a domain that has no transaction, and checks its imports. The transaction layer 
   whose chain closes its blocks by itself.
 - `confirmation.ts`, `replacement.ts`, `cancellation.ts`, `expiry.ts`, `failure.ts`, `refusal.ts`, `lanes.ts`: The
   stories, one file per behaviour family. `all.ts` lists them all.
+- `FaultProxy.ts`, `Provider.ts`, `outage.ts`: A JSON-RPC provider that fails in front of a real node, the decorator
+  that puts it in front of the node of a world, and the stories of such a provider. See
+  [A provider that fails](#a-provider-that-fails).
 - `runner.ts`: `run(worlds, stories)`, typed for this layer, with `explore` and `replay`.
 - `exploration/`: [The exploration](#the-exploration) of the workflow: its world, its actions, its invariants and the
   sequences it found.
@@ -37,6 +40,9 @@ pnpm vitest run packages/workflow/test/TransactionWorkflow.stories.test.ts
 # Anvil and go-ethereum: a world whose variable is not set is skipped
 ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
 GETH_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+
+# the stories of a provider that fails, on go-ethereum behind a proxy
+GETH_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.provider.stories.test.ts
 ```
 
 Add `--reporter=verbose` to read which stories a world skips, and why. A failing story prints its steps:
@@ -148,6 +154,17 @@ on it. The lane gives `CounterLane` and `Sequences`, `LeaseLane` and `Sequences`
 - `FailAtPrepare`: `intentOf(key, "FailsAtPrepare")` gives an intent whose `prepare` fails with an error the `isFinal`
   of the chain accepts.
 - `ForeignTransaction`: `useSequence` above.
+- `ProviderFaults`: A provider stands between the workflow and the node, and `session.provider.fail` makes its next
+  requests of a role fail. The node of the world stays healthy, and the world reads it without the provider.
+- `StaleProvider`: `session.provider.lag` and `alternate` make that provider answer its reads as a node that stopped
+  following the chain when the step ran, until `recover`.
+- `TwoEndpoints`: The chain layer of the session has two endpoints, each behind a provider of its own.
+- `PrepareReads`: `prepare` sends a read no other step of the workflow sends, so a story can fail it alone.
+- `HeadInAnswers`: The answer of the node to the read of a transaction carries the head of the node that answered, as
+  the `context.slot` of Solana and the `latestLedger` of Stellar RPC.
+
+`Provider.withProxy` decides the last five. A world of a real node spreads `World.withoutProvider` in its `absent`,
+and the simulated worlds give their own reason.
 
 An absent capability has a reason that names the cause in the chain or in its node, in one clause, as in
 `Expiry: "an EVM transaction carries no expiry: it is valid until its nonce is used"`. The runner prints it next to
@@ -163,6 +180,71 @@ chain: the finality of a block, and the expiry of an attempt for `passValidity`.
 ### A world whose node is not here
 
 Set `disabled` to the reason, as `"SOLANA_RPC_URL is not set"`. The runner skips the suite and prints the reason.
+
+## A provider that fails
+
+`FaultProxy.start({ upstream })` starts an HTTP server of `node:http` in front of the JSON-RPC endpoint of a node. It
+forwards every POST unchanged, and relays the bytes of the answer, until a story scripts a fault. It knows no chain:
+the names of the methods come from the world. `FaultProxy.test.ts` tests it without a node.
+
+A rule names a method, or `"*"`, the requests it leaves alone (`skip`) and the ones it applies to (`times`):
+
+| Fault                         | What the client sees                                                             | The node                              |
+| ----------------------------- | -------------------------------------------------------------------------------- | ------------------------------------- |
+| `LoseAnswer` with `Close`     | a transport error                                                                | received the request and did the work |
+| `LoseAnswer` with `Hang`      | no answer: its own timeout                                                       | received the request and did the work |
+| `Drop` with `Close` or `Hang` | a transport error, or its own timeout                                            | received nothing                      |
+| `Status`                      | an HTTP status, with an empty body or the JSON body given, and the headers given | received nothing                      |
+| `Error`                       | a JSON-RPC error object, in a reply of status 200 or of the status given         | received nothing                      |
+| `Delay`                       | the answer of the node, later                                                    | received the request later            |
+
+`show("Stale")` freezes a view of the node: the head as the node answers it at that moment, the state read at that
+head, and no transaction sent since. `show("Alternate")` answers each read with the node or with the frozen view, as
+two nodes behind a load balancer, in an order that is the same on every run. With a list of methods, the frozen view
+answers these alone: the head comes from the node and the transactions from the lagging one. A world gives the
+methods of its chain: the reads of the head (`freeze`), and how a lagging node answers each read (`stale`).
+
+A batch is answered entry by entry, and a fault that ends the HTTP exchange of one entry ends the one of its batch.
+
+### Decorating a world
+
+`Provider.withProxy(world, options)` gives the world of a real node a provider: one proxy in front of `upstream`,
+and a second one in front of `second`, the same node or another one, for `TwoEndpoints`. The name of the world says
+so, as `go-ethereum behind a provider with two endpoints`. The chain layer of that world has a timeout of 2 seconds,
+2 retries and 50 milliseconds between them, so that a story can wait for a timeout.
+
+A world takes part in three places, as `packages/evm/test/utils/worlds.ts` does:
+
+- It exports the `Provider.Options` of its chain: the methods behind each role (`broadcast`, `sequence`, `prepare`,
+  `transaction`), the reads a lagging node answers differently, and its decision on `HeadInAnswers`.
+- `open` reads `Provider.Current`, and builds a second chain layer on the endpoints of the provider when there is
+  one.
+- It gives `Executions.make` that layer as `layer`, for the workflow, and the layer of the node as `direct`, for
+  what the world reads and does itself: `statusOf`, `nextSequence`, `broadcastAgain`, the blocks and the funds.
+
+A story file of its own runs `run([Provider.withProxy(world, options)], stories)` with the stories of `outage.ts`,
+which `all.ts` does not list. `Outage.withoutTwins` leaves out the stories that tell another one again with one value
+changed, for a node whose transactions take seconds to be final. `Outage.getsThroughADocumentedError` makes the story
+of an error a provider documents: the story file of a chain gives it the HTTP status and the error object, with the
+page of the public documentation they come from, and adds none when no such page exists.
+
+### In the process or through the proxy
+
+- A broadcast that fails with a given error of the adapter, or that never leaves the process, is injected in the
+  process: `RefuseBroadcast`, `RefuseBroadcastForGood` and `WithholdBroadcast`, on every world. The simulated worlds
+  have nothing else, as their chain is an object of the test.
+- What a provider does to the bytes on the wire goes through the proxy: a lost answer, a timeout, an HTTP status, a
+  JSON-RPC error as a provider words it, a second endpoint, a node that lags. These stories exercise `JsonRpc`, the
+  codes of the chain and the adapter, which an injected error skips.
+
+### What the proxy does not model
+
+- A frozen view is one node that stopped: it does not follow the chain late, and it keeps its pool as the node has
+  it.
+- Only the methods the world lists are frozen. A method the adapter starts to use is answered by the node until the
+  world lists it.
+- The answers a frozen view replays went through `JSON.parse`: an integer above 2^53 would be rounded.
+- A WebSocket, a streamed answer, TLS and the latency of a network are out of its scope.
 
 ## Writing a story
 
@@ -194,6 +276,9 @@ export const signsAgainAfterAnExpiry = Story.story(
 - The end check fails a story that leaves an execution running, an outcome no step asserted or an attempt no step
   observed. End each execution, and assert each outcome.
 - Add the story to the `stories` array of its file.
+- A story that shows a defect too large to fix with it carries `knownFailure: { reason }`: the runner reports it as
+  skipped with the reason, and runs it with `STORIES_KNOWN_FAILURES=1`. With `unless: "<Capability>"`, it is a known
+  failure only on the worlds that lack the capability. Remove the mark with the fix.
 
 ### Adding a step
 

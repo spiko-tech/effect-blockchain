@@ -96,7 +96,8 @@ jobs:
           block='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
           timeout 60 bash -c "until curl --silent --fail --header 'content-type: application/json' --data '$block' http://127.0.0.1:8545 | grep --quiet result; do sleep 1; done"
       - name: Test
-        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts
+        # one file at a time: each of them commits the blocks of the one node
+        run: pnpm vitest run packages/evm/test/EvmSubmission.stories.test.ts packages/evm/test/EvmSubmission.provider.stories.test.ts --no-file-parallelism
         env:
           GETH_RPC_URL: http://127.0.0.1:8545
 
@@ -156,7 +157,7 @@ jobs:
           docker run --detach --publish 5051:5050 "$image" --state-archive-capacity full --block-generation-on demand
           timeout 60 bash -c 'until curl --silent --fail http://127.0.0.1:5050/is_alive && curl --silent --fail http://127.0.0.1:5051/is_alive; do sleep 1; done'
       - name: Test
-        run: pnpm vitest run packages/starknet/test/StarknetRelayer.devnet.test.ts packages/starknet/test/StarknetSubmission.devnet.test.ts packages/starknet/test/StarknetIndexer.devnet.test.ts packages/starknet/test/StarknetSubmission.fillers.devnet.test.ts packages/starknet/test/StarknetSubmission.stories.test.ts --no-file-parallelism
+        run: pnpm vitest run packages/starknet/test/StarknetRelayer.devnet.test.ts packages/starknet/test/StarknetSubmission.devnet.test.ts packages/starknet/test/StarknetIndexer.devnet.test.ts packages/starknet/test/StarknetSubmission.fillers.devnet.test.ts packages/starknet/test/StarknetSubmission.stories.test.ts packages/starknet/test/StarknetSubmission.provider.stories.test.ts --no-file-parallelism
         env:
           STARKNET_DEVNET_RPC_URL: http://127.0.0.1:5050
           STARKNET_DEVNET_DEMAND_RPC_URL: http://127.0.0.1:5051
@@ -203,6 +204,7 @@ jobs:
           pnpm vitest run packages/stellar/test/StellarRelayer.quickstart.test.ts
           pnpm vitest run packages/stellar/test/StellarSubmission.quickstart.test.ts
           pnpm vitest run packages/stellar/test/StellarSubmission.stories.test.ts
+          pnpm vitest run packages/stellar/test/StellarSubmission.provider.stories.test.ts
         env:
           QUICKSTART_RPC_URL: http://127.0.0.1:8000/rpc
           QUICKSTART_ADMIN_URL: http://127.0.0.1:11626
@@ -227,7 +229,7 @@ jobs:
           timeout 60 bash -c 'until solana cluster-version --url http://127.0.0.1:8899; do sleep 1; done'
       - name: Test
         # the story files wait for the chain most of their time: they run next to each other and to the two suites
-        run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts packages/solana/test/SolanaSubmission.validator.test.ts packages/solana/test/SolanaSubmission.stories.test.ts packages/solana/test/SolanaSubmission.expiry.stories.test.ts packages/solana/test/SolanaSubmission.node.stories.test.ts
+        run: pnpm vitest run packages/solana/test/SolanaRelayer.validator.test.ts packages/solana/test/SolanaSubmission.validator.test.ts packages/solana/test/SolanaSubmission.stories.test.ts packages/solana/test/SolanaSubmission.expiry.stories.test.ts packages/solana/test/SolanaSubmission.node.stories.test.ts packages/solana/test/SolanaSubmission.provider.stories.test.ts
         env:
           SOLANA_TEST_VALIDATOR_RPC_URL: http://127.0.0.1:8899
 

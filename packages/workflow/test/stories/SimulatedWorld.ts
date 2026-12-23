@@ -146,6 +146,16 @@ const open = (lane: Lane, blocks: Blocks) =>
     } satisfies World.Session
   })
 
+// the simulated chain is an object in the process of the test: `Executions.make` injects its broadcast failures
+const NO_PROVIDER = "the simulated chain answers in the process of the test, with no JSON-RPC provider in front of it"
+const IN_PROCESS = {
+  ProviderFaults: NO_PROVIDER,
+  StaleProvider: NO_PROVIDER,
+  TwoEndpoints: NO_PROVIDER,
+  PrepareReads: NO_PROVIDER,
+  HeadInAnswers: NO_PROVIDER
+}
+
 const declarations: Record<Lane, ReturnType<typeof World.declare>> = {
   Counter: World.declare({
     lane: "Counter",
@@ -164,7 +174,7 @@ const declarations: Record<Lane, ReturnType<typeof World.declare>> = {
       "FailAtPrepare",
       "ForeignTransaction"
     ],
-    absent: { Expiry: "an attempt of its Counter lane carries no expiry" }
+    absent: { ...IN_PROCESS, Expiry: "an attempt of its Counter lane carries no expiry" }
   }),
   Lease: World.declare({
     lane: "Lease",
@@ -183,6 +193,7 @@ const declarations: Record<Lane, ReturnType<typeof World.declare>> = {
       "ForeignTransaction"
     ],
     absent: {
+      ...IN_PROCESS,
       VisiblePool: "a node of its Lease lane does not show its pool",
       FillSequence: "a Lease lane leaves no sequence unused, and the chain has no `fill`"
     }
@@ -202,6 +213,7 @@ const declarations: Record<Lane, ReturnType<typeof World.declare>> = {
       "FailAtPrepare"
     ],
     absent: {
+      ...IN_PROCESS,
       VisiblePool: "a node of its None lane does not show its pool",
       ReplaceByFee: "nothing ties two attempts together: `replace` signs only once every attempt expired",
       FillSequence: "a transaction carries no sequence, and the chain has no `fill`",
