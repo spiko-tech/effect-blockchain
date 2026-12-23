@@ -809,6 +809,11 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
     then,
     world,
     // the sentences of the steps run so far, in order
-    steps
+    steps,
+    // For the steps only one chain can take, which live in the package of the chain: `step` records them in the same
+    // report, `session` is the one this story opened, and `observe` tells the end check that a step named an attempt
+    step,
+    session,
+    observe
   }
 })

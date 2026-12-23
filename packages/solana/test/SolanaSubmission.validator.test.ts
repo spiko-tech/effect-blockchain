@@ -1,11 +1,8 @@
-import * as Submission from "@effect-blockchain/core/Submission"
 import type { SolanaAddress } from "@effect-blockchain/solana/SolanaAddress"
-import * as SolanaRelayer from "@effect-blockchain/solana/SolanaRelayer"
 import * as SolanaRpc from "@effect-blockchain/solana/SolanaRpc"
 import * as SolanaSubmission from "@effect-blockchain/solana/SolanaSubmission"
 import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
-import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import { funded, generate, layer, poll, SOL, transfer, url } from "./utils/validator.ts"
 import { workflowOf } from "./utils/workflow.ts"
@@ -13,37 +10,9 @@ import { workflowOf } from "./utils/workflow.ts"
 const balanceOf = (address: SolanaAddress) =>
   Effect.flatMap(SolanaRpc.SolanaRpc, (rpc) => Effect.map(rpc.getBalance({ address }), ({ value }) => value))
 
-// A relayer whose first `sign` takes the oldest blockhash the validator still accepts, a real one that expires 120
-// blocks sooner than the latest: the expiry is then proven by the validator without waiting 150 blocks for it
-const layerOldBlockhash = Layer.unwrap(Effect.gen(function*() {
-  const rpc = yield* SolanaRpc.SolanaRpc
-  let used = false
-  const oldest = Effect.gen(function*() {
-    const head = yield* rpc.getSlot({ commitment: "confirmed" })
-    const from = head > BigInt(121) ? head - BigInt(120) : BigInt(1)
-    const [slot = head] = yield* rpc.getBlocksWithLimit({ startSlot: from, limit: 1, commitment: "confirmed" })
-    const block = yield* rpc.getBlock({ slot, commitment: "confirmed", transactionDetails: "none", rewards: false })
-    if (block.blockHeight === null) return yield* Effect.die("the validator answered a block without its height")
-    // `get_blockhash_last_valid_block_height` in https://github.com/anza-xyz/agave/blob/v3.1.10/runtime/src/bank.rs:
-    // a blockhash is valid for the 150 blocks after its own
-    return { slot, blockhash: block.blockhash, lastValidBlockHeight: block.blockHeight + BigInt(150) }
-  })
-  return SolanaRelayer.layer().pipe(
-    Layer.provide(Layer.succeed(
-      SolanaRpc.SolanaRpc,
-      SolanaRpc.SolanaRpc.of({
-        ...rpc,
-        getLatestBlockhash: (options) =>
-          Effect.suspend(() => {
-            if (used) return rpc.getLatestBlockhash(options)
-            used = true
-            return oldest
-          })
-      })
-    ))
-  )
-}))
-
+// The scenarios the stories cannot assert: the balances, the stored form of an attempt and the error of a rejection.
+// A broadcast lost on its way and the expiry of an attempt are told by `SolanaSubmission.stories.test.ts` and
+// `SolanaSubmission.node.stories.test.ts`
 describe.skipIf(url === "")("SolanaSubmission on solana-test-validator", { timeout: 120_000 }, () => {
   it.live("confirms a transfer through the workflow and tells each step to the hooks", () =>
     Effect.gen(function*() {
@@ -118,87 +87,4 @@ describe.skipIf(url === "")("SolanaSubmission on solana-test-validator", { timeo
       )
       expect(balance).toBe(SOL)
     }).pipe(Effect.provide(layer)))
-
-  it.live("broadcasts again a transaction that never reached the validator", () =>
-    Effect.gen(function*() {
-      const payer = yield* funded
-      const other = yield* generate
-      let broadcasts = 0
-      const workflow = yield* workflowOf({
-        signer: payer,
-        policy: { rebroadcastAfter: "2 seconds" },
-        // the first broadcast succeeds for the caller and sends nothing
-        submission: (submission) => ({
-          ...submission,
-          broadcast: (attempt) => Effect.suspend(() => ++broadcasts === 1 ? Effect.void : submission.broadcast(attempt))
-        })
-      })
-      const outcome = yield* workflow.transactions.workflow.execute({
-        key: "lost",
-        intent: { instructions: [transfer(payer.address, other.address, SOL / BigInt(10))] }
-      }).pipe(Effect.provide(workflow.layer))
-      const attempts = workflow.signed("lost")
-      expect(attempts).toHaveLength(1)
-      expect(outcome).toMatchObject({ _tag: "Confirmed", hash: attempts[0]?.hash })
-      expect(broadcasts).toBe(2)
-      expect(workflow.tags("lost")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Included", "Confirmed"])
-      expect(yield* balanceOf(other.address)).toBe(SOL / BigInt(10))
-    }).pipe(Effect.provide(layer)))
-
-  it.live(
-    "signs again once the validator proves the first attempt expired, and never before",
-    () =>
-      Effect.gen(function*() {
-        const relayer = yield* SolanaRelayer.SolanaRelayer
-        const payer = yield* funded
-        const other = yield* generate
-        const lost = new Set<string>()
-        const workflow = yield* workflowOf({
-          signer: payer,
-          // `replace` is asked every 3 seconds and answers `NotReplaceableYet` while the first attempt can land
-          policy: { rebroadcastAfter: "5 seconds", replaceAfter: "3 seconds", maxAttempts: 3 },
-          // the first attempt never reaches the validator, whatever sends it
-          submission: (submission) => ({
-            ...submission,
-            broadcast: (attempt) =>
-              Effect.suspend(() => {
-                if (lost.size === 0) lost.add(attempt.hash)
-                return lost.has(attempt.hash) ? Effect.void : submission.broadcast(attempt)
-              })
-          })
-        })
-        const intent = { instructions: [transfer(payer.address, other.address, SOL / BigInt(10))] as const }
-        const outcome = yield* workflow.transactions.workflow.execute({ key: "expiring", intent }).pipe(
-          Effect.provide(workflow.layer)
-        )
-        const attempts = workflow.signed("expiring")
-        expect(attempts).toHaveLength(2)
-        const [first, second] = attempts
-        if (first === undefined || second === undefined) return yield* Effect.die("two attempts were signed")
-        expect(outcome).toMatchObject({ _tag: "Confirmed", hash: second.hash, attempts })
-        expect(second.lastValidBlockHeight > first.lastValidBlockHeight).toBe(true)
-        expect(second.computeUnitPrice >= first.computeUnitPrice).toBe(true)
-        // the second attempt follows the expiry: `Expired` then `Signed`, or a `replace` that read the expiry first
-        const tags = workflow.tags("expiring")
-        expect(tags.slice(0, 3)).toStrictEqual(["Prepared", "Signed", "Broadcast"])
-        expect(tags.includes("Expired") || tags.includes("Replaced")).toBe(true)
-        expect(tags.at(-1)).toBe("Confirmed")
-        // only one transfer landed
-        expect(yield* balanceOf(other.address)).toBe(SOL / BigInt(10))
-        expect(yield* relayer.fetchTransactionStatus(first)).toStrictEqual({ _tag: "Expired" })
-
-        // with a confirmed attempt, the adapter signs nothing more
-        const submission = SolanaSubmission.make({ signer: payer })
-        const prepared = yield* submission.prepare(intent)
-        expect(
-          yield* Effect.flip(submission.sign({ intent, prepared, sequence: undefined, previous: [first, second] }))
-        ).toMatchObject({ _tag: "SolanaAttemptNotExpired", hash: second.hash, status: "Confirmed" })
-        expect(
-          yield* Effect.flip(
-            submission.replace({ intent, prepared, attempts: [first, second], policy: yield* Submission.makePolicy() })
-          )
-        ).toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "NotReplaceableYet" } })
-      }).pipe(Effect.provide(layerOldBlockhash), Effect.provide(layer)),
-    240_000
-  )
 })

@@ -24,28 +24,35 @@ export const SOL = BigInt(1_000_000_000)
 const Reply = Schema.Struct({ result: Schema.String })
 
 // the genesis hash, read before the layer exists
-const call = (method: string, params: ReadonlyArray<Schema.Json>) =>
+const call = (endpoint: string, method: string, params: ReadonlyArray<Schema.Json>) =>
   Effect.promise(() =>
-    fetch(url, {
+    fetch(endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
     }).then((response) => response.json())
   ).pipe(Effect.map((reply) => Schema.decodeUnknownSync(Reply)(reply).result))
 
-// a ledger made by `solana-test-validator` has its own genesis hash
-export const layer = Layer.unwrap(Effect.map(call("getGenesisHash", []), (genesisHash) =>
-  SolanaRelayer.layer().pipe(
-    Layer.provideMerge(SolanaRpc.layer({
-      network: {
-        name: "SolanaTestValidator",
-        genesisHash: Schema.decodeSync(SolanaGenesisHash)(genesisHash),
-        confirmations: 0
-      },
-      endpoints: [{ name: "validator", url: Redacted.make(url) }]
-    })),
-    Layer.provide(FetchHttpClient.layer)
-  )))
+// The relayer and the RPC of one node of a local cluster, which has its own genesis hash. `relayer` is what
+// `SolanaRelayer.layer` takes
+export const layerOf = (
+  endpoint: { readonly name: string; readonly url: string },
+  relayer?: Parameters<typeof SolanaRelayer.layer>[0]
+) =>
+  Layer.unwrap(Effect.map(call(endpoint.url, "getGenesisHash", []), (genesisHash) =>
+    SolanaRelayer.layer(relayer).pipe(
+      Layer.provideMerge(SolanaRpc.layer({
+        network: {
+          name: "SolanaTestValidator",
+          genesisHash: Schema.decodeSync(SolanaGenesisHash)(genesisHash),
+          confirmations: 0
+        },
+        endpoints: [{ name: endpoint.name, url: Redacted.make(endpoint.url) }]
+      })),
+      Layer.provide(FetchHttpClient.layer)
+    )))
+
+export const layer = layerOf({ name: "validator", url })
 
 export const poll = Schedule.spaced("200 millis")
 
