@@ -1,6 +1,6 @@
 {
   "name": "@effect-blockchain/workflow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Durable transaction submission for the effect-blockchain chain packages, on effect/workflow",
   "keywords": [
     "typescript",

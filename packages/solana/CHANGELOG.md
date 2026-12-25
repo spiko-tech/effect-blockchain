@@ -1,5 +1,25 @@
 # @effect-blockchain/solana
 
+## 0.15.0
+
+### Minor Changes
+
+- [#201](https://github.com/spiko-tech/effect-blockchain/pull/201) [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Rename `intent` to `payload`: what a submission sends is the content of a transaction in the format of its chain, without its sequence, its fees and its signature. This is a breaking change of `@effect-blockchain/core` 0.7.0, `@effect-blockchain/evm` 0.15.0, `@effect-blockchain/solana` 0.15.0, `@effect-blockchain/starknet` 0.13.0, `@effect-blockchain/stellar` 0.16.0 and `@effect-blockchain/workflow` 0.2.0.
+  
+  - The `intent` field of the options of `prepare`, `lane`, `sign`, `observe`, `replace` and `fill` of `Submission`, of `schemas`, and of the input of `TransactionWorkflow.execute`, is now `payload`: `transfers.workflow.execute({ key, payload })`.
+  - `EvmIntent`, `SolanaIntent`, `StarknetSubmissionIntent` and `StellarSubmissionIntent` are now `EvmPayload`, `SolanaPayload`, `StarknetSubmissionPayload` and `StellarSubmissionPayload`.
+  - `TransactionWorkflow.Payload`, the input of an execution, is now `TransactionWorkflow.Input`.
+  - The journal of an execution started with `@effect-blockchain/workflow` 0.1.0 stores `intent` and is not read by 0.2.0: let these executions end before the upgrade.
+
+- [#200](https://github.com/spiko-tech/effect-blockchain/pull/200) [`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fixed in `@effect-blockchain/solana` 0.15.0: behind a provider that balances its requests between nodes at different slots, a node behind the slot of an included transaction made the workflow tell its hooks `Reorganized`, then `Included` again. `SolanaRelayer.fetchTransactionStatus` takes the new optional field `includedAt`, the slot an earlier read saw the transaction in: a node that does not know the transaction and whose answer carries a lower slot answers `Included` at that slot again. `SolanaSubmission.observe` gives it the slot of the last `Included` observation. No request is added.
+  
+  Also fixed in 0.15.0: the second status read of the `Expired` proof (`SolanaRpc.getRetainedSignatureStatus`) is now taken only from a node whose slot reached the block closing the window of the transaction. In 0.14.0 a load-balanced URL could answer the finalized slot from a node at that block and the status from a node behind the block of the transaction, and `fetchTransactionStatus` answered `Expired` for a transaction that had landed: `SolanaSubmission` then signed the instructions again with a new blockhash.
+
+### Patch Changes
+
+- Updated dependencies [[`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4), [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2), [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64)]:
+  - @effect-blockchain/core@0.7.0
+
 ## 0.14.0
 
 ### Minor Changes

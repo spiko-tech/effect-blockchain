@@ -1,5 +1,38 @@
 # @effect-blockchain/evm
 
+## 0.15.0
+
+### Minor Changes
+
+- [#191](https://github.com/spiko-tech/effect-blockchain/pull/191) [`706ac9c`](https://github.com/spiko-tech/effect-blockchain/commit/706ac9c928d0455e08d24b7240432fd8a4a2147b) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Classify the refusals of every client in `@effect-blockchain/evm` 0.15.0. The messages were checked on go-ethereum 1.17.12, Bor 2.13.2, reth 2.12.1, Anvil 1.9.0, Nitro 3.13.0 and octez-evm-node 0.69, and read in the source of Erigon 3.8.3, Nethermind 2.3.0 and Besu 26.12.1.
+  
+  - `EvmBroadcastError` has four new reasons. `NonceTooHigh` is the answer of a node that keeps no transaction behind a gap (Nitro `nonce too high`, Erigon `nonce gap too large`, Nethermind `nonce is too distant`). `PoolFull` is a pool or a sender at its limit (`txpool is full`, `transaction pool is full`, Etherlink `Limit of transaction for a user was reached`). `FeeTooHigh` is the cap of the node on the fee of one transaction (`exceeds the configured cap`, `fee cap exceeded`). `InvalidTransaction` is a transaction no node of the chain takes: intrinsic gas, gas limit above the block or the protocol cap, priority fee above the maximum fee, unknown type, undecodable bytes. These answers failed with the `EvmRpcError` of the node before.
+  - `EvmSubmission.isFinal` in 0.15.0 answers true for a broadcast refused with `InvalidTransaction`, so the workflow abandons the attempt at once. In 0.14.0 it broadcast it again until the caller cancelled.
+  - Fixed in 0.15.0: Erigon `could not replace existing tx` is now `ReplacementUnderpriced`, Besu `Upfront gas cost exceeds account balance` is now `InsufficientFunds`, and Besu `Gas price below current base fee`, reth and Erigon `fee too low` and Etherlink `Max gas fee too low` are now `FeeTooLow`. All of them failed with an `EvmRpcError` in 0.14.0.
+  - `EvmRelayer.estimateFees` in 0.15.0 offers a priority fee of at least 25 gwei on Polygon and Polygon Amoy, the minimum a Bor 2.13.2 node takes into its pool. `EvmFeeEstimate` has the new optional field `minimumPriorityFeePerGas` for that floor. In 0.14.0 a quiet fee history gave a lower fee, and the node refused the transaction with `transaction gas price below minimum`.
+
+- [#200](https://github.com/spiko-tech/effect-blockchain/pull/200) [`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fixed in `@effect-blockchain/evm` 0.15.0: `EvmSubmission.observe` answered `SequenceTaken` for a transaction that was confirmed, behind a provider that balances its requests between nodes at different heads. In 0.14.0 it read the receipt of each attempt after a read of the head, in two requests: the first could be answered by a node at the head and the second by a node behind the block of the attempt, whose `null` ended the execution, and an application that then paid again paid twice.
+  
+  - `observe` now looks for the transaction that used the nonce. It finds the block where the nonce of the account passed the one of the attempts (`eth_getTransactionCount` at block numbers, at most 64 reads), reads that block with its transactions, and looks in it for the transaction of the account at that nonce. An attempt found there is `Confirmed` or `Failed`. Any other transaction is `SequenceTaken`, with its hash in the new field `usedBy`.
+  - A read that no endpoint answers, a block without such a transaction and 64 reads without the block conclude nothing: the attempts stay observed. This is the case while the nonce was used before the state history of every endpoint (128 blocks on a go-ethereum full node), and when an EIP-7702 authorization or a contract created by delegated code used the nonce without a transaction of the account. 0.14.0 answered `SequenceTaken` there.
+  - After an `Included` observation, `observe` answers that the attempt left its block only when `eth_getBlockByNumber` answers a block at that height without it. In 0.14.0 a node behind that block made the workflow tell its hooks `Reorganized`, then `Included` again.
+  - The requests of a read are unchanged while the nonce is unused or an attempt is read in a block: 2, and 2 for each attempt. The search adds at most 66, and the check after `Included` adds 1.
+
+- [#201](https://github.com/spiko-tech/effect-blockchain/pull/201) [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Rename `intent` to `payload`: what a submission sends is the content of a transaction in the format of its chain, without its sequence, its fees and its signature. This is a breaking change of `@effect-blockchain/core` 0.7.0, `@effect-blockchain/evm` 0.15.0, `@effect-blockchain/solana` 0.15.0, `@effect-blockchain/starknet` 0.13.0, `@effect-blockchain/stellar` 0.16.0 and `@effect-blockchain/workflow` 0.2.0.
+  
+  - The `intent` field of the options of `prepare`, `lane`, `sign`, `observe`, `replace` and `fill` of `Submission`, of `schemas`, and of the input of `TransactionWorkflow.execute`, is now `payload`: `transfers.workflow.execute({ key, payload })`.
+  - `EvmIntent`, `SolanaIntent`, `StarknetSubmissionIntent` and `StellarSubmissionIntent` are now `EvmPayload`, `SolanaPayload`, `StarknetSubmissionPayload` and `StellarSubmissionPayload`.
+  - `TransactionWorkflow.Payload`, the input of an execution, is now `TransactionWorkflow.Input`.
+  - The journal of an execution started with `@effect-blockchain/workflow` 0.1.0 stores `intent` and is not read by 0.2.0: let these executions end before the upgrade.
+
+### Patch Changes
+
+- [#193](https://github.com/spiko-tech/effect-blockchain/pull/193) [`df3d53b`](https://github.com/spiko-tech/effect-blockchain/commit/df3d53b5c35c97a2fcaf4c4f7d39f4c224fbb4eb) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fixed in `@effect-blockchain/evm` 0.15.0: `EvmRelayer.estimateFees` and `sign` now fail with an `EvmSimulationError` when octez-evm-node 0.69 (Etherlink) refuses an estimate. That node answers `execution reverted` and `Invalid run transaction: transaction validation error` with the code -32005, which `EvmRpc` reads as `Unavailable`, so in 0.14.0 the call failed with a retryable `EvmRpcError` and the `prepare` step of a transaction workflow retried a reverting call without end.
+
+- [#189](https://github.com/spiko-tech/effect-blockchain/pull/189) [`1fa9125`](https://github.com/spiko-tech/effect-blockchain/commit/1fa9125804fd7feba8abfe561b78f6e702f1218f) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fix `EvmRelayer.broadcast` in `@effect-blockchain/evm` 0.14.1: go-ethereum's refusal `transaction gas price below minimum`, which a node answers for a priority fee under its `miner.gasprice` (measured on go-ethereum 1.17.12), now fails with an `EvmBroadcastError` of reason `FeeTooLow`. It failed with the `EvmRpcError` of the node before.
+- Updated dependencies [[`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4), [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2), [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64)]:
+  - @effect-blockchain/core@0.7.0
+
 ## 0.14.0
 
 ### Minor Changes

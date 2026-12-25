@@ -1,5 +1,32 @@
 # @effect-blockchain/workflow
 
+## 0.2.0
+
+### Minor Changes
+
+- [#201](https://github.com/spiko-tech/effect-blockchain/pull/201) [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Rename `intent` to `payload`: what a submission sends is the content of a transaction in the format of its chain, without its sequence, its fees and its signature. This is a breaking change of `@effect-blockchain/core` 0.7.0, `@effect-blockchain/evm` 0.15.0, `@effect-blockchain/solana` 0.15.0, `@effect-blockchain/starknet` 0.13.0, `@effect-blockchain/stellar` 0.16.0 and `@effect-blockchain/workflow` 0.2.0.
+  
+  - The `intent` field of the options of `prepare`, `lane`, `sign`, `observe`, `replace` and `fill` of `Submission`, of `schemas`, and of the input of `TransactionWorkflow.execute`, is now `payload`: `transfers.workflow.execute({ key, payload })`.
+  - `EvmIntent`, `SolanaIntent`, `StarknetSubmissionIntent` and `StellarSubmissionIntent` are now `EvmPayload`, `SolanaPayload`, `StarknetSubmissionPayload` and `StellarSubmissionPayload`.
+  - `TransactionWorkflow.Payload`, the input of an execution, is now `TransactionWorkflow.Input`.
+  - The journal of an execution started with `@effect-blockchain/workflow` 0.1.0 stores `intent` and is not read by 0.2.0: let these executions end before the upgrade.
+
+- [#200](https://github.com/spiko-tech/effect-blockchain/pull/200) [`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `@effect-blockchain/workflow` 0.2.0 tells its hooks `Reorganized` only on the evidence of a node that reached the block of the attempt. `TransactionWorkflow` gives `Submission.observe` its last observation as `last`, and the chain adapters answer `Included` again while no node proves that the attempt left its block. In 0.1.0, behind a provider that balances its requests between nodes at different heads, a node behind that block made the hooks receive `Reorganized`, then `Included` again, at each change of node.
+  
+  - The `SequenceTaken` outcome and the `SequenceTaken` event have the new optional field `usedBy`, the hash of the transaction that used the sequence, on EVM and Starknet.
+  - An execution in flight continues on 0.2.0: no activity is renamed, nothing new is stored, and the observations and outcomes that 0.1.0 stored decode unchanged. 0.1.0 reads what 0.2.0 stores and drops `usedBy`.
+  - A chain that became shorter than the block of an attempt has no block at that height: `Reorganized` is then told once the chain has a block at that height again.
+
+### Patch Changes
+
+- [#197](https://github.com/spiko-tech/effect-blockchain/pull/197) [`2106485`](https://github.com/spiko-tech/effect-blockchain/commit/2106485dbffede63575806f74dd5216789b290b3) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fix in `@effect-blockchain/workflow` 0.1.1 a cancelled execution of a `Counter` lane that never ended: after a `cancel` sent once an attempt was broadcast, when no `fill` transaction could be signed (the fee cap is reached, the chain has no `fill`, or `fill` failed with a final error), 0.1.0 stopped sending the attempt, so a node that dropped it, or a broadcast lost on its way, left the execution observing for ever and its nonce unused in front of every later one of the account. The last attempt is now sent again after `rebroadcastAfter` of `NotFound` in that case, and the execution ends with the outcome of the attempt. A cancelled execution that has a `fill` transaction, and the `Lease` and `None` lanes, behave as in 0.1.0.
+
+- [#196](https://github.com/spiko-tech/effect-blockchain/pull/196) [`f99f1a4`](https://github.com/spiko-tech/effect-blockchain/commit/f99f1a46c61e5bab83b3b4a5cea8d11e78df0528) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Document in `@effect-blockchain/workflow` 0.1.1 the order of the `TransactionHooks` events across two executions of one account: on a `Lease` lane the lease is released before the final event is emitted, so the `Signed` event of the next execution can arrive before the `Confirmed` event of the previous one. No behaviour changes.
+
+- [#187](https://github.com/spiko-tech/effect-blockchain/pull/187) [`5fffac7`](https://github.com/spiko-tech/effect-blockchain/commit/5fffac7ee7666cc48b629f93f154cd590dacb668) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `@effect-blockchain/workflow` 0.1.1 honours `TransactionWorkflow.cancel` while `prepare`, `sequence` or `sign` keeps failing with an error that `isFinal` refuses. In 0.1.0 these steps retried for ever inside their activity and the signal was read only once the step succeeded. Each of them now reads the `cancel` signal before each retry: the execution ends with `Cancelled`, with the sequence `None`, `Released` or `Filled` as a cancel before any broadcast gives it. Without a cancel the steps still wait through an outage of any length. `Retention` 0.1.1 deletes the journal of a completed execution only once the last message of the execution was answered more than 1 minute ago, in one `REPEATABLE READ` transaction. In 0.1.0 a business key executed again within 20 seconds of the deletion could read the results of the deleted execution from the memory of its runner (effect 4.2.0 keeps an idle execution for 10 to 20 seconds) and end with its outcome without signing anything. The package tests now run two runner processes on PostgreSQL 17 with `@effect/platform-node` 4.2.0, stop one with `kill -9` at each step, and send `cancel` and `bump` from a third process.
+- Updated dependencies [[`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4), [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2), [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64)]:
+  - @effect-blockchain/core@0.7.0
+
 ## 0.1.0
 
 ### Minor Changes
