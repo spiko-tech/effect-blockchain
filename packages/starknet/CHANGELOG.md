@@ -1,5 +1,39 @@
 # @effect-blockchain/starknet
 
+## 0.13.0
+
+### Minor Changes
+
+- [#201](https://github.com/spiko-tech/effect-blockchain/pull/201) [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Rename `intent` to `payload`: what a submission sends is the content of a transaction in the format of its chain, without its sequence, its fees and its signature. This is a breaking change of `@effect-blockchain/core` 0.7.0, `@effect-blockchain/evm` 0.15.0, `@effect-blockchain/solana` 0.15.0, `@effect-blockchain/starknet` 0.13.0, `@effect-blockchain/stellar` 0.16.0 and `@effect-blockchain/workflow` 0.2.0.
+  
+  - The `intent` field of the options of `prepare`, `lane`, `sign`, `observe`, `replace` and `fill` of `Submission`, of `schemas`, and of the input of `TransactionWorkflow.execute`, is now `payload`: `transfers.workflow.execute({ key, payload })`.
+  - `EvmIntent`, `SolanaIntent`, `StarknetSubmissionIntent` and `StellarSubmissionIntent` are now `EvmPayload`, `SolanaPayload`, `StarknetSubmissionPayload` and `StellarSubmissionPayload`.
+  - `TransactionWorkflow.Payload`, the input of an execution, is now `TransactionWorkflow.Input`.
+  - The journal of an execution started with `@effect-blockchain/workflow` 0.1.0 stores `intent` and is not read by 0.2.0: let these executions end before the upgrade.
+
+- [#195](https://github.com/spiko-tech/effect-blockchain/pull/195) [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `@effect-blockchain/starknet` 0.13.0 reads the refusals a node answers under the code of another one, and lets `StarknetSubmission` fill a nonce on an account contract that refuses an `INVOKE` without a call.
+  
+  - `StarknetSubmission.make` takes `fillerCalls`, the calls of the `INVOKE` that `fill` signs. It defaults to no call, as in 0.12.0. A Braavos account (v1.2.0) refuses that `INVOKE`: with `fillerCalls` of one transfer of 0 STRK to the account itself, its nonce is filled (checked on Madara 0.11.0-alpha.9 and starknet-devnet 0.12.0).
+  - `StarknetRelayer.broadcast` fails with `ReplacementUnderpriced` when a node answers the code 52 of a used nonce and says in the `data` of its error that its mempool holds the nonce: `MempoolError(DuplicateNonce { .. })` of the Starknet sequencer through Juno, and the wording of Madara 0.11.0-alpha.9. In 0.12.0 it failed with `InvalidNonce`.
+  - `StarknetRelayer.broadcast` fails with `InsufficientResources` when the L2 gas price of the transaction is under the price of the block, which the sequencer answers through Juno as the code 63, "An unexpected error occurred", and Madara as the code 55. In 0.12.0 it failed with the `StarknetRpcError` of the node, or with `ValidationFailure`, which `StarknetSubmission.isFinal` reads as final.
+  - `SimulationFailed.error` of a `StarknetSimulationError` is the reason of the revert, read in the `data` of the node's error, as `ERC20: insufficient balance`. In 0.12.0 it was the message of the node, "Transaction execution error".
+  - `StarknetRpc.getTransactionStatus` reads the `"execution_status": null` that Madara 0.11.0-alpha.9 answers for a transaction it has only received. In 0.12.0 it failed with `InvalidResponse`.
+  
+  `@effect-blockchain/core` 0.6.1 keeps the `data` member of a JSON-RPC error object, which 0.6.0 dropped, for the adapters that read it.
+
+- [#200](https://github.com/spiko-tech/effect-blockchain/pull/200) [`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Fixed in `@effect-blockchain/starknet` 0.13.0: `StarknetSubmission.observe` answered `SequenceTaken` for a transaction that was confirmed, behind a provider that balances its requests between nodes at different heads. In 0.12.0 it read the status of each attempt after a read of the head, in two requests: the second could be answered by a node behind the block of the attempt, whose `TXN_HASH_NOT_FOUND` ended the execution.
+  
+  - `observe` now looks for the transaction that used the nonce. It finds the block where the nonce of the account passed the one of the attempts (`starknet_getNonce` at block numbers, at most 64 reads), reads that block with `starknet_getBlockWithReceipts`, and looks in it for the transaction of the account at that nonce. An attempt found there is `Confirmed` or `Failed`. Any other transaction is `SequenceTaken`, with its hash in the new field `usedBy`. Checked on starknet-devnet 0.12.0 (JSON-RPC 0.10.2).
+  - A read that no endpoint answers, a block without such a transaction and 64 reads without the block conclude nothing: the attempts stay observed.
+  - After an `Included` observation, `observe` answers that the attempt left its block only when `starknet_getBlockWithTxHashes` answers a block at that height without it. In 0.12.0 a node behind that block made the workflow tell its hooks `Reorganized`, then `Included` again.
+  - The requests of a read are unchanged while the nonce is unused or an attempt is read in a block. The search adds at most 65, and the check after `Included` adds 1.
+
+### Patch Changes
+
+- [#185](https://github.com/spiko-tech/effect-blockchain/pull/185) [`21e4586`](https://github.com/spiko-tech/effect-blockchain/commit/21e458632867c351d27dea7486daf1d55103e90f) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Document in `@effect-blockchain/starknet` 0.12.1 that a Braavos account (v1.2.0) refuses the empty `INVOKE` of `StarknetSubmission.fill`: its `__validate__` reads the first call, so a node answers `ValidationFailure` to the broadcast and the nonce stays unused. Checked on Starknet Sepolia with a fee estimate. No behaviour changes.
+- Updated dependencies [[`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4), [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2), [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64)]:
+  - @effect-blockchain/core@0.7.0
+
 ## 0.12.0
 
 ### Minor Changes

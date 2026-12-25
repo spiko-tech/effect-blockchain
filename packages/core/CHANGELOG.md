@@ -1,5 +1,36 @@
 # @effect-blockchain/core
 
+## 0.7.0
+
+### Minor Changes
+
+- [#200](https://github.com/spiko-tech/effect-blockchain/pull/200) [`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `@effect-blockchain/core` 0.7.0 lets a `Submission` conclude through a load-balanced provider, where one URL answers each request from another node.
+  
+  - `Submission.observe` takes the new optional field `last`, the observation the caller holds. After an `Included` one, an implementation answers that the attempt left its block only on the evidence of a node that reached that block, and answers `last` again otherwise. An implementation written for 0.6.0 compiles unchanged and behaves as before.
+  - The `SequenceTaken` observation has the new optional field `usedBy`, the hash of the transaction that used the sequence, on the chains whose adapter finds it. A stored observation of 0.6.0 decodes unchanged.
+  - `Submission.keepIncluded` applies the rule of `last` for an adapter, from a check that the block no longer holds the attempt.
+  - `Submission.sequenceBlock` finds the block in which the sequence counter of an account passed a sequence, by reading the counter at block numbers, in at most 64 reads by default.
+  - `docs/concepts.md` has a new section, "Load-balanced providers", with what each conclusion of `observe` rests on.
+
+- [#201](https://github.com/spiko-tech/effect-blockchain/pull/201) [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Rename `intent` to `payload`: what a submission sends is the content of a transaction in the format of its chain, without its sequence, its fees and its signature. This is a breaking change of `@effect-blockchain/core` 0.7.0, `@effect-blockchain/evm` 0.15.0, `@effect-blockchain/solana` 0.15.0, `@effect-blockchain/starknet` 0.13.0, `@effect-blockchain/stellar` 0.16.0 and `@effect-blockchain/workflow` 0.2.0.
+  
+  - The `intent` field of the options of `prepare`, `lane`, `sign`, `observe`, `replace` and `fill` of `Submission`, of `schemas`, and of the input of `TransactionWorkflow.execute`, is now `payload`: `transfers.workflow.execute({ key, payload })`.
+  - `EvmIntent`, `SolanaIntent`, `StarknetSubmissionIntent` and `StellarSubmissionIntent` are now `EvmPayload`, `SolanaPayload`, `StarknetSubmissionPayload` and `StellarSubmissionPayload`.
+  - `TransactionWorkflow.Payload`, the input of an execution, is now `TransactionWorkflow.Input`.
+  - The journal of an execution started with `@effect-blockchain/workflow` 0.1.0 stores `intent` and is not read by 0.2.0: let these executions end before the upgrade.
+
+### Patch Changes
+
+- [#195](https://github.com/spiko-tech/effect-blockchain/pull/195) [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `@effect-blockchain/starknet` 0.13.0 reads the refusals a node answers under the code of another one, and lets `StarknetSubmission` fill a nonce on an account contract that refuses an `INVOKE` without a call.
+  
+  - `StarknetSubmission.make` takes `fillerCalls`, the calls of the `INVOKE` that `fill` signs. It defaults to no call, as in 0.12.0. A Braavos account (v1.2.0) refuses that `INVOKE`: with `fillerCalls` of one transfer of 0 STRK to the account itself, its nonce is filled (checked on Madara 0.11.0-alpha.9 and starknet-devnet 0.12.0).
+  - `StarknetRelayer.broadcast` fails with `ReplacementUnderpriced` when a node answers the code 52 of a used nonce and says in the `data` of its error that its mempool holds the nonce: `MempoolError(DuplicateNonce { .. })` of the Starknet sequencer through Juno, and the wording of Madara 0.11.0-alpha.9. In 0.12.0 it failed with `InvalidNonce`.
+  - `StarknetRelayer.broadcast` fails with `InsufficientResources` when the L2 gas price of the transaction is under the price of the block, which the sequencer answers through Juno as the code 63, "An unexpected error occurred", and Madara as the code 55. In 0.12.0 it failed with the `StarknetRpcError` of the node, or with `ValidationFailure`, which `StarknetSubmission.isFinal` reads as final.
+  - `SimulationFailed.error` of a `StarknetSimulationError` is the reason of the revert, read in the `data` of the node's error, as `ERC20: insufficient balance`. In 0.12.0 it was the message of the node, "Transaction execution error".
+  - `StarknetRpc.getTransactionStatus` reads the `"execution_status": null` that Madara 0.11.0-alpha.9 answers for a transaction it has only received. In 0.12.0 it failed with `InvalidResponse`.
+  
+  `@effect-blockchain/core` 0.6.1 keeps the `data` member of a JSON-RPC error object, which 0.6.0 dropped, for the adapters that read it.
+
 ## 0.6.0
 
 ### Minor Changes

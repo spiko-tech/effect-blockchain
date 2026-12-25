@@ -1,5 +1,30 @@
 # @effect-blockchain/stellar
 
+## 0.16.0
+
+### Minor Changes
+
+- [#201](https://github.com/spiko-tech/effect-blockchain/pull/201) [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - Rename `intent` to `payload`: what a submission sends is the content of a transaction in the format of its chain, without its sequence, its fees and its signature. This is a breaking change of `@effect-blockchain/core` 0.7.0, `@effect-blockchain/evm` 0.15.0, `@effect-blockchain/solana` 0.15.0, `@effect-blockchain/starknet` 0.13.0, `@effect-blockchain/stellar` 0.16.0 and `@effect-blockchain/workflow` 0.2.0.
+  
+  - The `intent` field of the options of `prepare`, `lane`, `sign`, `observe`, `replace` and `fill` of `Submission`, of `schemas`, and of the input of `TransactionWorkflow.execute`, is now `payload`: `transfers.workflow.execute({ key, payload })`.
+  - `EvmIntent`, `SolanaIntent`, `StarknetSubmissionIntent` and `StellarSubmissionIntent` are now `EvmPayload`, `SolanaPayload`, `StarknetSubmissionPayload` and `StellarSubmissionPayload`.
+  - `TransactionWorkflow.Payload`, the input of an execution, is now `TransactionWorkflow.Input`.
+  - The journal of an execution started with `@effect-blockchain/workflow` 0.1.0 stores `intent` and is not read by 0.2.0: let these executions end before the upgrade.
+
+- [#196](https://github.com/spiko-tech/effect-blockchain/pull/196) [`f99f1a4`](https://github.com/spiko-tech/effect-blockchain/commit/f99f1a46c61e5bab83b3b4a5cea8d11e78df0528) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `@effect-blockchain/stellar` 0.16.0 abandons at once a transaction a node refuses for an operation that can never pass, and stops `StellarSubmission.replace` from multiplying a fee bump the node refused.
+  
+  - `StellarSubmission.isFinal` answers true for a broadcast refused with `txFailed` when the result of an operation is a code the envelope alone decides: the `Malformed` codes of `createAccount`, `payment`, both path payments, `changeTrust`, `allowTrust`, `accountMerge`, `createClaimableBalance`, `beginSponsoringFutureReserves`, `revokeSponsorship`, `clawback`, both liquidity pool operations and `restoreFootprint`, and `setOptionsBadFlags`, `setOptionsThresholdOutOfRange`, `setOptionsBadSigner`, `setOptionsInvalidHomeDomain`, `manageDataInvalidName` and `bumpSequenceBadSeq`. The codes were read in `doCheckValid` of stellar-core v30.0.0 and `createAccountMalformed`, `accountMergeMalformed` and `setOptionsBadSigner` were measured on it. In 0.15.0 the workflow sent such a transaction again until it expired, then signed it again. A code that reads the ledger, the protocol version or the Soroban settings stays retryable, as `opBadAuth`, `opNoAccount`, `opNotSupported`, `manageSellOfferMalformed`, `setOptionsUnknownFlag`, `setTrustLineFlagsMalformed`, `extendFootprintTtlMalformed` and `invokeHostFunctionMalformed`.
+  - The `Refused` reason of a `StellarBroadcastError` has the new optional field `feeCharged`: with `txInsufficientFee`, the lowest fee of the envelope the node would have taken, in stroops.
+  - `StellarSubmission.replace` in 0.16.0 multiplies by 10 the last attempt that no node refused, and offers the `feeCharged` of the refusal of the last attempt when it is higher. In 0.15.0 it multiplied the last signed attempt by 10, even one the node had refused. Against a queued fee bump of 3 000 stroops per operation, a transaction of 11 payments at 100 stroops had its first fee bump of 12 000 stroops refused, then offered 120 000, below the 360 000 the node asks for, then 1 200 000. It now offers 360 000, the `feeCharged` of the first refusal, which the node takes. When a node refused every attempt, as for a transaction a validator dropped and bans, the first fee bump offers `policy.feeMultiplier` times the fee of the transaction, 1 500 stroops in place of 12 000. When the fee bump to offer is the one the node refused last, `replace` fails with `NotReplaceableYet` and the workflow sends that attempt again.
+  - The answers of the node are kept in memory by the value `StellarSubmission.make` returns. A process that did not send the broadcasts, as after a restart, multiplies the last attempt by 10 as 0.15.0 did.
+  - `StellarRelayer` documents what was measured on stellar-rpc v30.0.0: after the ban of a dropped envelope, the captive core of Stellar RPC answers `PENDING` to it again and the validator receives nothing, so no ledger includes it.
+
+### Patch Changes
+
+- [#200](https://github.com/spiko-tech/effect-blockchain/pull/200) [`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4) Thanks [@nicolas-assouad-spiko](https://github.com/nicolas-assouad-spiko)! - `StellarSubmission.observe` in `@effect-blockchain/stellar` 0.16.0 answers that an attempt left its ledger, after an `Included` observation, only when a node that holds that ledger answers `NOT_FOUND` to `getTransaction`: its `latestLedger` is at or above the ledger and its `oldestLedger` at or below it. In 0.15.0 a node behind that ledger made the workflow tell its hooks `Reorganized`, then `Included` again, with a `confirmations` above 0. The check adds 1 request to such a read.
+- Updated dependencies [[`35bb396`](https://github.com/spiko-tech/effect-blockchain/commit/35bb3966eb6e6b6ea45e4f4c5060f197052bf9f4), [`0a0bb32`](https://github.com/spiko-tech/effect-blockchain/commit/0a0bb328ba9f8f8c0ea7c0e04c9338b6787affe2), [`8d400f2`](https://github.com/spiko-tech/effect-blockchain/commit/8d400f22dfe3a380c276bca85ce5471d21f2eb64)]:
+  - @effect-blockchain/core@0.7.0
+
 ## 0.15.0
 
 ### Minor Changes
