@@ -9,13 +9,13 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 
 // `Success` lands, `Reverts` fails at `prepare`, and `FailsInBlock` passes `prepare` and fails in its block. `id`
-// tells apart two intents of one sender
-export const SimulatedIntent = Schema.Struct({
+// tells apart two payloads of one sender
+export const SimulatedPayload = Schema.Struct({
   sender: Schema.String,
   id: Schema.String,
   outcome: Schema.Literals(["Success", "Reverts", "FailsInBlock"])
 })
-export type SimulatedIntent = typeof SimulatedIntent.Type
+export type SimulatedPayload = typeof SimulatedPayload.Type
 
 export const SimulatedPrepared = Schema.Struct({ fee: Schema.BigInt })
 export type SimulatedPrepared = typeof SimulatedPrepared.Type
@@ -38,7 +38,7 @@ export class SimulatedChainError extends Schema.TaggedError<SimulatedChainError>
 }) {}
 
 export type SimulatedSubmission = Submission.Submission<
-  SimulatedIntent,
+  SimulatedPayload,
   SimulatedPrepared,
   SimulatedAttempt,
   string,
@@ -238,32 +238,32 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
     }
 
     const sign = (
-      intent: SimulatedIntent,
+      payload: SimulatedPayload,
       sequence: bigint | undefined,
       fee: bigint,
       validUntil: bigint | undefined,
-      memo: string = intent.outcome
+      memo: string = payload.outcome
     ): Effect.Effect<SimulatedAttempt, SimulatedChainError> =>
       sequenced && sequence === undefined
         ? fail("InvalidNonce")
         : Effect.succeed(
           attemptOf({
-            sender: intent.sender,
+            sender: payload.sender,
             sequence: sequenced ? sequence : undefined,
             fee,
             validUntil,
-            memo: `${intent.id}:${memo}`
+            memo: `${payload.id}:${memo}`
           })
         )
 
-    const lane = (intent: SimulatedIntent): Submission.Lane<SimulatedChainError> => {
+    const lane = (payload: SimulatedPayload): Submission.Lane<SimulatedChainError> => {
       if (options.lane === "None") return { _tag: "None" }
-      const key = `simulated:${intent.sender}`
+      const key = `simulated:${payload.sender}`
       // the transactions of the mempool count on a `Counter` lane, as with the `pending` block tag
       const floor = Effect.sync(() => {
-        let next = nextSequence(intent.sender, head())
+        let next = nextSequence(payload.sender, head())
         if (options.lane === "Lease") return next
-        const pending = [...mempool.values()].filter((transaction) => transaction.sender === intent.sender)
+        const pending = [...mempool.values()].filter((transaction) => transaction.sender === payload.sender)
         while (pending.some((transaction) => transaction.sequence === next)) next += BigInt(1)
         return next
       })
@@ -272,7 +272,7 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
 
     const submission: SimulatedSubmission = {
       schemas: {
-        intent: SimulatedIntent,
+        payload: SimulatedPayload,
         prepared: SimulatedPrepared,
         attempt: SimulatedAttempt,
         hash: Schema.String,
@@ -280,10 +280,13 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
         observation: SimulatedObservation,
         error: SimulatedChainError
       },
-      prepare: (intent) =>
-        Effect.suspend(() => intent.outcome === "Reverts" ? fail("SimulationFailed") : Effect.succeed({ fee: minFee })),
+      prepare: (payload) =>
+        Effect.suspend(() =>
+          payload.outcome === "Reverts" ? fail("SimulationFailed") : Effect.succeed({ fee: minFee })
+        ),
       lane,
-      sign: ({ intent, prepared, sequence }) => Effect.suspend(() => sign(intent, sequence, prepared.fee, expiryOf())),
+      sign: ({ payload, prepared, sequence }) =>
+        Effect.suspend(() => sign(payload, sequence, prepared.fee, expiryOf())),
       broadcast: (attempt) =>
         Effect.suspend(() => {
           const failure = failures.shift()
@@ -291,40 +294,40 @@ export const make = (options: SimulatedChainOptions): Effect.Effect<SimulatedCha
           const unavailable = fail("Unavailable")
           return failure.accepted ? Effect.andThen(accept(decode(attempt.signed)), unavailable) : unavailable
         }),
-      observe: ({ attempts, intent, sequence }) =>
+      observe: ({ attempts, payload, sequence }) =>
         Effect.sync((): SimulatedObservation => {
           const observation = Submission.observationOf(
             attempts.map((attempt) => ({ hash: attempt.hash, status: statusOf(attempt) }))
           )
           const block = confirmed()
-          return !("hash" in observation) && sequence !== undefined && nextSequence(intent.sender, block) > sequence
+          return !("hash" in observation) && sequence !== undefined && nextSequence(payload.sender, block) > sequence
             ? { _tag: "SequenceTaken", block }
             : observation
         }),
-      replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
+      replace: Effect.fnUntraced(function*({ attempts, payload, policy }) {
         const last = Arr.lastNonEmpty(attempts)
         const fee = yield* Submission.bumpFee(last.fee, policy)
         const live = attempts.some((attempt) => statusOf(attempt)._tag !== "Expired")
         // a `Lease` replacement of a live attempt wraps it and keeps its expiry, as a Stellar fee bump
-        if (options.lane === "Lease" && live) return yield* sign(intent, last.sequence, fee, last.validUntil)
+        if (options.lane === "Lease" && live) return yield* sign(payload, last.sequence, fee, last.validUntil)
         // without a sequence, two attempts can both land: the earlier ones must have expired
         if (options.lane === "None" && live) {
           return yield* new Submission.Unreplaceable({ reason: new Submission.NotReplaceableYet() })
         }
-        return yield* sign(intent, last.sequence, fee, expiryOf())
+        return yield* sign(payload, last.sequence, fee, expiryOf())
       }),
       ...(options.lane === "Counter"
         ? {
-          fill: Effect.fnUntraced(function*({ attempts, intent, policy, prepared, sequence }) {
+          fill: Effect.fnUntraced(function*({ attempts, payload, policy, prepared, sequence }) {
             const last = attempts[attempts.length - 1]
             // without an attempt to replace, the fee the abandoned submission was prepared with
             if (last === undefined) {
-              return yield* sign(intent, sequence, prepared.fee > minFee ? prepared.fee : minFee, expiryOf(), "fill")
+              return yield* sign(payload, sequence, prepared.fee > minFee ? prepared.fee : minFee, expiryOf(), "fill")
             }
             const raised = yield* replacementFee(last.fee, policy)
             // the fee the node asks for now, as far as the cap allows
             const market = policy.feeCap !== undefined && minFee > policy.feeCap ? policy.feeCap : minFee
-            return yield* sign(intent, sequence, raised > market ? raised : market, expiryOf(), "fill")
+            return yield* sign(payload, sequence, raised > market ? raised : market, expiryOf(), "fill")
           })
         }
         : {})

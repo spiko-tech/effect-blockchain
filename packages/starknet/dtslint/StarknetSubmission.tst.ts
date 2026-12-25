@@ -27,7 +27,7 @@ describe("StarknetSubmission", () => {
   it("is a Submission over the relayer and the rpc, with a fill", () => {
     expect(submission).type.toBeAssignableTo<
       Submission.Submission<
-        StarknetSubmission.StarknetSubmissionIntent,
+        StarknetSubmission.StarknetSubmissionPayload,
         StarknetSubmission.StarknetSubmissionPrepared,
         StarknetSubmission.StarknetSubmissionAttempt,
         StarknetTransactionHash,
@@ -39,7 +39,7 @@ describe("StarknetSubmission", () => {
     expect(submission.fill).type.not.toBeAssignableTo<undefined>()
     expect(submission.lane).type.toBe<
       (
-        intent: StarknetSubmission.StarknetSubmissionIntent
+        payload: StarknetSubmission.StarknetSubmissionPayload
       ) => Submission.Lane<StarknetSubmission.StarknetSubmissionError, Requirements>
     >()
   })
@@ -54,8 +54,8 @@ describe("StarknetSubmission", () => {
     expect(StarknetSubmission.make).type.not.toBeCallableWith({ network: "Starknet" })
   })
 
-  it("has the relayer's calls as its intent and the relayer's signed INVOKE as its attempt", () => {
-    expect<StarknetSubmission.StarknetSubmissionIntent>().type.toBe<{
+  it("has the relayer's calls as its payload and the relayer's signed INVOKE as its attempt", () => {
+    expect<StarknetSubmission.StarknetSubmissionPayload>().type.toBe<{
       readonly calls: readonly [
         {
           readonly contractAddress: StarknetAddress
@@ -71,7 +71,7 @@ describe("StarknetSubmission", () => {
         >
       ]
     }>()
-    expect<StarknetSubmission.StarknetSubmissionIntent["calls"]>().type.toBeAssignableTo<
+    expect<StarknetSubmission.StarknetSubmissionPayload["calls"]>().type.toBeAssignableTo<
       Arr.NonEmptyReadonlyArray<StarknetRelayer.StarknetCall>
     >()
     expect<StarknetSubmission.StarknetSubmissionAttempt>().type.toBeAssignableTo<
@@ -107,8 +107,8 @@ describe("StarknetSubmission", () => {
       policy,
       isFinal: StarknetSubmission.isFinal
     })
-    const intent = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: ["0x1"] }] } as const
-    expect(transfers.workflow.execute({ key: "payment-1", intent })).type.toBe<
+    const payload = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: ["0x1"] }] } as const
+    expect(transfers.workflow.execute({ key: "payment-1", payload })).type.toBe<
       Effect.Effect<
         TransactionWorkflow.Outcome<
           StarknetSubmission.StarknetSubmissionAttempt,

@@ -34,7 +34,7 @@ describe("StellarSubmission", () => {
     expect(submission).type.toBe<StellarSubmission.StellarSubmission>()
     expect(submission).type.toBeAssignableTo<
       Submission.Submission<
-        StellarSubmission.StellarSubmissionIntent,
+        StellarSubmission.StellarSubmissionPayload,
         StellarSubmission.StellarSubmissionPrepared,
         StellarSubmission.StellarSubmissionAttempt,
         StellarTransactionHash,
@@ -54,7 +54,7 @@ describe("StellarSubmission", () => {
   })
 
   it("takes the operations and the fees of the relayer, and gives its signed transactions back", () => {
-    expect<StellarSubmission.StellarSubmissionIntent>().type.toBe<{
+    expect<StellarSubmission.StellarSubmissionPayload>().type.toBe<{
       readonly operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>
     }>()
     expect(fees).type.toBeAssignableTo<StellarSubmission.StellarSubmissionPrepared["fees"]>()
@@ -90,7 +90,7 @@ describe("StellarSubmission", () => {
       policy,
       isFinal: StellarSubmission.isFinal
     })
-    expect(payments.workflow.execute({ key: "payment-1", intent: { operations } })).type.toBe<
+    expect(payments.workflow.execute({ key: "payment-1", payload: { operations } })).type.toBe<
       Effect.Effect<
         TransactionWorkflow.Outcome<
           StellarSubmission.StellarSubmissionAttempt,

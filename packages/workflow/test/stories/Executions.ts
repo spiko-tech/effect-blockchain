@@ -19,17 +19,17 @@ import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
 import * as Provider from "./Provider.ts"
 import type * as World from "./World.ts"
 
-export interface Options<Intent, Prepared, A extends Submission.Attempt<Hash, unknown>, Hash, Reason, E, R> {
+export interface Options<Payload, Prepared, A extends Submission.Attempt<Hash, unknown>, Hash, Reason, E, R> {
   // the tag of the workflow
   readonly name: string
-  readonly submission: Submission.Submission<Intent, Prepared, A, Hash, Reason, E, R>
+  readonly submission: Submission.Submission<Payload, Prepared, A, Hash, Reason, E, R>
   readonly policy: Submission.Policy
   readonly pollInterval?: Duration.Input | undefined
   readonly retry?: Schedule.Schedule<unknown> | undefined
   readonly isFinal?: ((error: E, step: TransactionWorkflow.Step) => boolean) | undefined
-  // The intent of a business key: every key sends the same kind of transaction, which succeeds, fails in its block
+  // The payload of a business key: every key sends the same kind of transaction, which succeeds, fails in its block
   // or fails at `prepare`. A world that lacks `FailInBlock` or `FailAtPrepare` is never asked for that one
-  readonly intentOf: (key: string, intent: World.Intent) => Intent
+  readonly payloadOf: (key: string, payload: World.Payload) => Payload
   readonly attemptOf: (attempt: A) => World.Attempt
   // the answer of the node that a broadcast error carries
   readonly answerOf: (error: E) => Exclude<World.Answer, "Accepted">
@@ -38,7 +38,7 @@ export interface Options<Intent, Prepared, A extends Submission.Attempt<Hash, un
   readonly refusals?: { readonly retryable?: E | undefined; readonly final?: E | undefined } | undefined
   // Runs in the `Signed` hook of each attempt of a key, before its broadcast: where a world changes the state of the
   // chain so that a signed transaction fails in its block
-  readonly onSigned?: ((key: string, intent: World.Intent, attempt: A) => Effect.Effect<void>) | undefined
+  readonly onSigned?: ((key: string, payload: World.Payload, attempt: A) => Effect.Effect<void>) | undefined
   // The services of the chain, and what the engine needs beside them: what the workflow runs on. In a world behind a
   // provider it is built on the endpoints of `Provider.Current`
   readonly layer: Layer.Layer<R>
@@ -87,16 +87,16 @@ const print = (value: unknown): string =>
   JSON.stringify(value, (_, each) => typeof each === "bigint" ? `${each}n` : each)
 
 export const make = Effect.fnUntraced(function*<
-  Intent,
+  Payload,
   Prepared,
   A extends Submission.Attempt<Hash, unknown>,
   Hash,
   Reason,
   E,
   R
->(options: Options<Intent, Prepared, A, Hash, Reason, E, R>) {
+>(options: Options<Payload, Prepared, A, Hash, Reason, E, R>) {
   type ChainEvent = TransactionHooks.TransactionEvent<A, Hash, Reason, E>
-  const { attemptOf, intentOf } = options
+  const { attemptOf, payloadOf } = options
   const scope = yield* Effect.scope
   const provider = yield* Provider.Current
   const activities = recordActivities()
@@ -118,7 +118,7 @@ export const make = Effect.fnUntraced(function*<
     string,
     { readonly reached: Deferred.Deferred<void>; readonly released: Deferred.Deferred<void> }
   >()
-  const intents = new Map<string, World.Intent>()
+  const payloads = new Map<string, World.Payload>()
   // what `beforeNextAllocation` was given, run once when the sequencer is next asked for a sequence
   const beforeAllocation: Array<Effect.Effect<void>> = []
   // the attempt numbers of each key whose broadcasts are kept from the node, and the attempts kept so far
@@ -183,7 +183,7 @@ export const make = Effect.fnUntraced(function*<
       : Effect.andThen(Deferred.succeed(hold.reached, undefined), Deferred.await(hold.released))
     const changed = event.filler || options.onSigned === undefined
       ? Effect.void
-      : options.onSigned(event.key, intents.get(event.key) ?? "Succeeds", event.signed)
+      : options.onSigned(event.key, payloads.get(event.key) ?? "Succeeds", event.signed)
     return Effect.andThen(Effect.andThen(held, changed), record(event))
   })
   // The memory sequencer. An end is recorded before the sequencer is asked and an allocation after it answered, so
@@ -298,23 +298,26 @@ export const make = Effect.fnUntraced(function*<
     const id = ids.get(key)
     return id !== undefined && activities.took(id, "cancel")
   }
-  // the lane and the status of an attempt do not read the intent
-  const anyIntent = intentOf("", "Succeeds")
-  const lane = submission.lane(anyIntent)
+  // the lane and the status of an attempt do not read the payload
+  const anyPayload = payloadOf("", "Succeeds")
+  const lane = submission.lane(anyPayload)
 
   return {
     raw,
     isWithheld: (attempt) => isWithheld(attempt.hash),
     until,
-    start: (key, { holdBeforeBroadcast = false, intent = "Succeeds" } = {}) =>
+    start: (key, { holdBeforeBroadcast = false, payload = "Succeeds" } = {}) =>
       Effect.gen(function*() {
         yield* idOf(key)
         if (holdBeforeBroadcast) {
           holds.set(key, { reached: yield* Deferred.make<void>(), released: yield* Deferred.make<void>() })
         }
-        // a second start of a key sends the intent of the first one: the execution it joins already has it
-        intents.set(key, intents.get(key) ?? intent)
-        const fiber = yield* transactions.workflow.execute({ key, intent: intentOf(key, intents.get(key) ?? intent) })
+        // a second start of a key sends the payload of the first one: the execution it joins already has it
+        payloads.set(key, payloads.get(key) ?? payload)
+        const fiber = yield* transactions.workflow.execute({
+          key,
+          payload: payloadOf(key, payloads.get(key) ?? payload)
+        })
           .pipe(Effect.provide(context), Effect.forkIn(scope))
         fibers.set(key, [...(fibers.get(key) ?? []), fiber])
         const hold = holds.get(key)
@@ -381,7 +384,7 @@ export const make = Effect.fnUntraced(function*<
         .sort((a, b) => a.order - b.order),
     statusOf: (attempt) =>
       Effect.suspend(() =>
-        submission.observe({ intent: anyIntent, attempts: [raw(attempt)], sequence: attempt.sequence })
+        submission.observe({ payload: anyPayload, attempts: [raw(attempt)], sequence: attempt.sequence })
       ).pipe(
         Effect.map((observation) => observation._tag),
         Effect.orDie,

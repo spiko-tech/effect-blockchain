@@ -46,9 +46,9 @@ const soroban = (): StellarRelayer.StellarSorobanFees => ({
   auth: []
 })
 
-const intent = (
+const payload = (
   ...operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>
-): StellarSubmission.StellarSubmissionIntent => ({ operations })
+): StellarSubmission.StellarSubmissionPayload => ({ operations })
 
 const LEDGER = BigInt(100)
 const SEQUENCE = BigInt(8)
@@ -171,9 +171,9 @@ const signedAt = (
   options: { readonly operations?: number; readonly fees?: StellarRelayer.StellarFees } = {}
 ) =>
   StellarSubmission.make({ network: "StellarTestnet", signer, validity: Number(maxLedger - LEDGER) }).sign({
-    intent: options.fees?.soroban === undefined
+    payload: options.fees?.soroban === undefined
       ? { operations: [PAYMENT, ...Array.from({ length: (options.operations ?? 1) - 1 }, () => PAYMENT)] }
-      : intent(INVOCATION),
+      : payload(INVOCATION),
     prepared: { fees: options.fees ?? { fee: BigInt(100) } },
     sequence: SEQUENCE,
     previous: []
@@ -182,9 +182,10 @@ const bumpOf = (attempts: Arr.NonEmptyReadonlyArray<StellarSubmission.StellarSub
   Effect.flatMap(
     Submission.makePolicy(),
     (policy) =>
-      submission.replace({ intent: intent(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy }).pipe(
-        Effect.provide(signing)
-      )
+      submission.replace({ payload: payload(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy })
+        .pipe(
+          Effect.provide(signing)
+        )
   )
 
 const policyOf = (options: Submission.PolicyOptions = {}) => Submission.makePolicy(options)
@@ -197,7 +198,7 @@ describe("StellarSubmission", () => {
     it.effect("leases the signer's account at the sequence number after the one it stores", () =>
       Effect.gen(function*() {
         const node = setup({ sequence: BigInt(41) })
-        const lane = submission.lane(intent(PAYMENT))
+        const lane = submission.lane(payload(PAYMENT))
         expect(lane).toMatchObject({ _tag: "Lease", key: `stellar:StellarTestnet:${signer.address}` })
         expect(lane).toMatchObject({ key: StellarSubmission.laneKey("StellarTestnet", signer.address) })
         expect(lane._tag === "Lease" ? yield* lane.floor.pipe(Effect.provide(node.layer)) : undefined).toBe(BigInt(42))
@@ -208,13 +209,13 @@ describe("StellarSubmission", () => {
     it.effect("leases the channel when there is one, on the network of the options", () =>
       Effect.gen(function*() {
         const custom = { name: "Futurenet", passphrase: "Test SDF Future Network ; October 2022", confirmations: 0 }
-        const lane = StellarSubmission.make({ network: custom, signer, channel }).lane(intent(PAYMENT))
+        const lane = StellarSubmission.make({ network: custom, signer, channel }).lane(payload(PAYMENT))
         expect(lane).toMatchObject({ _tag: "Lease", key: `stellar:Futurenet:${channel.address}` })
       }))
 
     it.effect("fails when the account does not exist", () =>
       Effect.gen(function*() {
-        const lane = submission.lane(intent(PAYMENT))
+        const lane = submission.lane(payload(PAYMENT))
         const error = yield* Effect.flip(
           lane._tag === "Lease" ? lane.floor.pipe(Effect.provide(setup({ sequence: undefined }).layer)) : Effect.void
         )
@@ -229,7 +230,7 @@ describe("StellarSubmission", () => {
         const fees = { fee: BigInt(250), soroban: soroban() }
         const node = setup({ fees })
         const all = StellarSubmission.make({ network: "StellarTestnet", signer, channel, cosigners: [cosigner] })
-        expect(yield* all.prepare(intent(INVOCATION)).pipe(Effect.provide(node.layer))).toStrictEqual({ fees })
+        expect(yield* all.prepare(payload(INVOCATION)).pipe(Effect.provide(node.layer))).toStrictEqual({ fees })
         expect(node.given.estimate).toStrictEqual({
           signer,
           channel,
@@ -246,7 +247,7 @@ describe("StellarSubmission", () => {
           cause: new Error("simulateTransaction answered an error")
         })
         const error = yield* Effect.flip(
-          submission.prepare(intent(INVOCATION)).pipe(Effect.provide(setup({ fail }).layer))
+          submission.prepare(payload(INVOCATION)).pipe(Effect.provide(setup({ fail }).layer))
         )
         expect(error).toBe(fail)
         expect(StellarSubmission.isFinal(error, "prepare")).toBe(true)
@@ -269,13 +270,13 @@ describe("StellarSubmission", () => {
     it.effect("dies on a network that is not the one of the provided StellarRpc, and on a validity below 2", () =>
       Effect.gen(function*() {
         const other = StellarSubmission.make({ network: "Stellar", signer })
-        expect(yield* defectOf(other.prepare(intent(PAYMENT)).pipe(Effect.provide(setup({}).layer)))).toContain(
+        expect(yield* defectOf(other.prepare(payload(PAYMENT)).pipe(Effect.provide(setup({}).layer)))).toContain(
           "made for Stellar and the provided StellarRpc serves StellarTestnet"
         )
         const renamed = { ...StellarNetwork.make("StellarTestnet"), passphrase: "another passphrase" }
         expect(
           yield* defectOf(
-            StellarSubmission.make({ network: renamed, signer }).prepare(intent(PAYMENT)).pipe(
+            StellarSubmission.make({ network: renamed, signer }).prepare(payload(PAYMENT)).pipe(
               Effect.provide(setup({}).layer)
             )
           )
@@ -283,7 +284,7 @@ describe("StellarSubmission", () => {
         for (const validity of [0, 1, 1.5, -3]) {
           const invalid = StellarSubmission.make({ network: "StellarTestnet", signer, validity })
           const node = setup({})
-          expect(yield* defectOf(invalid.prepare(intent(PAYMENT)).pipe(Effect.provide(node.layer)))).toContain(
+          expect(yield* defectOf(invalid.prepare(payload(PAYMENT)).pipe(Effect.provide(node.layer)))).toContain(
             "validity"
           )
           expect(node.calls).toStrictEqual([])
@@ -296,7 +297,7 @@ describe("StellarSubmission", () => {
       Effect.gen(function*() {
         const node = setup({ ledger: BigInt(500) })
         const attempt = yield* submission.sign({
-          intent: intent(PAYMENT, PAYMENT),
+          payload: payload(PAYMENT, PAYMENT),
           prepared: { fees: { fee: BigInt(300) } },
           sequence: SEQUENCE,
           previous: []
@@ -329,7 +330,7 @@ describe("StellarSubmission", () => {
           validity: 3
         })
         const attempt = yield* short.sign({
-          intent: intent(PAYMENT),
+          payload: payload(PAYMENT),
           prepared: { fees: { fee: BigInt(100) } },
           sequence: SEQUENCE,
           previous: []
@@ -346,7 +347,7 @@ describe("StellarSubmission", () => {
         const node = setup({})
         const fees = { fee: BigInt(200), soroban: soroban() }
         const attempt = yield* StellarSubmission.make({ network: "StellarTestnet", signer, validity: 10 }).sign({
-          intent: intent(INVOCATION),
+          payload: payload(INVOCATION),
           prepared: { fees },
           sequence: SEQUENCE,
           previous: []
@@ -362,7 +363,7 @@ describe("StellarSubmission", () => {
         const node = setup({ ledger: BigInt(104) })
         const short = StellarSubmission.make({ network: "StellarTestnet", signer, validity: 3 })
         const again = yield* short.sign({
-          intent: intent(PAYMENT),
+          payload: payload(PAYMENT),
           prepared: { fees: { fee: BigInt(100) } },
           sequence: SEQUENCE,
           previous: [expired]
@@ -381,7 +382,7 @@ describe("StellarSubmission", () => {
           const short = StellarSubmission.make({ network: "StellarTestnet", signer, validity: 3 })
           const error = yield* Effect.flip(
             short.sign({
-              intent: intent(PAYMENT),
+              payload: payload(PAYMENT),
               prepared: { fees: { fee: BigInt(100) } },
               sequence: SEQUENCE,
               previous: [expired]
@@ -401,7 +402,7 @@ describe("StellarSubmission", () => {
         const node = setup({})
         const error = yield* Effect.flip(
           submission.sign({
-            intent: intent(PAYMENT),
+            payload: payload(PAYMENT),
             prepared: { fees: { fee: BigInt(100) } },
             sequence: SEQUENCE,
             previous: [expired]
@@ -416,7 +417,7 @@ describe("StellarSubmission", () => {
         expect(
           yield* defectOf(
             submission.sign({
-              intent: intent(PAYMENT),
+              payload: payload(PAYMENT),
               prepared: { fees: { fee: BigInt(100) } },
               sequence: undefined,
               previous: []
@@ -454,7 +455,8 @@ describe("StellarSubmission", () => {
     const observe = (
       attempts: Arr.NonEmptyReadonlyArray<StellarSubmission.StellarSubmissionAttempt>,
       node: ReturnType<typeof setup>
-    ) => submission.observe({ intent: intent(PAYMENT), attempts, sequence: SEQUENCE }).pipe(Effect.provide(node.layer))
+    ) =>
+      submission.observe({ payload: payload(PAYMENT), attempts, sequence: SEQUENCE }).pipe(Effect.provide(node.layer))
 
     it.effect("answers the attempt that is in a ledger, without reading the account", () =>
       Effect.gen(function*() {
@@ -578,7 +580,7 @@ describe("StellarSubmission", () => {
         const after = (transaction: Node["transaction"], statuses: ReadonlyArray<Status> = []) => {
           const node = setup({ transaction, statuses: { [attempt.hash]: statuses } })
           return Effect.map(
-            submission.observe({ intent: intent(PAYMENT), attempts: [attempt], sequence: SEQUENCE, last }).pipe(
+            submission.observe({ payload: payload(PAYMENT), attempts: [attempt], sequence: SEQUENCE, last }).pipe(
               Effect.provide(node.layer)
             ),
             (observation) => ({ observation, calls: node.calls })
@@ -612,7 +614,7 @@ describe("StellarSubmission", () => {
         const attempt = yield* signedAt(BigInt(160))
         const node = setup({ sequence: SEQUENCE })
         const observation = yield* submission.observe({
-          intent: intent(PAYMENT),
+          payload: payload(PAYMENT),
           attempts: [attempt],
           sequence: undefined
         }).pipe(Effect.provide(node.layer))
@@ -630,7 +632,7 @@ describe("StellarSubmission", () => {
       Effect.flatMap(
         policyOf(policy),
         (policy) =>
-          submission.replace({ intent: intent(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy })
+          submission.replace({ payload: payload(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy })
             .pipe(Effect.provide(node.layer))
       )
 
@@ -754,7 +756,7 @@ describe("StellarSubmission", () => {
         Effect.flatMap(
           policyOf(policy),
           (policy) =>
-            own.replace({ intent: intent(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy })
+            own.replace({ payload: payload(PAYMENT), prepared: { fees: { fee: BigInt(100) } }, attempts, policy })
               .pipe(Effect.provide(node.layer))
         )
       return { taken, refusedWith, replace }
@@ -1024,7 +1026,7 @@ describe("StellarSubmission", () => {
     const finalAt = (error: StellarSubmission.StellarSubmissionError) =>
       steps.filter((step) => StellarSubmission.isFinal(error, step))
 
-    it("accepts the errors that depend on the intent alone, at the steps they end", () => {
+    it("accepts the errors that depend on the payload alone, at the steps they end", () => {
       expect(finalAt(rpc)).toStrictEqual([])
       expect(finalAt(simulation)).toStrictEqual(["prepare", "sign"])
       expect(finalAt(signerError)).toStrictEqual(["prepare", "sequence"])
@@ -1138,7 +1140,7 @@ describe("StellarSubmission", () => {
         const invocation = {
           fees: { fee: BigInt(100), soroban: { ...soroban(), auth: [soroban().transactionData] } }
         }
-        expect(roundTrip(schemas.intent, intent(PAYMENT, INVOCATION))).toStrictEqual(intent(PAYMENT, INVOCATION))
+        expect(roundTrip(schemas.payload, payload(PAYMENT, INVOCATION))).toStrictEqual(payload(PAYMENT, INVOCATION))
         expect(roundTrip(schemas.prepared, classic)).toStrictEqual(classic)
         expect(roundTrip(schemas.prepared, invocation)).toStrictEqual(invocation)
         expect(roundTrip(schemas.attempt, first)).toStrictEqual(first)
@@ -1242,11 +1244,11 @@ describe("StellarSubmission", () => {
         })
       }))
 
-    it("refuse an intent whose operations are not XDR, and one without operations", () => {
-      const decode = Schema.decodeUnknownSync(submission.schemas.intent)
+    it("refuse a payload whose operations are not XDR, and one without operations", () => {
+      const decode = Schema.decodeUnknownSync(submission.schemas.payload)
       expect(() => decode({ operations: [] })).toThrow()
       expect(() => decode({ operations: ["not an operation"] })).toThrow()
-      expect(decode({ operations: [PAYMENT] })).toStrictEqual(intent(PAYMENT))
+      expect(decode({ operations: [PAYMENT] })).toStrictEqual(payload(PAYMENT))
       expect(xdr.Operation.fromXdr(PAYMENT, "base64").body.type).toBe("payment")
     })
   })

@@ -111,13 +111,13 @@ const submission = EvmSubmission.make({ signer: treasury, network: "Ethereum" })
 // `TransactionWorkflow.make({ name, submission, policy, isFinal: EvmSubmission.isFinal })` of
 // `@effect-blockchain/workflow` runs these steps durably, with a sequencer that allocates the nonce
 const program = Effect.gen(function*() {
-  const intent: EvmSubmission.EvmIntent = { to, value: BigInt(1) }
-  const prepared = yield* submission.prepare(intent)
-  const sequence = yield* submission.lane(intent).floor
-  const attempt = yield* submission.sign({ intent, prepared, sequence, previous: [] })
+  const payload: EvmSubmission.EvmPayload = { to, value: BigInt(1) }
+  const prepared = yield* submission.prepare(payload)
+  const sequence = yield* submission.lane(payload).floor
+  const attempt = yield* submission.sign({ payload, prepared, sequence, previous: [] })
   yield* store(attempt)
   yield* submission.broadcast(attempt)
-  const observation = yield* submission.observe({ intent, attempts: [attempt], sequence })
+  const observation = yield* submission.observe({ payload, attempts: [attempt], sequence })
   return Submission.isFinal(observation) ? observation : undefined
 })
 

@@ -26,13 +26,13 @@
  * // `TransactionWorkflow.make({ name, submission, policy, isFinal: EvmSubmission.isFinal })` of
  * // `@effect-blockchain/workflow` runs these steps durably, with a sequencer that allocates the nonce
  * const program = Effect.gen(function*() {
- *   const intent: EvmSubmission.EvmIntent = { to, value: BigInt(1) }
- *   const prepared = yield* submission.prepare(intent)
- *   const sequence = yield* submission.lane(intent).floor
- *   const attempt = yield* submission.sign({ intent, prepared, sequence, previous: [] })
+ *   const payload: EvmSubmission.EvmPayload = { to, value: BigInt(1) }
+ *   const prepared = yield* submission.prepare(payload)
+ *   const sequence = yield* submission.lane(payload).floor
+ *   const attempt = yield* submission.sign({ payload, prepared, sequence, previous: [] })
  *   yield* store(attempt)
  *   yield* submission.broadcast(attempt)
- *   const observation = yield* submission.observe({ intent, attempts: [attempt], sequence })
+ *   const observation = yield* submission.observe({ payload, attempts: [attempt], sequence })
  *   return Submission.isFinal(observation) ? observation : undefined
  * })
  *
@@ -67,25 +67,25 @@ import * as RpcMethods from "./internal/rpcMethods.ts"
  * What to send: a call of `to` with `data` (default `0x`) and `value` in wei (default 0). The sender is the `signer`
  * of {@link make}.
  *
- * @since 0.14.0
+ * @since 0.15.0
  * @category schemas
  */
-export const EvmIntent = Schema.Struct({
+export const EvmPayload = Schema.Struct({
   to: EvmAddress,
   data: Schema.optional(EvmHexData),
   value: Schema.optional(Schema.BigInt)
 })
 
 /**
- * @since 0.14.0
+ * @since 0.15.0
  * @category models
  */
-export type EvmIntent = typeof EvmIntent.Type
+export type EvmPayload = typeof EvmPayload.Type
 
 const Fees = Schema.Struct({ maxFeePerGas: Schema.BigInt, maxPriorityFeePerGas: Schema.BigInt })
 
 /**
- * The `gas` limit and the `fees`, in wei per gas, that `EvmRelayer.estimateFees` answered for an intent.
+ * The `gas` limit and the `fees`, in wei per gas, that `EvmRelayer.estimateFees` answered for a payload.
  *
  * @since 0.14.0
  * @category schemas
@@ -172,7 +172,7 @@ export type EvmSubmissionError = typeof EvmSubmissionError.Type
 type Services = EvmRelayer.EvmRelayer | EvmRpc.EvmRpc
 
 type Base = Submission.Submission<
-  EvmIntent,
+  EvmPayload,
   EvmPrepared,
   EvmAttempt,
   EvmTransactionHash,
@@ -188,8 +188,8 @@ type Base = Submission.Submission<
  * @category models
  */
 export interface EvmSubmission extends Base {
-  /** The lane of the signer, the same for every intent: an EVM lane is always a `Counter`. */
-  readonly lane: (intent: EvmIntent) => Extract<Submission.Lane<EvmSubmissionError, Services>, { _tag: "Counter" }>
+  /** The lane of the signer, the same for every payload: an EVM lane is always a `Counter`. */
+  readonly lane: (payload: EvmPayload) => Extract<Submission.Lane<EvmSubmissionError, Services>, { _tag: "Counter" }>
   /** Signs a transfer of 0 to the zero address at `sequence`. A `Counter` lane always has `fill`. */
   readonly fill: NonNullable<Base["fill"]>
 }
@@ -264,7 +264,7 @@ const replacementFees = Effect.fnUntraced(function*<E, R>(
  *   observation given as `last`, it answers that the attempt left its block only when the block at that height no
  *   longer holds it. See
  *   [Load-balanced providers](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#load-balanced-providers).
- * - `replace`: signs the intent again at the same nonce and gas. Each fee is the fee of the last attempt times the
+ * - `replace`: signs the payload again at the same nonce and gas. Each fee is the fee of the last attempt times the
  *   higher of `policy.feeMultiplier` and 1.1, the least a node accepts, rounded up and at least 1 wei above, and at
  *   least the fee of a new `EvmRelayer.estimateFees` when that one is higher. `policy.feeCap` is in wei per gas and
  *   bounds `maxFeePerGas`: a multiplied fee above it fails with `FeeCapReached`, and the fee of the new estimate is
@@ -290,7 +290,7 @@ export const make = (options: {
   }
 
   const signAttempt = Effect.fnUntraced(function*(
-    call: EvmIntent,
+    call: EvmPayload,
     nonce: bigint | undefined,
     gas: bigint,
     fees: EvmRelayer.EvmFees
@@ -349,7 +349,7 @@ export const make = (options: {
     )
 
   // the fees of the market, or none when the node refuses to simulate `call`: its attempts can still land
-  const marketFees = (relayer: EvmRelayer.EvmRelayer["Service"], call: EvmIntent) =>
+  const marketFees = (relayer: EvmRelayer.EvmRelayer["Service"], call: EvmPayload) =>
     relayer.estimateFees({ address, ...call }).pipe(
       Effect.map(({ fees }) => fees),
       Effect.catchTag("EvmSimulationError", () => Effect.succeed(undefined))
@@ -357,7 +357,7 @@ export const make = (options: {
 
   return {
     schemas: {
-      intent: EvmIntent,
+      payload: EvmPayload,
       prepared: EvmPrepared,
       attempt: EvmAttempt,
       hash: EvmTransactionHash,
@@ -366,16 +366,16 @@ export const make = (options: {
       error: EvmSubmissionError
     },
     lane: () => lane,
-    prepare: Effect.fnUntraced(function*(intent) {
+    prepare: Effect.fnUntraced(function*(payload) {
       const rpc = yield* EvmRpc.EvmRpc
       if (rpc.network.chainId !== network.chainId) {
         return yield* Effect.die(
           new Error(`EvmSubmission: made for chain ${network.chainId}, provided chain ${rpc.network.chainId}`)
         )
       }
-      return yield* (yield* EvmRelayer.EvmRelayer).estimateFees({ address, ...intent })
+      return yield* (yield* EvmRelayer.EvmRelayer).estimateFees({ address, ...payload })
     }),
-    sign: ({ intent, prepared, sequence }) => signAttempt(intent, sequence, prepared.gas, prepared.fees),
+    sign: ({ payload, prepared, sequence }) => signAttempt(payload, sequence, prepared.gas, prepared.fees),
     broadcast: (attempt) =>
       Effect.flatMap(EvmRelayer.EvmRelayer, (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))),
     observe: Effect.fnUntraced(function*({ attempts, last }) {
@@ -396,11 +396,11 @@ export const make = (options: {
         : (yield* nonceUse(rpc, attempts, confirmed.block)) ?? observation
       return yield* Submission.keepIncluded({ last, next, left: (included) => leftBlock(rpc, included) })
     }),
-    replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
+    replace: Effect.fnUntraced(function*({ attempts, payload, policy }) {
       const relayer = yield* EvmRelayer.EvmRelayer
       const last = Arr.lastNonEmpty(attempts)
-      const fees = yield* replacementFees(last.fees, policy, marketFees(relayer, intent))
-      return yield* signAttempt(intent, last.nonce, last.gas, fees)
+      const fees = yield* replacementFees(last.fees, policy, marketFees(relayer, payload))
+      return yield* signAttempt(payload, last.nonce, last.gas, fees)
     }),
     fill: Effect.fnUntraced(function*({ attempts, policy, sequence }) {
       const relayer = yield* EvmRelayer.EvmRelayer

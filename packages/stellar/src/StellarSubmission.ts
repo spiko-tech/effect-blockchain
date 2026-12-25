@@ -42,7 +42,7 @@
  *     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop, ChainLive])
  *   )
  *   // succeeds with the outcome once the transaction is final
- *   return yield* payments.workflow.execute({ key: "payment-42", intent: { operations: [payment] } }).pipe(
+ *   return yield* payments.workflow.execute({ key: "payment-42", payload: { operations: [payment] } }).pipe(
  *     Effect.provide(PaymentsLive)
  *   )
  * })
@@ -71,18 +71,18 @@ import * as StellarXdr from "./StellarXdr.ts"
  * Soroban invocation, as `StellarRelayer.sign` takes them. The signing account is not part of it: it is the `signer`
  * of {@link make}.
  *
- * @since 0.15.0
+ * @since 0.16.0
  * @category schemas
  */
-export const StellarSubmissionIntent = Schema.Struct({
+export const StellarSubmissionPayload = Schema.Struct({
   operations: Schema.NonEmptyArray(StellarXdr.StellarOperationXdr)
 })
 
 /**
- * @since 0.15.0
+ * @since 0.16.0
  * @category models
  */
-export type StellarSubmissionIntent = typeof StellarSubmissionIntent.Type
+export type StellarSubmissionPayload = typeof StellarSubmissionPayload.Type
 
 /**
  * What `prepare` estimated: the `fees` of `StellarRelayer.estimateFees`, which every `sign` of the submission reuses.
@@ -195,7 +195,7 @@ export type StellarSubmissionError = typeof StellarSubmissionError.Type
  */
 export interface StellarSubmission extends
   Submission.Submission<
-    StellarSubmissionIntent,
+    StellarSubmissionPayload,
     StellarSubmissionPrepared,
     StellarSubmissionAttempt,
     StellarTransactionHash,
@@ -581,7 +581,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
 
   return {
     schemas: {
-      intent: StellarSubmissionIntent,
+      payload: StellarSubmissionPayload,
       prepared: StellarSubmissionPrepared,
       attempt: StellarSubmissionAttempt,
       hash: StellarTransactionHash,
@@ -589,17 +589,17 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
       observation: StellarSubmissionObservation,
       error: StellarSubmissionError
     },
-    prepare: Effect.fnUntraced(function*(intent) {
+    prepare: Effect.fnUntraced(function*(payload) {
       yield* checked
       // the fee estimation of classic operations builds no transaction: `sign` would fail for ever instead
-      if (intent.operations.length > MAX_OPERATIONS) {
+      if (payload.operations.length > MAX_OPERATIONS) {
         return yield* new StellarSignerError({
-          cause: new Error(`a transaction holds at most ${MAX_OPERATIONS} operations, not ${intent.operations.length}`)
+          cause: new Error(`a transaction holds at most ${MAX_OPERATIONS} operations, not ${payload.operations.length}`)
         })
       }
       const relayer = yield* StellarRelayer.StellarRelayer
       return {
-        fees: yield* relayer.estimateFees({ signer, cosigners, channel, operations: intent.operations })
+        fees: yield* relayer.estimateFees({ signer, cosigners, channel, operations: payload.operations })
       }
     }),
     lane: () => ({
@@ -611,7 +611,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
           // the account stores the sequence number of its last transaction: the next one carries the one after
           : Effect.succeed(sequence + BigInt(1)))
     }),
-    sign: Effect.fnUntraced(function*({ intent, prepared, previous, sequence }) {
+    sign: Effect.fnUntraced(function*({ payload, prepared, previous, sequence }) {
       if (sequence === undefined) {
         return yield* Effect.die(new Error("StellarSubmission.sign needs the sequence number of its lane"))
       }
@@ -632,7 +632,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         signer,
         channel,
         cosigners,
-        operations: intent.operations,
+        operations: payload.operations,
         sequence,
         fees: prepared.fees,
         maxLedger

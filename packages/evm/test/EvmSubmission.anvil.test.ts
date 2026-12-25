@@ -100,8 +100,8 @@ const harness = Effect.fnUntraced(function*(options: ScenarioOptions) {
       until(`${tag} of ${key}`, Effect.sync(() => tags(key).includes(tag))),
     untilStatus: (attempt: () => EvmSubmission.EvmAttempt | undefined, status: string) =>
       until(status, Effect.map(Effect.suspend(() => statusOf(attempt())), (tag) => tag === status)),
-    start: (key: string, intent: EvmSubmission.EvmIntent = { to: TO, value: BigInt(1) }) =>
-      Effect.forkChild(transactions.workflow.execute({ key, intent })),
+    start: (key: string, payload: EvmSubmission.EvmPayload = { to: TO, value: BigInt(1) }) =>
+      Effect.forkChild(transactions.workflow.execute({ key, payload })),
     finish: <A, E>(fiber: Fiber.Fiber<A, E>) =>
       Fiber.join(fiber).pipe(
         Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.die("the execution did not end") })
@@ -181,7 +181,7 @@ describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", 
       expect(outcomes.map((outcome) => "hash" in outcome ? outcome.hash : undefined)).toStrictEqual([a?.hash, b?.hash])
     }))
 
-  scenario("rejects an intent that reverts at prepare, and uses no nonce", {}, (h) =>
+  scenario("rejects a payload that reverts at prepare, and uses no nonce", {}, (h) =>
     Effect.gen(function*() {
       const relayer = yield* EvmRelayer.EvmRelayer
       // PUSH1 0 PUSH1 0 REVERT

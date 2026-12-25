@@ -10,7 +10,7 @@ interface RpcError {
 interface Rpc {
   readonly _: unique symbol
 }
-interface Intent {
+interface Payload {
   readonly to: string
 }
 
@@ -26,7 +26,7 @@ interface GasPrepared {
   readonly maxFeePerGas: bigint
   readonly maxPriorityFeePerGas: bigint
 }
-type EvmLike = Submission.Submission<Intent, GasPrepared, NonceAttempt, Hex, undefined, RpcError, Rpc>
+type EvmLike = Submission.Submission<Payload, GasPrepared, NonceAttempt, Hex, undefined, RpcError, Rpc>
 
 // Solana: no sequence, an expiry by block height
 interface BlockhashAttempt extends Submission.Attempt<string, string> {
@@ -38,7 +38,15 @@ interface ComputePrepared {
   readonly computeUnitPrice: bigint
 }
 type SolanaFailure = string | { readonly InstructionError: readonly [number, unknown] }
-type SolanaLike = Submission.Submission<Intent, ComputePrepared, BlockhashAttempt, string, SolanaFailure, RpcError, Rpc>
+type SolanaLike = Submission.Submission<
+  Payload,
+  ComputePrepared,
+  BlockhashAttempt,
+  string,
+  SolanaFailure,
+  RpcError,
+  Rpc
+>
 
 // Stellar: a sequence number, an expiry by ledger
 interface LedgerAttempt extends Submission.Attempt<Hex, string> {
@@ -51,7 +59,7 @@ interface StellarFailure {
   readonly operations: ReadonlyArray<string | undefined>
 }
 type StellarLike = Submission.Submission<
-  Intent,
+  Payload,
   { readonly fee: bigint },
   LedgerAttempt,
   Hex,
@@ -68,7 +76,7 @@ interface ResourceAttempt
   readonly tip: bigint
 }
 type StarknetLike = Submission.Submission<
-  Intent,
+  Payload,
   { readonly tip: bigint },
   ResourceAttempt,
   Hex,
@@ -81,28 +89,28 @@ declare const evm: EvmLike
 declare const solana: SolanaLike
 declare const stellar: StellarLike
 declare const starknet: StarknetLike
-declare const intent: Intent
+declare const payload: Payload
 declare const policy: Submission.Policy
 
 // what a caller generic in the chain runs: every step, with the types of the adapter it is given
 const drive = <I, P, A extends Submission.Attempt<Hash, unknown>, Hash, Reason, E, R>(
   submission: Submission.Submission<I, P, A, Hash, Reason, E, R>,
-  intent: I
+  payload: I
 ) =>
   Effect.gen(function*() {
-    const prepared = yield* submission.prepare(intent)
-    const lane = submission.lane(intent)
+    const prepared = yield* submission.prepare(payload)
+    const lane = submission.lane(payload)
     const sequence = lane._tag === "None" ? undefined : yield* lane.floor
-    const first = yield* submission.sign({ intent, prepared, sequence, previous: [] })
+    const first = yield* submission.sign({ payload, prepared, sequence, previous: [] })
     yield* submission.broadcast(first)
-    const observation = yield* submission.observe({ intent, attempts: [first], sequence })
-    const second = yield* submission.replace({ intent, prepared, attempts: [first], policy })
+    const observation = yield* submission.observe({ payload, attempts: [first], sequence })
+    const second = yield* submission.replace({ payload, prepared, attempts: [first], policy })
     return { observation, landed: Submission.landed(observation, [first, second]) }
   })
 
 describe("Submission", () => {
   it("drives an adapter of every chain shape", () => {
-    expect(drive(evm, intent)).type.toBe<
+    expect(drive(evm, payload)).type.toBe<
       Effect.Effect<
         {
           observation: Submission.Observation<Hex, undefined>
@@ -112,7 +120,7 @@ describe("Submission", () => {
         Rpc
       >
     >()
-    expect(drive(solana, intent)).type.toBe<
+    expect(drive(solana, payload)).type.toBe<
       Effect.Effect<
         {
           observation: Submission.Observation<string, SolanaFailure>
@@ -122,7 +130,7 @@ describe("Submission", () => {
         Rpc
       >
     >()
-    expect(drive(stellar, intent)).type.toBe<
+    expect(drive(stellar, payload)).type.toBe<
       Effect.Effect<
         {
           observation: Submission.Observation<Hex, StellarFailure | undefined>
@@ -132,7 +140,7 @@ describe("Submission", () => {
         Rpc
       >
     >()
-    expect(drive(starknet, intent)).type.toBe<
+    expect(drive(starknet, payload)).type.toBe<
       Effect.Effect<
         {
           observation: Submission.Observation<Hex, string | undefined>
@@ -147,14 +155,14 @@ describe("Submission", () => {
   it("sign takes the allocated sequence and the earlier attempts", () => {
     expect(evm.sign).type.toBe<
       (options: {
-        readonly intent: Intent
+        readonly payload: Payload
         readonly prepared: GasPrepared
         readonly sequence: bigint | undefined
         readonly previous: ReadonlyArray<NonceAttempt>
       }) => Effect.Effect<NonceAttempt, RpcError, Rpc>
     >()
     expect(solana.sign).type.not.toBeCallableWith({
-      intent,
+      payload,
       prepared: { computeUnitLimit: 1, computeUnitPrice: BigInt(1) },
       sequence: undefined
     })
@@ -162,10 +170,10 @@ describe("Submission", () => {
 
   it("observe and replace take at least one attempt", () => {
     expect<Parameters<StellarLike["observe"]>[0]["attempts"]>().type.toBe<Arr.NonEmptyReadonlyArray<LedgerAttempt>>()
-    expect(stellar.replace).type.not.toBeCallableWith({ intent, prepared: { fee: BigInt(1) }, attempts: [], policy })
+    expect(stellar.replace).type.not.toBeCallableWith({ payload, prepared: { fee: BigInt(1) }, attempts: [], policy })
     expect(stellar.replace).type.toBe<
       (options: {
-        readonly intent: Intent
+        readonly payload: Payload
         readonly prepared: { readonly fee: bigint }
         readonly attempts: Arr.NonEmptyReadonlyArray<LedgerAttempt>
         readonly policy: Submission.Policy
@@ -174,13 +182,13 @@ describe("Submission", () => {
   })
 
   it("lane carries the errors and requirements of the adapter", () => {
-    expect(starknet.lane(intent)).type.toBe<Submission.Lane<RpcError, Rpc>>()
+    expect(starknet.lane(payload)).type.toBe<Submission.Lane<RpcError, Rpc>>()
   })
 
   it("fill is optional, needs a sequence, and takes what replace takes", () => {
     expect(evm.fill).type.toBe<
       | ((options: {
-        readonly intent: Intent
+        readonly payload: Payload
         readonly prepared: GasPrepared
         readonly sequence: bigint
         readonly attempts: ReadonlyArray<NonceAttempt>

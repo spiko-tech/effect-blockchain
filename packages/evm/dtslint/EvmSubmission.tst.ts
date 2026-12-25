@@ -27,7 +27,7 @@ describe("EvmSubmission.make", () => {
   it("is a Submission of the EVM types that needs the relayer and the rpc", () => {
     expect(submission).type.toBeAssignableTo<
       Submission.Submission<
-        EvmSubmission.EvmIntent,
+        EvmSubmission.EvmPayload,
         EvmSubmission.EvmPrepared,
         EvmSubmission.EvmAttempt,
         EvmTransactionHash,
@@ -44,8 +44,8 @@ describe("EvmSubmission.make", () => {
     expect(EvmSubmission.make).type.not.toBeCallableWith({ network: "Ethereum" })
   })
 
-  it("types the intent, the prepared values and the attempt", () => {
-    expect<EvmSubmission.EvmIntent>().type.toBe<{
+  it("types the payload, the prepared values and the attempt", () => {
+    expect<EvmSubmission.EvmPayload>().type.toBe<{
       readonly to: EvmAddress
       readonly data?: EvmHexData | undefined
       readonly value?: bigint | undefined
@@ -57,14 +57,14 @@ describe("EvmSubmission.make", () => {
 
   it("prepares, signs and observes with the EVM errors", () => {
     expect(submission.prepare({ to })).type.toBe<Effect.Effect<EvmSubmission.EvmPrepared, Failure, Services>>()
-    expect(submission.observe({ intent: { to }, attempts: [attempt], sequence: BigInt(1) })).type.toBe<
+    expect(submission.observe({ payload: { to }, attempts: [attempt], sequence: BigInt(1) })).type.toBe<
       Effect.Effect<Submission.Observation<EvmTransactionHash, undefined>, Failure, Services>
     >()
-    expect(submission.observe).type.not.toBeCallableWith({ intent: { to }, attempts: [], sequence: BigInt(1) })
+    expect(submission.observe).type.not.toBeCallableWith({ payload: { to }, attempts: [], sequence: BigInt(1) })
   })
 
   it("always has fill, and a Counter lane", () => {
-    expect(fill({ intent: { to }, prepared, sequence: BigInt(1), attempts: [], policy })).type.toBe<
+    expect(fill({ payload: { to }, prepared, sequence: BigInt(1), attempts: [], policy })).type.toBe<
       Effect.Effect<EvmSubmission.EvmAttempt, Submission.Unreplaceable | Failure, Services>
     >()
     expect(EvmSubmission.isFinal).type.toBe<(error: Failure, step: Submission.Step) => boolean>()
@@ -87,7 +87,7 @@ describe("with TransactionWorkflow.make", () => {
     expect(transfers).type.toBe<
       TransactionWorkflow.TransactionWorkflow<
         "Transfers",
-        EvmSubmission.EvmIntent,
+        EvmSubmission.EvmPayload,
         EvmSubmission.EvmAttempt,
         EvmTransactionHash,
         undefined,

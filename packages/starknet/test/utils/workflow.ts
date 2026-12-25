@@ -20,7 +20,7 @@ export type Event = TransactionHooks.TransactionEvent<
   StarknetSubmission.StarknetSubmissionError
 >
 
-export const intentOf = (...calls: Arr.NonEmptyArray<StarknetRelayer.StarknetCall>) => ({ calls })
+export const payloadOf = (...calls: Arr.NonEmptyArray<StarknetRelayer.StarknetCall>) => ({ calls })
 
 // The real `TransactionWorkflow` over the `StarknetSubmission` of `signer`, on the memory engine and the memory
 // sequencer, with hooks that record every event after `onEvent` handled it. Each call gets its own engine and its own
@@ -56,11 +56,11 @@ export const workflowOf = Effect.fnUntraced(function*(options: {
       Layer.provideMerge(Layer.merge(Sequencer.layerMemory, hooks))
     )
   )
-  const lane = submission.lane(intentOf({ contractAddress: signer.address, entrypoint: "none", calldata: [] }))
+  const lane = submission.lane(payloadOf({ contractAddress: signer.address, entrypoint: "none", calldata: [] }))
   return {
     relayer,
-    execute: (key: string, intent: StarknetSubmission.StarknetSubmissionIntent) =>
-      transactions.workflow.execute({ key, intent }).pipe(Effect.provide(dependencies)),
+    execute: (key: string, payload: StarknetSubmission.StarknetSubmissionPayload) =>
+      transactions.workflow.execute({ key, payload }).pipe(Effect.provide(dependencies)),
     tags: (key: string) => events.filter((event) => event.key === key).map((event) => event._tag),
     nonce: relayer.fetchNonce({ address: signer.address }),
     allocations: Effect.flatMap(

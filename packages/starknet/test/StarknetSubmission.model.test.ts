@@ -16,7 +16,7 @@ import * as Redacted from "effect/Redacted"
 import * as SequencerModel from "./utils/sequencerModel.ts"
 
 const ADDRESS = StarknetAddress.make(`0x${"0".repeat(62)}a1`)
-const intent = {
+const payload = {
   calls: [{ contractAddress: STRK_TOKEN_ADDRESS, entrypoint: "transfer", calldata: [ADDRESS, "0x1", "0x0"] }] as const
 }
 
@@ -49,7 +49,7 @@ const setupWith = Effect.fnUntraced(function*(options?: SequencerModel.Options) 
   const submission = StarknetSubmission.make({ signer, network: SequencerModel.NETWORK })
   const relayer = yield* Effect.provide(StarknetRelayer.StarknetRelayer, chain)
   const sign = (nonce: bigint, fees: StarknetRelayer.StarknetFees) =>
-    relayer.sign({ signer, calls: intent.calls, nonce, fees })
+    relayer.sign({ signer, calls: payload.calls, nonce, fees })
   // `Accepted`, or the reason of the refusal
   const answer = (signed: StarknetRelayer.StarknetSignedTransaction) =>
     relayer.broadcast(signed).pipe(
@@ -80,12 +80,12 @@ describe("StarknetSubmission on the sequencer model", () => {
         const { answer, chain, sign, statusOf, submission } = yield* setup
         const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
         const prepared = { ...feesOf(price, tip), overallFee: BigInt(0) }
-        const original = yield* submission.sign({ intent, prepared, sequence: BigInt(0), previous: [] }).pipe(
+        const original = yield* submission.sign({ payload, prepared, sequence: BigInt(0), previous: [] }).pipe(
           Effect.provide(chain)
         )
         yield* Effect.provide(submission.broadcast(original), chain)
         const replacement = yield* Effect.provide(
-          submission.replace({ attempts: [original], intent, prepared, policy }),
+          submission.replace({ attempts: [original], payload, prepared, policy }),
           chain
         )
         const { l2Gas } = replacement.signed.resourceBounds
@@ -181,7 +181,10 @@ describe("StarknetSubmission on the sequencer model", () => {
       const prepared = { ...feesOf(PRICE * BigInt(2), BigInt(0)), overallFee: BigInt(0) }
       // called through a constant: oxlint reads `.fill(object)` as `Array.prototype.fill`
       const { fill } = submission
-      const filler = yield* Effect.provide(fill({ intent, prepared, sequence: BigInt(0), attempts: [], policy }), chain)
+      const filler = yield* Effect.provide(
+        fill({ payload, prepared, sequence: BigInt(0), attempts: [], policy }),
+        chain
+      )
       const refused = yield* Effect.flip(Effect.provide(submission.broadcast(filler), chain))
       expect(refused).toMatchObject({ _tag: "StarknetBroadcastError", reason: { _tag: "ValidationFailure" } })
       expect(StarknetSubmission.isFinal(refused, "broadcast")).toBe(true)

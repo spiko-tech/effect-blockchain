@@ -77,7 +77,7 @@ export interface Allocation {
   readonly state: "Held" | "Released" | "Abandoned"
 }
 
-// One transaction of an account in a block of the canonical chain. `key` is the business key whose intent it
+// One transaction of an account in a block of the canonical chain. `key` is the business key whose payload it
 // carries, `undefined` for a transaction that carries none, as a filler
 export interface Landed {
   readonly hash: string

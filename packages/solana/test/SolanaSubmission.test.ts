@@ -36,7 +36,7 @@ const signerOf = (address: SolanaAddress): SolanaSigner => ({
 const signer = signerOf(PAYER)
 const cosigner = signerOf(COSIGNER)
 
-const intent: SolanaSubmission.SolanaIntent = {
+const payload: SolanaSubmission.SolanaPayload = {
   instructions: [
     {
       programAddress: SYSTEM_PROGRAM_ADDRESS,
@@ -145,7 +145,7 @@ const observe = (
   attempts: readonly [SolanaSubmission.SolanaAttempt, ...Array<SolanaSubmission.SolanaAttempt>] = [first, second]
 ) => {
   const { run, submission } = setup({ statuses })
-  return run(submission.observe({ intent, attempts, sequence: undefined }))
+  return run(submission.observe({ payload, attempts, sequence: undefined }))
 }
 
 const policy = (options: Submission.PolicyOptions = {}) => Submission.makePolicy(options)
@@ -160,13 +160,13 @@ describe("SolanaSubmission", () => {
     it.effect("estimates the fees from the address of the signer", () =>
       Effect.gen(function*() {
         const { calls, run, submission } = setup()
-        expect(yield* run(submission.prepare(intent))).toStrictEqual(prepared)
-        expect(calls).toStrictEqual([["estimateFees", { address: PAYER, instructions: intent.instructions }]])
+        expect(yield* run(submission.prepare(payload))).toStrictEqual(prepared)
+        expect(calls).toStrictEqual([["estimateFees", { address: PAYER, instructions: payload.instructions }]])
       }))
 
     it.effect("fails before the simulation when an instruction needs a signer that was not given", () =>
       Effect.gen(function*() {
-        const needsCosigner: SolanaSubmission.SolanaIntent = {
+        const needsCosigner: SolanaSubmission.SolanaPayload = {
           instructions: [{ programAddress: SYSTEM_PROGRAM_ADDRESS, accounts: [{ address: COSIGNER, signer: true }] }]
         }
         const without = setup()
@@ -181,13 +181,13 @@ describe("SolanaSubmission", () => {
     it.effect("fails with the simulation error of instructions that would fail", () =>
       Effect.gen(function*() {
         const { run, submission } = setup({ estimateFees: () => Effect.fail(simulationError) })
-        expect(yield* Effect.flip(run(submission.prepare(intent)))).toBe(simulationError)
+        expect(yield* Effect.flip(run(submission.prepare(payload)))).toBe(simulationError)
       }))
   })
 
   it("has a None lane and no fill", () => {
     const { submission } = setup()
-    expect(submission.lane(intent)).toStrictEqual({ _tag: "None" })
+    expect(submission.lane(payload)).toStrictEqual({ _tag: "None" })
     expect(submission.fill).toBeUndefined()
   })
 
@@ -195,7 +195,7 @@ describe("SolanaSubmission", () => {
     it.effect("signs the first attempt with the prepared values, and reads no status", () =>
       Effect.gen(function*() {
         const { calls, run, submission } = setup({}, { cosigners: [cosigner] })
-        const signed = yield* run(submission.sign({ intent, prepared, sequence: undefined, previous: [] }))
+        const signed = yield* run(submission.sign({ payload, prepared, sequence: undefined, previous: [] }))
         expect(signed).toStrictEqual({
           hash: HASH_3,
           signed: WIRE,
@@ -207,7 +207,7 @@ describe("SolanaSubmission", () => {
         expect(calls).toStrictEqual([["sign", {
           signer,
           cosigners: [cosigner],
-          instructions: intent.instructions,
+          instructions: payload.instructions,
           computeUnitLimit: 450,
           fees: { computeUnitPrice: BigInt(100) }
         }]])
@@ -217,7 +217,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { calls, run, submission } = setup({ statuses: { [HASH_1]: expired, [HASH_2]: expired } })
         const signed = yield* run(
-          submission.sign({ intent, prepared, sequence: undefined, previous: [first, second] })
+          submission.sign({ payload, prepared, sequence: undefined, previous: [first, second] })
         )
         expect(signed.computeUnitPrice).toBe(BigInt(125))
         // each attempt is read with its own expiry and blockhash slot
@@ -229,7 +229,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { run, submission } = setup({ statuses: { [HASH_1]: expired } })
         const cheap = attempt(HASH_1, 250, 80, 10)
-        const signed = yield* run(submission.sign({ intent, prepared, sequence: undefined, previous: [cheap] }))
+        const signed = yield* run(submission.sign({ payload, prepared, sequence: undefined, previous: [cheap] }))
         expect(signed.computeUnitPrice).toBe(BigInt(100))
       }))
 
@@ -245,7 +245,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { methods, run, submission } = setup({ statuses: { [HASH_1]: expired, [HASH_2]: status } })
         const error = yield* Effect.flip(
-          run(submission.sign({ intent, prepared, sequence: undefined, previous: [first, second] }))
+          run(submission.sign({ payload, prepared, sequence: undefined, previous: [first, second] }))
         )
         expect(error).toStrictEqual(new SolanaSubmission.SolanaAttemptNotExpired({ hash: HASH_2, status: tag }))
         expect(methods()).not.toContain("sign")
@@ -255,7 +255,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { methods, run, submission } = setup({ fetchTransactionStatus: () => Effect.fail(rpcError) })
         const error = yield* Effect.flip(
-          run(submission.sign({ intent, prepared, sequence: undefined, previous: [first] }))
+          run(submission.sign({ payload, prepared, sequence: undefined, previous: [first] }))
         )
         expect(error).toBe(rpcError)
         expect(methods()).not.toContain("sign")
@@ -276,7 +276,7 @@ describe("SolanaSubmission", () => {
               })
           })
           const error = yield* Effect.flip(
-            run(submission.sign({ intent, prepared, sequence: undefined, previous: [first, second] }))
+            run(submission.sign({ payload, prepared, sequence: undefined, previous: [first, second] }))
           )
           expect(error).toStrictEqual(
             new SolanaSubmission.SolanaStaleBlockhash({
@@ -292,7 +292,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { run, submission } = setup({ sign: () => Effect.fail(signerError) })
         expect(
-          yield* Effect.flip(run(submission.sign({ intent, prepared, sequence: undefined, previous: [] })))
+          yield* Effect.flip(run(submission.sign({ payload, prepared, sequence: undefined, previous: [] })))
         ).toBe(signerError)
       }))
 
@@ -302,7 +302,7 @@ describe("SolanaSubmission", () => {
           sign: () => Effect.succeed({ hash: HASH_3, signed: WIRE, lastValidBlockHeight: BigInt(900) })
         })
         const exit = yield* Effect.exit(
-          run(submission.sign({ intent, prepared, sequence: undefined, previous: [] }))
+          run(submission.sign({ payload, prepared, sequence: undefined, previous: [] }))
         )
         expect(Exit.hasDies(exit)).toBe(true)
       }))
@@ -329,7 +329,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { calls, run, submission } = setup()
         expect(
-          yield* run(submission.observe({ intent, attempts: [first, second], sequence: undefined }))
+          yield* run(submission.observe({ payload, attempts: [first, second], sequence: undefined }))
         ).toStrictEqual(notFound)
         expect(calls).toStrictEqual(statusReads([first, second]))
       }))
@@ -371,7 +371,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { calls, run, submission } = setup()
         const last = { ...included, hash: HASH_2 }
-        yield* run(submission.observe({ intent, attempts: [first, second], sequence: undefined, last }))
+        yield* run(submission.observe({ payload, attempts: [first, second], sequence: undefined, last }))
         const [firstRead] = statusReads([first])
         expect(calls).toStrictEqual([firstRead, ["fetchTransactionStatus", {
           hash: HASH_2,
@@ -381,7 +381,7 @@ describe("SolanaSubmission", () => {
         }]])
         // an observation that names no block gives no slot
         calls.length = 0
-        yield* run(submission.observe({ intent, attempts: [first, second], sequence: undefined, last: notFound }))
+        yield* run(submission.observe({ payload, attempts: [first, second], sequence: undefined, last: notFound }))
         expect(calls).toStrictEqual(statusReads([first, second]))
       }))
 
@@ -389,7 +389,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const { run, submission } = setup({ fetchTransactionStatus: () => Effect.fail(rpcError) })
         expect(
-          yield* Effect.flip(run(submission.observe({ intent, attempts: [first], sequence: undefined })))
+          yield* Effect.flip(run(submission.observe({ payload, attempts: [first], sequence: undefined })))
         ).toBe(rpcError)
       }))
   })
@@ -403,7 +403,7 @@ describe("SolanaSubmission", () => {
       Effect.gen(function*() {
         const test = setup({ statuses })
         const result = yield* Effect.result(
-          test.run(test.submission.replace({ intent, prepared, attempts, policy: yield* policy(options) }))
+          test.run(test.submission.replace({ payload, prepared, attempts, policy: yield* policy(options) }))
         )
         return { result, ...test }
       })
@@ -449,7 +449,7 @@ describe("SolanaSubmission", () => {
         expect(calls[2]).toStrictEqual(["sign", {
           signer,
           cosigners: undefined,
-          instructions: intent.instructions,
+          instructions: payload.instructions,
           computeUnitLimit: 450,
           fees: { computeUnitPrice: BigInt(157) }
         }])
@@ -481,7 +481,7 @@ describe("SolanaSubmission", () => {
           Effect.succeed({ hash: HASH_3, signed: WIRE, lastValidBlockHeight: BigInt(420), blockhashSlot: BigInt(700) })
       })
       const error = yield* Effect.flip(
-        run(submission.replace({ intent, prepared, attempts: [first, second], policy: yield* policy() }))
+        run(submission.replace({ payload, prepared, attempts: [first, second], policy: yield* policy() }))
       )
       expect(error).toStrictEqual(
         new SolanaSubmission.SolanaStaleBlockhash({ lastValidBlockHeight: BigInt(420), previous: BigInt(420) })
@@ -495,14 +495,14 @@ describe("SolanaSubmission", () => {
       const statuses = { [HASH_1]: expired }
       const above = setup({ statuses })
       const error = yield* Effect.flip(
-        above.run(above.submission.replace({ intent, prepared, attempts: [priced(max)], policy: yield* policy() }))
+        above.run(above.submission.replace({ payload, prepared, attempts: [priced(max)], policy: yield* policy() }))
       )
       expect(error).toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } })
       expect(above.methods()).not.toContain("sign")
       const at = setup({ statuses })
       const signed = yield* at.run(
         at.submission.replace({
-          intent,
+          payload,
           prepared,
           attempts: [priced(max - BigInt(1))],
           policy: yield* policy({ feeMultiplier: 1 })
@@ -535,8 +535,8 @@ describe("SolanaSubmission", () => {
   describe("schemas", () => {
     const { schemas } = setup().submission
 
-    it("the intent, the prepared values, the attempt and the hash survive a JSON round trip", () => {
-      expect(roundTrip(schemas.intent, intent)).toStrictEqual(intent)
+    it("the payload, the prepared values, the attempt and the hash survive a JSON round trip", () => {
+      expect(roundTrip(schemas.payload, payload)).toStrictEqual(payload)
       expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
       expect(roundTrip(schemas.attempt, second)).toStrictEqual(second)
       expect(roundTrip(schemas.hash, HASH_1)).toBe(HASH_1)
@@ -545,8 +545,8 @@ describe("SolanaSubmission", () => {
       expect(roundTrip(schemas.attempt, high)).toStrictEqual(high)
     })
 
-    it("the intent schema refuses what is not an instruction", () => {
-      const decode = Schema.decodeUnknownExit(Schema.toCodecJson(schemas.intent))
+    it("the payload schema refuses what is not an instruction", () => {
+      const decode = Schema.decodeUnknownExit(Schema.toCodecJson(schemas.payload))
       expect(Exit.isFailure(decode({ instructions: [] }))).toBe(true)
       expect(Exit.isFailure(decode({ instructions: [{ programAddress: "not an address" }] }))).toBe(true)
       expect(

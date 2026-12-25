@@ -219,7 +219,7 @@ ships its adapter, `<Chain>Submission.make`, which serves one signing account: s
 
 | step        | what it does                                                                                        |
 | ----------- | --------------------------------------------------------------------------------------------------- |
-| `prepare`   | simulates the intent and estimates its gas and fees: an intent that reverts fails here              |
+| `prepare`   | simulates the payload and estimates its gas and fees: a payload that reverts fails here              |
 | `lane`      | names what a sequencer allocates before the first `sign`                                            |
 | `sign`      | signs an attempt at the allocated sequence without sending it, to store before `broadcast`          |
 | `broadcast` | sends an attempt, and is idempotent                                                                 |
@@ -227,7 +227,7 @@ ships its adapter, `<Chain>Submission.make`, which serves one signing account: s
 | `replace`   | signs an attempt with a higher fee, which can only land when none of the earlier ones does          |
 | `fill`      | signs a transaction that only uses an allocated sequence, when its submission is abandoned          |
 
-A lane is what the submissions of one account share. `prepare` runs before the allocation, so an intent that reverts
+A lane is what the submissions of one account share. `prepare` runs before the allocation, so a payload that reverts
 takes no sequence.
 
 | lane      | chains        | what a sequencer allocates                                                          |
@@ -295,7 +295,7 @@ A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks
 On Starknet the pre-confirmed block does not count the transactions waiting in the mempool. On Stellar the account
 of the lane is the one whose sequence number the transactions use: the `channel` when given, the `signer` otherwise.
 
-`prepare` fails for an intent that can never be sent:
+`prepare` fails for a payload that can never be sent:
 
 - On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts.
 - On Starknet, `prepare` fails when the calls revert in the fee estimation.

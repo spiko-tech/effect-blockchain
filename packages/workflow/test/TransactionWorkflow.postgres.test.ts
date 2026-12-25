@@ -50,7 +50,7 @@ describe.skipIf(Postgres.url === "")(
           })
         })
         const first = yield* world.start
-        const executionId = yield* first.run(world.transactions.workflow.execute(world.payload("payment-1"), {
+        const executionId = yield* first.run(world.transactions.workflow.execute(world.input("payment-1"), {
           discard: true
         }))
         yield* Postgres.eventually("the broadcast starts", Effect.sync(() => broadcasts === 1))
@@ -68,7 +68,7 @@ describe.skipIf(Postgres.url === "")(
         )
         expect(yield* world.chain.mempool).toStrictEqual([signed?.hash])
         yield* world.chain.mine()
-        const outcome = yield* second.run(world.transactions.workflow.execute(world.payload("payment-1")))
+        const outcome = yield* second.run(world.transactions.workflow.execute(world.input("payment-1")))
         expect(outcome).toStrictEqual({ _tag: "Confirmed", hash: signed?.hash, block: BigInt(1), attempts: [signed] })
         expect(signs).toBe(1)
         expect(broadcasts).toBe(2)
@@ -115,7 +115,7 @@ describe.skipIf(Postgres.url === "")(
       Effect.gen(function*() {
         const { release, rows, runs, world } = yield* business({ transactional })
         const first = yield* world.start
-        yield* first.run(world.transactions.workflow.execute(world.payload("payment-1"), { discard: true }))
+        yield* first.run(world.transactions.workflow.execute(world.input("payment-1"), { discard: true }))
         yield* Postgres.eventually("the hook writes its row", Effect.sync(() => runs() === 1))
         yield* Postgres.pause(100)
         yield* first.stop
@@ -126,7 +126,7 @@ describe.skipIf(Postgres.url === "")(
           Effect.map(world.chain.mempool, (hashes) => hashes.length === 1)
         )
         yield* world.chain.mine()
-        const outcome = yield* second.run(world.transactions.workflow.execute(world.payload("payment-1")))
+        const outcome = yield* second.run(world.transactions.workflow.execute(world.input("payment-1")))
         expect(outcome._tag).toBe("Confirmed")
         expect(runs()).toBe(2)
         return { hashes: (yield* second.run(rows)).map((row) => row.hash), mempool: world.signed("payment-1") }
@@ -154,7 +154,7 @@ describe.skipIf(Postgres.url === "")(
         const { rows, runs, world } = yield* business({ transactional: true, failOnce: true })
         const runner = yield* world.start
         const fiber = yield* Effect.forkChild(
-          runner.run(world.transactions.workflow.execute(world.payload("payment-1")))
+          runner.run(world.transactions.workflow.execute(world.input("payment-1")))
         )
         yield* Postgres.eventually(
           "the attempt reaches the node",
@@ -182,7 +182,7 @@ describe.skipIf(Postgres.url === "")(
         })
         const runner = yield* world.start
         const start = Effect.fnUntraced(function*(key: string) {
-          const fiber = yield* Effect.forkChild(runner.run(world.transactions.workflow.execute(world.payload(key))))
+          const fiber = yield* Effect.forkChild(runner.run(world.transactions.workflow.execute(world.input(key))))
           yield* Postgres.eventually(`${key} is signed`, Effect.sync(() => waiting.includes(key)))
           return fiber
         })
@@ -223,7 +223,7 @@ describe.skipIf(Postgres.url === "")(
         const world = yield* Cluster.make({ lane: "Counter" })
         const runner = yield* world.start
         const fiber = yield* Effect.forkChild(
-          runner.run(world.transactions.workflow.execute(world.payload("payment-1")))
+          runner.run(world.transactions.workflow.execute(world.input("payment-1")))
         )
         yield* Postgres.eventually(
           "the attempt is sent",
@@ -266,7 +266,7 @@ describe.skipIf(Postgres.url === "")(
         })
         const runner = yield* world.start
         const execute = (id: string) =>
-          runner.run(world.transactions.workflow.execute({ key: "payment-1", intent: world.intent(id) }))
+          runner.run(world.transactions.workflow.execute({ key: "payment-1", payload: world.payload(id) }))
         const fibers = yield* Effect.forEach(["a", "b"], (id) => Effect.forkChild(execute(id)))
         yield* Postgres.eventually(
           "the attempt reaches the node",
@@ -302,7 +302,7 @@ describe.skipIf(Postgres.url === "")(
         const first = yield* world.start
         yield* Effect.forEach(
           before,
-          (key) => first.run(world.transactions.workflow.execute(world.payload(key), { discard: true })),
+          (key) => first.run(world.transactions.workflow.execute(world.input(key), { discard: true })),
           { concurrency: "unbounded" }
         )
         yield* sent(3)
@@ -313,7 +313,7 @@ describe.skipIf(Postgres.url === "")(
         const second = yield* world.start
         const fibers = yield* Effect.forEach(
           [...before, ...after],
-          (key) => Effect.forkChild(second.run(world.transactions.workflow.execute(world.payload(key))))
+          (key) => Effect.forkChild(second.run(world.transactions.workflow.execute(world.input(key))))
         )
         yield* sent(5)
         expect([...sequences(after)].sort()).toStrictEqual([BigInt(3), BigInt(4)])
@@ -340,7 +340,7 @@ describe.skipIf(Postgres.url === "")(
         })
         const runner = yield* world.start
         const { workflow } = world.transactions
-        const executionId = yield* runner.run(workflow.execute(world.payload("payment-1"), { discard: true }))
+        const executionId = yield* runner.run(workflow.execute(world.input("payment-1"), { discard: true }))
         yield* Postgres.eventually(
           "the execution suspends",
           Effect.map(
@@ -352,7 +352,7 @@ describe.skipIf(Postgres.url === "")(
         down = false
         yield* world.chain.mine()
         yield* runner.run(workflow.resume(executionId))
-        const outcome = yield* runner.run(workflow.execute(world.payload("payment-1")))
+        const outcome = yield* runner.run(workflow.execute(world.input("payment-1")))
         expect(outcome._tag).toBe("Confirmed")
         expect(world.signed("payment-1")).toHaveLength(1)
       })
@@ -369,7 +369,7 @@ describe.skipIf(Postgres.url === "")(
         })
         const runner = yield* world.start
         const fiber = yield* Effect.forkChild(
-          runner.run(world.transactions.workflow.execute(world.payload("payment-1")))
+          runner.run(world.transactions.workflow.execute(world.input("payment-1")))
         )
         yield* Postgres.eventually(
           "the attempt reaches the node",
@@ -403,7 +403,7 @@ describe.skipIf(Postgres.url === "")(
         const { workflow } = world.transactions
         const idOf = (key: string) => runner.run(world.transactions.executionId(key))
         const confirm = Effect.fnUntraced(function*(key: string) {
-          const fiber = yield* Effect.forkChild(runner.run(workflow.execute(world.payload(key))))
+          const fiber = yield* Effect.forkChild(runner.run(workflow.execute(world.input(key))))
           yield* Postgres.eventually(
             "the attempt reaches the node",
             Effect.map(world.chain.mempool, (hashes) => hashes.length === 1)
@@ -415,7 +415,7 @@ describe.skipIf(Postgres.url === "")(
         yield* confirm("payment-2")
 
         down = true
-        const suspended = yield* runner.run(workflow.execute(world.payload("payment-3"), { discard: true }))
+        const suspended = yield* runner.run(workflow.execute(world.input("payment-3"), { discard: true }))
         yield* Postgres.eventually(
           "the execution suspends",
           Effect.map(
@@ -433,7 +433,7 @@ describe.skipIf(Postgres.url === "")(
         `))
 
         // the same key joins the completed execution while its journal is kept
-        expect(yield* runner.run(workflow.execute(world.payload("payment-1")))).toStrictEqual(first)
+        expect(yield* runner.run(workflow.execute(world.input("payment-1")))).toStrictEqual(first)
         expect(yield* runner.run(Cluster.journalRows(yield* idOf("payment-1")))).toBeGreaterThan(0)
 
         const journals = Effect.gen(function*() {
@@ -467,7 +467,7 @@ describe.skipIf(Postgres.url === "")(
         down = false
         yield* runner.run(workflow.resume(suspended))
         yield* world.chain.mine()
-        const resumed = yield* runner.run(workflow.execute(world.payload("payment-3")))
+        const resumed = yield* runner.run(workflow.execute(world.input("payment-3")))
         expect(resumed._tag).toBe("Confirmed")
         expect(signs).toBe(3)
 
@@ -490,7 +490,7 @@ describe.skipIf(Postgres.url === "")(
         const { workflow } = world.transactions
         const executionId = yield* runner.run(world.transactions.executionId("payment-1"))
         const confirm = Effect.fnUntraced(function*(count: number) {
-          const fiber = yield* Effect.forkChild(runner.run(workflow.execute(world.payload("payment-1"))))
+          const fiber = yield* Effect.forkChild(runner.run(workflow.execute(world.input("payment-1"))))
           yield* Postgres.eventually(
             "the attempt reaches the node",
             Effect.sync(() => world.signed("payment-1").length === count)

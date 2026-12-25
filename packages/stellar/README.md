@@ -129,7 +129,7 @@ const program = Effect.gen(function*() {
     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop, ChainLive])
   )
   // succeeds with the outcome once the transaction is final
-  return yield* payments.workflow.execute({ key: "payment-42", intent: { operations: [payment] } }).pipe(
+  return yield* payments.workflow.execute({ key: "payment-42", payload: { operations: [payment] } }).pipe(
     Effect.provide(PaymentsLive)
   )
 })

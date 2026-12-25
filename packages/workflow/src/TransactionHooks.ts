@@ -28,7 +28,7 @@ import * as Schema from "effect/Schema"
 
 /**
  * What every event carries: the `workflow` name and the business `key` of the execution, the number of attempts
- * signed so far for the intent (0 before the first, and the `n` of the `bump/n` signal that replaces the current
+ * signed so far for the payload (0 before the first, and the `n` of the `bump/n` signal that replaces the current
  * attempt), and an `idempotencyKey` that is the same each time the event is delivered again.
  *
  * @since 0.1.0
@@ -75,7 +75,7 @@ export type AbandonCause<E = unknown> =
 /**
  * One event of a submission, by `_tag`, in the order a submission emits them:
  *
- * - `Prepared`: the intent passed `prepare`, and no sequence is taken yet.
+ * - `Prepared`: the payload passed `prepare`, and no sequence is taken yet.
  * - `Signed`: an attempt is signed and not yet broadcast. `filler` is `true` for a `fill` transaction.
  * - `Broadcast`: the attempt `hash` was sent for the first time.
  * - `Replaced`: the attempt `hash` was sent to replace the attempt `replaced`.

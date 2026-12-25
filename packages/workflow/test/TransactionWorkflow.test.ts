@@ -88,7 +88,7 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
   )
 
   scenario(
-    "rejects an intent that reverts at prepare, without taking a sequence",
+    "rejects a payload that reverts at prepare, without taking a sequence",
     { lane: "Counter" },
     (h) =>
       Effect.gen(function*() {
@@ -120,7 +120,7 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
           broadcast: (attempt) => Effect.suspend(() => stopped ? Effect.never : submission.broadcast(attempt))
         })
       })
-      const payload = { key: "payment-1", intent: h.intent("payment-1") }
+      const payload = { key: "payment-1", payload: h.payload("payment-1") }
       yield* Effect.gen(function*() {
         // the first process: its handler lives in a scope that the test closes during the broadcast
         const process = yield* Scope.make()
@@ -953,7 +953,7 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
       Effect.gen(function*() {
         const first = yield* h.start("payment-1")
         const second = yield* Effect.forkChild(
-          h.transactions.workflow.execute({ key: "payment-1", intent: h.intent("another-intent") })
+          h.transactions.workflow.execute({ key: "payment-1", payload: h.payload("another-payload") })
         )
         yield* h.settle
         expect(yield* h.chain.mempool).toHaveLength(1)
@@ -962,7 +962,7 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
         expect(yield* h.finish(second)).toStrictEqual(outcome)
         expect(h.signed("payment-1")).toHaveLength(1)
         expect(yield* h.transactions.executionId("payment-1")).toBe(
-          yield* h.transactions.workflow.executionId({ key: "payment-1", intent: h.intent("payment-1") })
+          yield* h.transactions.workflow.executionId({ key: "payment-1", payload: h.payload("payment-1") })
         )
       })
   )
@@ -1094,7 +1094,7 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
         isFinal: (_, step) => step === "observe"
       })
       yield* Effect.gen(function*() {
-        const payload = { key: "payment-1", intent: h.intent("payment-1") }
+        const payload = { key: "payment-1", payload: h.payload("payment-1") }
         const executionId = yield* h.transactions.workflow.execute(payload, { discard: true })
         yield* h.settle
         const suspended = yield* h.transactions.workflow.poll(executionId)
@@ -1122,9 +1122,9 @@ describe("TransactionWorkflow", { timeout: 20_000 }, () => {
       isFinal: (error) => error.reason === "SimulationFailed",
       submission: (submission) => ({
         ...submission,
-        prepare: (intent) => step === "prepare" ? failing(submission.prepare(intent)) : submission.prepare(intent),
-        lane: (intent) => {
-          const lane = submission.lane(intent)
+        prepare: (payload) => step === "prepare" ? failing(submission.prepare(payload)) : submission.prepare(payload),
+        lane: (payload) => {
+          const lane = submission.lane(payload)
           return step === "sequence" && lane._tag !== "None" ? { ...lane, floor: failing(lane.floor) } : lane
         },
         sign: (options) => step === "sign" ? failing(submission.sign(options)) : submission.sign(options)

@@ -102,7 +102,7 @@ declare const transfer: Uint8Array
 const submission = SolanaSubmission.make({ signer })
 
 // plain data: the application stores it, and a workflow journals it
-const intent: SolanaSubmission.SolanaIntent = {
+const payload: SolanaSubmission.SolanaPayload = {
   instructions: [{
     programAddress: SYSTEM_PROGRAM_ADDRESS,
     accounts: [{ address: signer.address, signer: true, writable: true }],
@@ -113,11 +113,11 @@ const intent: SolanaSubmission.SolanaIntent = {
 // needs a `SolanaRelayer`
 const program = Effect.gen(function*() {
   // instructions that would fail stop here, before anything is signed
-  const prepared = yield* submission.prepare(intent)
-  const attempt = yield* submission.sign({ intent, prepared, sequence: undefined, previous: [] })
+  const prepared = yield* submission.prepare(payload)
+  const attempt = yield* submission.sign({ payload, prepared, sequence: undefined, previous: [] })
   // store `attempt` here, before the broadcast
   yield* submission.broadcast(attempt)
-  const observation = yield* submission.observe({ intent, attempts: [attempt], sequence: undefined })
+  const observation = yield* submission.observe({ payload, attempts: [attempt], sequence: undefined })
   return Submission.isFinal(observation)
 })
 ```

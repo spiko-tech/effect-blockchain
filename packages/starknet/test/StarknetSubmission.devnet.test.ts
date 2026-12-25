@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect"
 import * as Redacted from "effect/Redacted"
 import { layer, poll, STRK, TO, transfer, url } from "./utils/devnet.ts"
 import * as Workflow from "./utils/workflow.ts"
-import { intentOf } from "./utils/workflow.ts"
+import { payloadOf } from "./utils/workflow.ts"
 
 // the sixth and seventh accounts of `--seed 0`: no other test sends from them
 const SENDER_KEY = "0x836203aceb0e9b0066138c321dda5ae6"
@@ -51,7 +51,7 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
     Effect.gen(function*() {
       const h = yield* workflowOf()
       const nonce = yield* h.nonce
-      const outcome = yield* h.execute("payment-1", intentOf(transfer(TO, BigInt(1))))
+      const outcome = yield* h.execute("payment-1", payloadOf(transfer(TO, BigInt(1))))
       expect(outcome).toMatchObject({ _tag: "Confirmed", attempts: [{ nonce }] })
       const [attempt] = outcome._tag === "Confirmed" ? outcome.attempts : []
       expect(outcome).toMatchObject({ hash: attempt?.hash })
@@ -65,16 +65,16 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
       expect(yield* h.nonce).toBe(nonce + BigInt(1))
       expect(yield* h.allocations).toStrictEqual([])
       // the same key again joins the execution that ended
-      expect(yield* h.execute("payment-1", intentOf(transfer(TO, BigInt(2))))).toStrictEqual(outcome)
+      expect(yield* h.execute("payment-1", payloadOf(transfer(TO, BigInt(2))))).toStrictEqual(outcome)
       expect(yield* h.nonce).toBe(nonce + BigInt(1))
     }).pipe(Effect.scoped, Effect.provide(layer)), 30_000)
 
-  it.live("rejects an intent that reverts at prepare, without using a nonce", () =>
+  it.live("rejects a payload that reverts at prepare, without using a nonce", () =>
     Effect.gen(function*() {
       const h = yield* workflowOf()
       const nonce = yield* h.nonce
       // more STRK than the account holds
-      const outcome = yield* h.execute("payment-1", intentOf(transfer(TO, STRK * STRK)))
+      const outcome = yield* h.execute("payment-1", payloadOf(transfer(TO, STRK * STRK)))
       expect(outcome).toMatchObject({
         _tag: "Rejected",
         error: {
@@ -86,7 +86,7 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
       expect(yield* h.nonce).toBe(nonce)
       expect(yield* h.allocations).toStrictEqual([])
       // the next submission of the account takes that nonce
-      expect(yield* h.execute("payment-2", intentOf(transfer(TO, BigInt(1))))).toMatchObject({
+      expect(yield* h.execute("payment-2", payloadOf(transfer(TO, BigInt(1))))).toMatchObject({
         _tag: "Confirmed",
         attempts: [{ nonce }]
       })
@@ -99,8 +99,8 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
       const h = yield* workflowOf((event) => event._tag === "Signed" ? held.onSigned(event.key) : Effect.void)
       const nonce = yield* h.nonce
       const [first, second] = yield* Effect.all([
-        h.execute("payment-1", intentOf(transfer(TO, BigInt(1)))),
-        Effect.andThen(held.firstSigned, h.execute("payment-2", intentOf(transfer(TO, BigInt(2)))))
+        h.execute("payment-1", payloadOf(transfer(TO, BigInt(1)))),
+        Effect.andThen(held.firstSigned, h.execute("payment-2", payloadOf(transfer(TO, BigInt(2)))))
       ], { concurrency: "unbounded" })
       expect(first).toMatchObject({ _tag: "Confirmed", attempts: [{ nonce }] })
       expect(second).toMatchObject({ _tag: "Confirmed", attempts: [{ nonce: nonce + BigInt(1) }] })
@@ -121,7 +121,7 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
         yield* relayer.awaitConfirmation({ hash: foreign.hash, poll })
       }))
       const nonce = yield* h.nonce
-      const outcome = yield* h.execute("payment-1", intentOf(transfer(TO, BigInt(1))))
+      const outcome = yield* h.execute("payment-1", payloadOf(transfer(TO, BigInt(1))))
       // the outcome names the transaction that used the nonce, read in its block
       expect(outcome).toMatchObject({ _tag: "SequenceTaken", usedBy: foreign?.hash, attempts: [{ nonce }] })
       // the broadcast was refused with `InvalidNonce`, which is not final: the attempt was observed
@@ -151,13 +151,13 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
         yield* relayer.broadcast(approval)
         expect(yield* relayer.awaitConfirmation({ hash: approval.hash, poll })).toMatchObject({ _tag: "Confirmed" })
       })
-      // the intent spends an allowance, which its holder withdraws between the signature and the broadcast
+      // the payload spends an allowance, which its holder withdraws between the signature and the broadcast
       yield* approve(BigInt(5))
       const h = yield* workflowOf((event) => event._tag === "Signed" ? approve(BigInt(0)) : Effect.void)
       const nonce = yield* h.nonce
       const outcome = yield* h.execute(
         "payment-1",
-        intentOf({
+        payloadOf({
           contractAddress: STRK_TOKEN_ADDRESS,
           entrypoint: "transfer_from",
           calldata: [HOLDER, TO, felt(BigInt(5)), "0x0"]
@@ -187,8 +187,8 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
         )
         const nonce = yield* h.nonce
         const [first, second] = yield* Effect.all([
-          h.execute("payment-1", intentOf(transfer(TO, BigInt(1)))),
-          Effect.andThen(held.firstSigned, h.execute("payment-2", intentOf(transfer(TO, BigInt(2)))))
+          h.execute("payment-1", payloadOf(transfer(TO, BigInt(1)))),
+          Effect.andThen(held.firstSigned, h.execute("payment-2", payloadOf(transfer(TO, BigInt(2)))))
         ], { concurrency: "unbounded" })
         expect(first).toMatchObject({
           _tag: "Cancelled",
@@ -221,10 +221,10 @@ describe.skipIf(url === "")("StarknetSubmission under TransactionWorkflow on sta
       // oxlint's `no-array-fill-with-reference-type` reads `submission.fill(...)` as `Array.prototype.fill`
       const { fill } = submission
       const nonce = yield* h.nonce
-      const intent = intentOf(transfer(TO, BigInt(1)))
-      const prepared = yield* submission.prepare(intent)
+      const payload = payloadOf(transfer(TO, BigInt(1)))
+      const prepared = yield* submission.prepare(payload)
       const policy = yield* Submission.makePolicy()
-      const filler = yield* fill({ intent, prepared, sequence: nonce, attempts: [], policy })
+      const filler = yield* fill({ payload, prepared, sequence: nonce, attempts: [], policy })
       yield* submission.broadcast(filler)
       expect(yield* h.relayer.awaitConfirmation({ hash: filler.hash, poll })).toMatchObject({ _tag: "Confirmed" })
       expect(yield* h.nonce).toBe(nonce + BigInt(1))

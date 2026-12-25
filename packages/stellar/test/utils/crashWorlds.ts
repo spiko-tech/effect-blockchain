@@ -120,7 +120,9 @@ const open = (
         account: account as World.Account,
         transactions,
         attemptOf,
-        intentOf: (key: string) => ({ operations: [Quickstart.payment(bank.address, stroops(amountOf(key)))] as const })
+        payloadOf: (key: string) => ({
+          operations: [Quickstart.payment(bank.address, stroops(amountOf(key)))] as const
+        })
       }))
     })
 

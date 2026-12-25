@@ -5,18 +5,18 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as SimulatedChain from "./utils/simulatedChain.ts"
 
-const intent: SimulatedChain.SimulatedIntent = { sender: "alice", id: "transfer-1", outcome: "Success" }
+const payload: SimulatedChain.SimulatedPayload = { sender: "alice", id: "transfer-1", outcome: "Success" }
 
-// the first attempt of `intent`, signed at the floor of its lane and broadcast
+// the first attempt of `payload`, signed at the floor of its lane and broadcast
 const start = Effect.fnUntraced(function*(
   chain: SimulatedChain.SimulatedChain,
-  from: SimulatedChain.SimulatedIntent = intent
+  from: SimulatedChain.SimulatedPayload = payload
 ) {
   const { submission } = chain
   const prepared = yield* submission.prepare(from)
   const lane = submission.lane(from)
   const sequence = lane._tag === "None" ? undefined : yield* lane.floor
-  const attempt = yield* submission.sign({ intent: from, prepared, sequence, previous: [] })
+  const attempt = yield* submission.sign({ payload: from, prepared, sequence, previous: [] })
   yield* submission.broadcast(attempt)
   return { prepared, sequence, attempt }
 })
@@ -29,7 +29,7 @@ describe("simulatedChain", () => {
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter", confirmations: 2 })
       const { attempt, sequence } = yield* start(chain)
-      const observe = chain.submission.observe({ intent, attempts: [attempt], sequence })
+      const observe = chain.submission.observe({ payload, attempts: [attempt], sequence })
       expect(sequence).toBe(BigInt(0))
       expect(yield* observe).toStrictEqual({ _tag: "Pending" })
       expect(yield* chain.mine()).toBe(BigInt(1))
@@ -40,19 +40,19 @@ describe("simulatedChain", () => {
       expect(yield* observe).toStrictEqual({ _tag: "Confirmed", hash: attempt.hash, block: BigInt(1) })
     }))
 
-  it.effect("fails prepare for an intent that reverts, before any sequence is taken", () =>
+  it.effect("fails prepare for a payload that reverts, before any sequence is taken", () =>
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
-      expect(yield* reasonOf(chain.submission.prepare({ ...intent, outcome: "Reverts" }))).toBe("SimulationFailed")
+      expect(yield* reasonOf(chain.submission.prepare({ ...payload, outcome: "Reverts" }))).toBe("SimulationFailed")
     }))
 
   it.effect("fails an attempt in its block with a reason", () =>
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
-      const failing = { ...intent, outcome: "FailsInBlock" } as const
+      const failing = { ...payload, outcome: "FailsInBlock" } as const
       const { attempt, sequence } = yield* start(chain, failing)
       yield* chain.mine()
-      expect(yield* chain.submission.observe({ intent: failing, attempts: [attempt], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload: failing, attempts: [attempt], sequence })).toStrictEqual({
         _tag: "Failed",
         hash: attempt.hash,
         block: BigInt(1),
@@ -64,18 +64,18 @@ describe("simulatedChain", () => {
     Effect.gen(function*() {
       const counter = yield* SimulatedChain.make({ lane: "Counter" })
       yield* start(counter)
-      const next = yield* start(counter, { ...intent, id: "transfer-2" })
+      const next = yield* start(counter, { ...payload, id: "transfer-2" })
       expect(next.sequence).toBe(BigInt(1))
-      expect(counter.submission.lane(intent)).toMatchObject({ _tag: "Counter", key: "simulated:alice" })
+      expect(counter.submission.lane(payload)).toMatchObject({ _tag: "Counter", key: "simulated:alice" })
 
       const lease = yield* SimulatedChain.make({ lane: "Lease" })
       yield* start(lease)
-      const lane = lease.submission.lane(intent)
+      const lane = lease.submission.lane(payload)
       expect(lane).toMatchObject({ _tag: "Lease", key: "simulated:alice" })
       expect(lane._tag === "Lease" ? yield* lane.floor : undefined).toBe(BigInt(0))
       // one transaction in flight per account: the node refuses a sequence ahead of the next one
       const ahead = yield* lease.submission.sign({
-        intent: { ...intent, id: "transfer-2" },
+        payload: { ...payload, id: "transfer-2" },
         prepared: { fee: BigInt(100) },
         sequence: BigInt(1),
         previous: []
@@ -83,7 +83,7 @@ describe("simulatedChain", () => {
       expect(yield* reasonOf(lease.submission.broadcast(ahead))).toBe("InvalidNonce")
 
       const none = yield* SimulatedChain.make({ lane: "None" })
-      expect(none.submission.lane(intent)).toStrictEqual({ _tag: "None" })
+      expect(none.submission.lane(payload)).toStrictEqual({ _tag: "None" })
     }))
 
   it.effect("broadcast is idempotent, in the mempool and in a block", () =>
@@ -101,7 +101,7 @@ describe("simulatedChain", () => {
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
       const { attempt, sequence } = yield* start(chain)
-      const observe = chain.submission.observe({ intent, attempts: [attempt], sequence })
+      const observe = chain.submission.observe({ payload, attempts: [attempt], sequence })
       yield* chain.drop(attempt.hash)
       expect(yield* observe).toStrictEqual({ _tag: "NotFound" })
       yield* chain.mine()
@@ -119,16 +119,16 @@ describe("simulatedChain", () => {
       const { attempt, prepared, sequence } = yield* start(chain)
       yield* chain.setMinFee(BigInt(140))
       yield* chain.mine()
-      expect(yield* chain.submission.observe({ intent, attempts: [attempt], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload, attempts: [attempt], sequence })).toStrictEqual({
         _tag: "Pending"
       })
-      const replacement = yield* chain.submission.replace({ intent, prepared, attempts: [attempt], policy })
+      const replacement = yield* chain.submission.replace({ payload, prepared, attempts: [attempt], policy })
       expect(replacement).toMatchObject({ sequence, fee: BigInt(150) })
       yield* chain.submission.broadcast(replacement)
       // the node replaced the first attempt
       expect(yield* chain.mempool).toStrictEqual([replacement.hash])
       yield* chain.mine()
-      expect(yield* chain.submission.observe({ intent, attempts: [attempt, replacement], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload, attempts: [attempt, replacement], sequence })).toStrictEqual({
         _tag: "Confirmed",
         hash: replacement.hash,
         block: BigInt(2)
@@ -140,7 +140,7 @@ describe("simulatedChain", () => {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
       const { attempt, prepared } = yield* start(chain)
       const replacement = yield* chain.submission.replace({
-        intent,
+        payload,
         prepared,
         attempts: [attempt],
         policy: yield* Submission.makePolicy({ feeMultiplier: 1.05 })
@@ -154,7 +154,7 @@ describe("simulatedChain", () => {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
       const { attempt, prepared } = yield* start(chain)
       const error = yield* Effect.flip(chain.submission.replace({
-        intent,
+        payload,
         prepared,
         attempts: [attempt],
         policy: yield* Submission.makePolicy({ feeCap: BigInt(120) })
@@ -168,17 +168,17 @@ describe("simulatedChain", () => {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
       const { attempt, prepared, sequence } = yield* start(chain)
       const replacement = yield* chain.submission.replace({
-        intent,
+        payload,
         prepared,
         attempts: [attempt],
         policy: yield* Submission.makePolicy()
       })
       yield* chain.submission.broadcast(replacement)
       const attempts = [attempt, replacement] as const
-      expect(yield* chain.submission.observe({ intent, attempts, sequence })).toStrictEqual({ _tag: "Pending" })
+      expect(yield* chain.submission.observe({ payload, attempts, sequence })).toStrictEqual({ _tag: "Pending" })
       // a block producer still held the first attempt
       yield* chain.mine({ only: [attempt.hash] })
-      const observation = yield* chain.submission.observe({ intent, attempts, sequence })
+      const observation = yield* chain.submission.observe({ payload, attempts, sequence })
       expect(observation).toStrictEqual({ _tag: "Confirmed", hash: attempt.hash, block: BigInt(1) })
       expect(Submission.landed(observation, attempts)).toStrictEqual(Option.some(attempt))
       // the replacement can no longer land
@@ -190,7 +190,7 @@ describe("simulatedChain", () => {
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter", confirmations: 2 })
       const { attempt, sequence } = yield* start(chain)
-      const observe = chain.submission.observe({ intent, attempts: [attempt], sequence })
+      const observe = chain.submission.observe({ payload, attempts: [attempt], sequence })
       yield* chain.mine()
       expect(yield* observe).toStrictEqual({ _tag: "Included", hash: attempt.hash, block: BigInt(1) })
       yield* chain.reorganise(1, { drop: true })
@@ -211,7 +211,7 @@ describe("simulatedChain", () => {
       yield* chain.mine()
       yield* chain.reorganise(2)
       expect(yield* chain.mempool).toStrictEqual([attempt.hash])
-      expect(yield* chain.submission.observe({ intent, attempts: [attempt], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload, attempts: [attempt], sequence })).toStrictEqual({
         _tag: "Pending"
       })
     }))
@@ -221,12 +221,12 @@ describe("simulatedChain", () => {
       const chain = yield* SimulatedChain.make({ lane: "None", validity: 2, confirmations: 1 })
       const policy = yield* Submission.makePolicy()
       const { attempt, prepared, sequence } = yield* start(chain)
-      const observe = chain.submission.observe({ intent, attempts: [attempt], sequence })
+      const observe = chain.submission.observe({ payload, attempts: [attempt], sequence })
       expect(sequence).toBeUndefined()
       expect(attempt.validUntil).toBe(BigInt(2))
       // the node does not show its mempool
       expect(yield* observe).toStrictEqual({ _tag: "NotFound" })
-      const early = yield* Effect.flip(chain.submission.replace({ intent, prepared, attempts: [attempt], policy }))
+      const early = yield* Effect.flip(chain.submission.replace({ payload, prepared, attempts: [attempt], policy }))
       expect(early).toHaveProperty("reason._tag", "NotReplaceableYet")
       yield* chain.mine({ only: [] })
       yield* chain.mine({ only: [] })
@@ -236,15 +236,15 @@ describe("simulatedChain", () => {
       expect(yield* observe).toStrictEqual({ _tag: "Expired" })
       expect(yield* reasonOf(chain.submission.broadcast(attempt))).toBe("Expired")
 
-      const replacement = yield* chain.submission.replace({ intent, prepared, attempts: [attempt], policy })
+      const replacement = yield* chain.submission.replace({ payload, prepared, attempts: [attempt], policy })
       expect(replacement).toMatchObject({ fee: BigInt(125), validUntil: BigInt(5) })
-      const resigned = yield* chain.submission.sign({ intent, prepared, sequence, previous: [attempt] })
+      const resigned = yield* chain.submission.sign({ payload, prepared, sequence, previous: [attempt] })
       expect(resigned).toMatchObject({ fee: BigInt(100), validUntil: BigInt(5) })
       expect(resigned.hash).not.toBe(attempt.hash)
       yield* chain.submission.broadcast(resigned)
       yield* chain.mine()
       yield* chain.mine()
-      expect(yield* chain.submission.observe({ intent, attempts: [attempt, resigned], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload, attempts: [attempt, resigned], sequence })).toStrictEqual({
         _tag: "Confirmed",
         hash: resigned.hash,
         block: BigInt(4)
@@ -257,7 +257,7 @@ describe("simulatedChain", () => {
       const { attempt, prepared, sequence } = yield* start(chain)
       yield* chain.mine({ only: [] })
       const bumped = yield* chain.submission.replace({
-        intent,
+        payload,
         prepared,
         attempts: [attempt],
         policy: yield* Submission.makePolicy()
@@ -265,17 +265,17 @@ describe("simulatedChain", () => {
       expect(bumped).toMatchObject({ sequence, fee: BigInt(125), validUntil: attempt.validUntil })
       yield* chain.mine({ only: [] })
       const attempts = [attempt, bumped] as const
-      expect(yield* chain.submission.observe({ intent, attempts, sequence })).toStrictEqual({ _tag: "Expired" })
+      expect(yield* chain.submission.observe({ payload, attempts, sequence })).toStrictEqual({ _tag: "Expired" })
       // a replacement of expired attempts gets a new expiry
       const policy = yield* Submission.makePolicy()
-      const replaced = yield* chain.submission.replace({ intent, prepared, attempts, policy })
+      const replaced = yield* chain.submission.replace({ payload, prepared, attempts, policy })
       expect(replaced).toMatchObject({ sequence, validUntil: BigInt(4) })
       // the sequence is still the next one of the account
-      const resigned = yield* chain.submission.sign({ intent, prepared, sequence, previous: attempts })
+      const resigned = yield* chain.submission.sign({ payload, prepared, sequence, previous: attempts })
       expect(resigned).toMatchObject({ sequence, validUntil: BigInt(4) })
       yield* chain.submission.broadcast(resigned)
       yield* chain.mine()
-      expect(yield* chain.submission.observe({ intent, attempts: [...attempts, resigned], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload, attempts: [...attempts, resigned], sequence })).toStrictEqual({
         _tag: "Confirmed",
         hash: resigned.hash,
         block: BigInt(3)
@@ -286,7 +286,7 @@ describe("simulatedChain", () => {
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter", confirmations: 1 })
       const { attempt, sequence } = yield* start(chain)
-      const observe = chain.submission.observe({ intent, attempts: [attempt], sequence })
+      const observe = chain.submission.observe({ payload, attempts: [attempt], sequence })
       const foreign = yield* chain.mineForeign("alice")
       expect(foreign).not.toBe(attempt.hash)
       // the node dropped the attempt, and the block of the foreign transaction can still be reorganised
@@ -304,7 +304,7 @@ describe("simulatedChain", () => {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
       const { attempt, sequence } = yield* start(chain)
       yield* chain.mineForeign("bob")
-      expect(yield* chain.submission.observe({ intent, attempts: [attempt], sequence })).toStrictEqual({
+      expect(yield* chain.submission.observe({ payload, attempts: [attempt], sequence })).toStrictEqual({
         _tag: "Pending"
       })
     }))
@@ -313,9 +313,9 @@ describe("simulatedChain", () => {
     Effect.gen(function*() {
       const chain = yield* SimulatedChain.make({ lane: "Counter" })
       const { submission } = chain
-      const prepared = yield* submission.prepare(intent)
-      const attempt = yield* submission.sign({ intent, prepared, sequence: BigInt(0), previous: [] })
-      const observe = submission.observe({ intent, attempts: [attempt], sequence: BigInt(0) })
+      const prepared = yield* submission.prepare(payload)
+      const attempt = yield* submission.sign({ payload, prepared, sequence: BigInt(0), previous: [] })
+      const observe = submission.observe({ payload, attempts: [attempt], sequence: BigInt(0) })
 
       yield* chain.failNextBroadcast({ accepted: false })
       expect(yield* reasonOf(submission.broadcast(attempt))).toBe("Unavailable")
@@ -337,23 +337,29 @@ describe("simulatedChain", () => {
       if (fill === undefined) return expect.unreachable("a Counter lane has a fill")
       // the submission is abandoned with one attempt in the mempool, at the sequence 0
       const { attempt } = yield* start(chain)
-      const prepared = yield* chain.submission.prepare(intent)
+      const prepared = yield* chain.submission.prepare(payload)
       const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
       // a multiplier under the node's minimum still replaces the attempt
-      const filler = yield* fill({ intent, prepared, sequence: BigInt(0), attempts: [attempt], policy })
+      const filler = yield* fill({ payload, prepared, sequence: BigInt(0), attempts: [attempt], policy })
       expect(filler).toMatchObject({ sequence: BigInt(0), fee: BigInt(110) })
       const capped = yield* Effect.flip(
-        fill({ intent, prepared, sequence: BigInt(0), attempts: [attempt], policy: { ...policy, feeCap: BigInt(109) } })
+        fill({
+          payload,
+          prepared,
+          sequence: BigInt(0),
+          attempts: [attempt],
+          policy: { ...policy, feeCap: BigInt(109) }
+        })
       )
       expect(capped).toBeInstanceOf(Submission.Unreplaceable)
       yield* chain.submission.broadcast(filler)
       yield* chain.mine()
-      expect(yield* chain.submission.observe({ intent, attempts: [attempt, filler], sequence: BigInt(0) }))
+      expect(yield* chain.submission.observe({ payload, attempts: [attempt, filler], sequence: BigInt(0) }))
         .toStrictEqual({ _tag: "Confirmed", hash: filler.hash, block: BigInt(1) })
 
       // a sequence allocated and never signed
       const empty = yield* fill({
-        intent: { ...intent, id: "transfer-2" },
+        payload: { ...payload, id: "transfer-2" },
         prepared,
         sequence: BigInt(1),
         attempts: [],
@@ -374,7 +380,7 @@ describe("simulatedChain", () => {
         const codec = Schema.toCodecJson(schema)
         return Schema.decodeUnknownSync(codec)(JSON.parse(JSON.stringify(Schema.encodeSync(codec)(value))))
       }
-      expect(roundTrip(schemas.intent, intent)).toStrictEqual(intent)
+      expect(roundTrip(schemas.payload, payload)).toStrictEqual(payload)
       expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
       expect(roundTrip(schemas.attempt, attempt)).toStrictEqual(attempt)
       const observation = { _tag: "Included", hash: attempt.hash, block: BigInt(1) } as const

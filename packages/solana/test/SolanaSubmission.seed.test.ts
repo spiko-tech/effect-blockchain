@@ -15,9 +15,9 @@ describe.skipIf(url === "" || file === "")("the seed of the second node", { time
       const relayer = yield* SolanaRelayer.SolanaRelayer
       const payer = yield* funded
       const submission = SolanaSubmission.make({ signer: payer })
-      const intent = { instructions: [transfer(payer.address, (yield* generate).address, SOL / BigInt(10))] as const }
-      const prepared = yield* submission.prepare(intent)
-      const attempt = yield* submission.sign({ intent, prepared, sequence: undefined, previous: [] })
+      const payload = { instructions: [transfer(payer.address, (yield* generate).address, SOL / BigInt(10))] as const }
+      const prepared = yield* submission.prepare(payload)
+      const attempt = yield* submission.sign({ payload, prepared, sequence: undefined, previous: [] })
       yield* submission.broadcast(attempt)
       expect(yield* relayer.awaitConfirmation({ ...attempt, poll })).toMatchObject({ _tag: "Confirmed" })
       writeSeed(file, attempt)

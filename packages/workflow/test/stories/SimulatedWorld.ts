@@ -78,10 +78,10 @@ const open = (lane: Lane, blocks: Blocks) =>
       })),
       // the chain has no error of its own that ends a broadcast: this world decides that `SimulationFailed` does
       isFinal: (error, step) => step === "prepare" || (step === "broadcast" && error.reason === "SimulationFailed"),
-      intentOf: (key, intent): SimulatedChain.SimulatedIntent => ({
+      payloadOf: (key, payload): SimulatedChain.SimulatedPayload => ({
         sender: SENDER,
         id: key,
-        outcome: outcomes[intent]
+        outcome: outcomes[payload]
       }),
       attemptOf: ({ fee, hash, sequence }) => ({ hash, sequence, fee }),
       answerOf: ({ reason }) =>
@@ -107,7 +107,7 @@ const open = (lane: Lane, blocks: Blocks) =>
         const last = attempts[attempts.length - 1]
         if (last === undefined) return yield* Effect.die(new Error(`no attempt was signed for ${key}`))
         const rival = yield* chain.submission.sign({
-          intent: { sender: SENDER, id: `rival of ${key}`, outcome: "Success" },
+          payload: { sender: SENDER, id: `rival of ${key}`, outcome: "Success" },
           prepared: { fee: percentOf(last.fee, percent) },
           sequence: last.sequence,
           previous: []

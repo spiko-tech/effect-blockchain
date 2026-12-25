@@ -100,7 +100,7 @@ export interface State {
 
 export interface Session {
   readonly observe: Effect.Effect<State>
-  readonly start: (key: string, intent?: World.Intent) => Effect.Effect<void>
+  readonly start: (key: string, payload?: World.Payload) => Effect.Effect<void>
   readonly cancel: (key: string) => Effect.Effect<void>
   readonly bump: (key: string, attempt: number) => Effect.Effect<void>
   // closes one block with what the node holds and can land
@@ -305,10 +305,10 @@ const open = (lane: Lane) =>
       })),
       // as the worlds of `SimulatedWorld.ts`: `SimulationFailed` is the final error of a broadcast
       isFinal: (error, step) => step === "prepare" || (step === "broadcast" && error.reason === "SimulationFailed"),
-      intentOf: (key, intent): SimulatedChain.SimulatedIntent => ({
+      payloadOf: (key, payload): SimulatedChain.SimulatedPayload => ({
         sender: accountOf(key),
         id: key,
-        outcome: outcomes[intent]
+        outcome: outcomes[payload]
       }),
       attemptOf: ({ fee, hash, sequence }) => ({ hash, sequence, fee }),
       answerOf: ({ reason }) =>
@@ -317,7 +317,7 @@ const open = (lane: Lane) =>
       until
     })
 
-    const intentOf = (key: string): SimulatedChain.SimulatedIntent => ({
+    const payloadOf = (key: string): SimulatedChain.SimulatedPayload => ({
       sender: accountOf(key),
       id: key,
       outcome: "Success"
@@ -326,7 +326,7 @@ const open = (lane: Lane) =>
     const statusOf = (key: string, attempt: World.Attempt) =>
       Effect.map(
         Effect.orDie(chain.submission.observe({
-          intent: intentOf(key),
+          payload: payloadOf(key),
           attempts: [executions.raw(attempt)],
           sequence: attempt.sequence
         })),
@@ -403,7 +403,7 @@ const open = (lane: Lane) =>
         const sequence = outcome.attempts[0]?.sequence ?? outcome.filler?.sequence
         if (sequence === undefined) continue
         const filling = yield* Effect.orDie(chain.submission.sign({
-          intent: { sender: accountOf(key), id: `gap of ${key}`, outcome: "Success" },
+          payload: { sender: accountOf(key), id: `gap of ${key}`, outcome: "Success" },
           prepared: { fee: MARKET_FEE },
           sequence,
           previous: []
@@ -430,7 +430,7 @@ const open = (lane: Lane) =>
       observe,
       stopAtBroadcasts: (count) => Effect.sync(() => void (stops += count)),
       restart: Effect.andThen(restart, settle),
-      start: (key, intent) => Effect.andThen(executions.start(key, { intent }), settle),
+      start: (key, payload) => Effect.andThen(executions.start(key, { payload }), settle),
       cancel: (key) => Effect.andThen(executions.cancel(key), settle),
       bump: (key, attempt) => Effect.andThen(executions.bump(key, attempt), settle),
       produceBlock: Effect.andThen(chain.mine(), settle),
@@ -449,7 +449,7 @@ const open = (lane: Lane) =>
           const filler = executions.filler(key)
           for (const attempt of [...executions.attempts(key), ...(filler === undefined ? [] : [filler])]) {
             const observation = yield* Effect.orDie(chain.submission.observe({
-              intent: intentOf(key),
+              payload: payloadOf(key),
               attempts: [executions.raw(attempt)],
               sequence: attempt.sequence
             }))
@@ -490,7 +490,7 @@ const open = (lane: Lane) =>
         if (attempt === undefined) return yield* Effect.die(new Error(`no attempt was signed for ${key}`))
         rivals += 1
         const rival = yield* Effect.orDie(chain.submission.sign({
-          intent: { sender: accountOf(key), id: `rival-${rivals}`, outcome: "Success" },
+          payload: { sender: accountOf(key), id: `rival-${rivals}`, outcome: "Success" },
           prepared: { fee: percentOf(attempt.fee, percent) },
           sequence: attempt.sequence,
           previous: []
