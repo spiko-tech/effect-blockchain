@@ -431,11 +431,17 @@ describe("the exploration of the story core", () => {
       ].join("\n"))
       expect(found.shrinks).toBeGreaterThan(0)
 
+      // the line carries the longest sequence and the seed in front of the token, which is not read
+      expect(found.replay.startsWith("30/7/")).toBe(true)
       // the `Replay` line of the report plays the shrunk sequence alone, with its own seed and longest sequence
       const replayed = yield* Explore.explore(lamps(), faulty, { replay: found.replay, runs: 1, seed: 99 })
       expect(replayed).toMatchObject({ _tag: "Failed", seed: 7, sequence: found.sequence, failure: found.failure })
       // the same seed finds the same sequence
       expect(yield* Explore.explore(lamps(), faulty, { runs: 200, seed: 7 })).toStrictEqual(found)
+      // a token alone is not a `Replay` line: nothing is read from inside it
+      const token = found.replay.slice("30/7/".length)
+      const exit = yield* Effect.exit(Explore.explore(lamps(), faulty, { replay: token }))
+      expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "").toContain("is not the `Replay` line of a report")
     }).pipe(Effect.provide(faulty.layer)))
 
   it.effect("replays a fixed sequence: it fails with its story where the bug is, and passes where it is not", () =>
@@ -522,14 +528,14 @@ describe("the exploration of the story core", () => {
         STORY_EXPLORE_RUNS: "5000",
         STORY_EXPLORE_SEED: "random",
         STORY_EXPLORE_STEPS: "40",
-        STORY_EXPLORE_REPLAY: "[0,\"7\",1,2,[],\"ReturnedFalse\"]"
+        STORY_EXPLORE_REPLAY: "30/7/[0,\"7\",1,2,[],\"ReturnedFalse\"]"
       })
     ).toStrictEqual({
       runs: 5000,
       seed: "random",
       steps: 40,
       shrinks: undefined,
-      replay: "[0,\"7\",1,2,[],\"ReturnedFalse\"]"
+      replay: "30/7/[0,\"7\",1,2,[],\"ReturnedFalse\"]"
     })
     expect(Explore.optionsFromEnvironment({}, { STORY_EXPLORE_SEED: "42" }).seed).toBe(42)
     expect(() => Explore.optionsFromEnvironment({}, { STORY_EXPLORE_RUNS: "many" })).toThrow(
