@@ -315,7 +315,7 @@ export type Explored<Config> = Passed | Failed<Config>
 // The parts of a `Replay` line, `<longest sequence>/<seed>/<token of effect/Arbitrary>`. The token is opaque: it is
 // given back to `effect/Arbitrary` as it is, and the line carries what the report tells beside it
 const replayOf = (line: string) => {
-  const [, steps, seed, token] = /^(\d+)\/(\d+)\/(.*)$/s.exec(line) ?? []
+  const [, steps, seed, token] = /^(\d+)\/(-?\d+)\/(.*)$/s.exec(line) ?? []
   return steps === undefined || seed === undefined || token === undefined
     ? undefined
     : { token, seed: Number(seed), steps: Number(steps) }

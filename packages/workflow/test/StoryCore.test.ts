@@ -438,6 +438,15 @@ describe("the exploration of the story core", () => {
       expect(replayed).toMatchObject({ _tag: "Failed", seed: 7, sequence: found.sequence, failure: found.failure })
       // the same seed finds the same sequence
       expect(yield* Explore.explore(lamps(), faulty, { runs: 200, seed: 7 })).toStrictEqual(found)
+      // a seed below zero is carried as it is
+      const negative = yield* Explore.explore(lamps(), faulty, { runs: 500, seed: -7 })
+      if (negative._tag !== "Failed") return expect(negative._tag).toBe("Failed")
+      expect(negative.replay.startsWith("30/-7/")).toBe(true)
+      expect(yield* Explore.explore(lamps(), faulty, { replay: negative.replay })).toMatchObject({
+        _tag: "Failed",
+        seed: -7,
+        sequence: negative.sequence
+      })
       // a token alone is not a `Replay` line: nothing is read from inside it
       const token = found.replay.slice("30/7/".length)
       const exit = yield* Effect.exit(Explore.explore(lamps(), faulty, { replay: token }))
