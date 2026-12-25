@@ -72,12 +72,12 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
   // what the adapter of the account answers when it is asked for one more transaction of the key
   const signsNothing = (key: string) =>
     Effect.gen(function*() {
-      const intent = node.intentOf(key)
+      const payload = node.payloadOf(key)
       const previous = attemptsOf(key)
-      const prepared = yield* node.submission.prepare(intent)
-      const signed = yield* Effect.flip(node.submission.sign({ intent, prepared, sequence: undefined, previous }))
+      const prepared = yield* node.submission.prepare(payload)
+      const signed = yield* Effect.flip(node.submission.sign({ payload, prepared, sequence: undefined, previous }))
       const replaced = yield* Effect.flip(
-        node.submission.replace({ intent, prepared, attempts: previous, policy: node.policy })
+        node.submission.replace({ payload, prepared, attempts: previous, policy: node.policy })
       )
       return { signed, replaced }
     }).pipe(Effect.provide(node.validator), Effect.orDie)
@@ -240,9 +240,9 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
         Effect.gen(function*() {
           yield* need("PartialLedgerNode")
           const { chain } = yield* secondNode
-          const intent = node.intentOf("never sent")
-          const prepared = yield* node.submission.prepare(intent).pipe(Effect.provide(node.validator), Effect.orDie)
-          unsent = yield* node.submission.sign({ intent, prepared, sequence: undefined, previous: [] }).pipe(
+          const payload = node.payloadOf("never sent")
+          const prepared = yield* node.submission.prepare(payload).pipe(Effect.provide(node.validator), Effect.orDie)
+          unsent = yield* node.submission.sign({ payload, prepared, sequence: undefined, previous: [] }).pipe(
             Effect.provide(chain),
             Effect.orDie
           )
@@ -423,8 +423,8 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
           expect(retained.value).toBeNull()
           expect(retained.lowestSlot).toBeGreaterThan(seed.blockhashSlot)
           expect(yield* Effect.orDie(relayer.fetchTransactionStatus(seed))).toStrictEqual({ _tag: "NotFound" })
-          const intent = node.intentOf("seed")
-          const observation = yield* node.submission.observe({ intent, attempts: [seed], sequence: undefined }).pipe(
+          const payload = node.payloadOf("seed")
+          const observation = yield* node.submission.observe({ payload, attempts: [seed], sequence: undefined }).pipe(
             Effect.provide(chain),
             Effect.orDie
           )

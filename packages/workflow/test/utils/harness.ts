@@ -194,7 +194,7 @@ export const make = Effect.fnUntraced(function*(options: HarnessOptions) {
     }
     return yield* Effect.die("the condition did not hold within 10 minutes of the test clock")
   })
-  const intent = (id: string, outcome: SimulatedChain.SimulatedIntent["outcome"] = "Success") => ({
+  const payload = (id: string, outcome: SimulatedChain.SimulatedPayload["outcome"] = "Success") => ({
     sender: "alice",
     id,
     outcome
@@ -205,14 +205,14 @@ export const make = Effect.fnUntraced(function*(options: HarnessOptions) {
     transactions,
     events,
     activities,
-    intent,
+    payload,
     // the tags of the events of `key`, in order
     tags: (key: string) => events.filter((event) => event.key === key).map((event) => event._tag),
     signed: (key: string) =>
       events.flatMap((event) => event.key === key && event._tag === "Signed" ? [event.signed] : []),
     // starts the execution of `key` in the background
-    start: (key: string, outcome?: SimulatedChain.SimulatedIntent["outcome"]) =>
-      Effect.forkChild(transactions.workflow.execute({ key, intent: intent(key, outcome) })),
+    start: (key: string, outcome?: SimulatedChain.SimulatedPayload["outcome"]) =>
+      Effect.forkChild(transactions.workflow.execute({ key, payload: payload(key, outcome) })),
     settle,
     // lets `seconds` pass on the test clock, one at a time so that each poll and each timer fires in order
     pass: Effect.fnUntraced(function*(seconds: number) {

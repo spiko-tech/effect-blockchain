@@ -95,14 +95,14 @@ export const make = Effect.fnUntraced(function*(options: WorldOptions) {
     : Retention.layer({ workflows: [transactions], ...options.retention }).pipe(Layer.provideMerge(Storage))
   const Runner = transactions.layer.pipe(Layer.provide(hooks), Layer.provideMerge(Retained))
 
-  const intent = (id: string) => ({ sender: "alice", id, outcome: "Success" as const })
+  const payload = (id: string) => ({ sender: "alice", id, outcome: "Success" as const })
 
   return {
     chain,
     transactions,
     events,
-    intent,
-    payload: (key: string) => ({ key, intent: intent(key) }),
+    payload,
+    input: (key: string) => ({ key, payload: payload(key) }),
     tags: (key: string) => events.filter((event) => event.key === key).map((event) => event._tag),
     signed: (key: string) =>
       events.flatMap((event) => event.key === key && event._tag === "Signed" ? [event.signed] : []),

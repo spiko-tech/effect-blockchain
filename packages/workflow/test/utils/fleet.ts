@@ -155,9 +155,9 @@ export const make = Effect.fnUntraced(function*(options: FleetOptions) {
     const params = call.params as any
     switch (call.method) {
       case "prepare":
-        return submission.prepare(params.intent)
+        return submission.prepare(params.payload)
       case "floor": {
-        const lane = submission.lane(params.intent)
+        const lane = submission.lane(params.payload)
         return lane._tag === "None" ? Effect.die("no floor on a None lane") : lane.floor
       }
       case "sign":
@@ -306,7 +306,7 @@ export const make = Effect.fnUntraced(function*(options: FleetOptions) {
       runner.process.kill("SIGKILL")
     })
 
-  const payload = (key: string) => ({ key, intent: { sender: "alice", id: key, outcome: "Success" as const } })
+  const payload = (key: string) => ({ key, payload: { sender: "alice", id: key, outcome: "Success" as const } })
 
   const hookRows = (key?: string) =>
     Effect.orDie(

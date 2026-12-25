@@ -16,7 +16,7 @@ import { describe, expect, it } from "tstyche"
 declare const signer: SolanaSigner
 declare const policy: Submission.Policy
 declare const instructions: Arr.NonEmptyReadonlyArray<SolanaRelayer.SolanaInstruction>
-declare const intent: SolanaSubmission.SolanaIntent
+declare const payload: SolanaSubmission.SolanaPayload
 declare const attempt: SolanaSubmission.SolanaAttempt
 
 describe("SolanaSubmission", () => {
@@ -26,7 +26,7 @@ describe("SolanaSubmission", () => {
     expect(submission).type.toBe<SolanaSubmission.SolanaSubmission>()
     expect(submission).type.toBeAssignableTo<
       Submission.Submission<
-        SolanaSubmission.SolanaIntent,
+        SolanaSubmission.SolanaPayload,
         SolanaSubmission.SolanaPrepared,
         SolanaSubmission.SolanaAttempt,
         SolanaTransactionHash,
@@ -35,22 +35,22 @@ describe("SolanaSubmission", () => {
         SolanaRelayer.SolanaRelayer
       >
     >()
-    expect(submission.prepare(intent)).type.toBe<
+    expect(submission.prepare(payload)).type.toBe<
       Effect.Effect<
         SolanaSubmission.SolanaPrepared,
         SolanaSubmission.SolanaSubmissionError,
         SolanaRelayer.SolanaRelayer
       >
     >()
-    expect(submission.lane(intent)).type.toBe<
+    expect(submission.lane(payload)).type.toBe<
       Submission.Lane<SolanaSubmission.SolanaSubmissionError, SolanaRelayer.SolanaRelayer>
     >()
   })
 
-  it("takes the instructions of the relayer as an intent, and gives them back", () => {
-    expect<SolanaSubmission.SolanaIntent>().type.toBeAssignableFrom({ instructions })
-    expect(intent.instructions).type.toBeAssignableTo<Arr.NonEmptyReadonlyArray<SolanaRelayer.SolanaInstruction>>()
-    expect<SolanaSubmission.SolanaIntent>().type.not.toBeAssignableFrom({ instructions: [] })
+  it("takes the instructions of the relayer as a payload, and gives them back", () => {
+    expect<SolanaSubmission.SolanaPayload>().type.toBeAssignableFrom({ instructions })
+    expect(payload.instructions).type.toBeAssignableTo<Arr.NonEmptyReadonlyArray<SolanaRelayer.SolanaInstruction>>()
+    expect<SolanaSubmission.SolanaPayload>().type.not.toBeAssignableFrom({ instructions: [] })
   })
 
   it("signs attempts that the relayer reads and broadcasts", () => {
@@ -72,7 +72,7 @@ describe("SolanaSubmission", () => {
       policy,
       isFinal: SolanaSubmission.isFinal
     })
-    expect(transfers.workflow.execute({ key: "payment-1", intent })).type.toBe<
+    expect(transfers.workflow.execute({ key: "payment-1", payload })).type.toBe<
       Effect.Effect<
         TransactionWorkflow.Outcome<
           SolanaSubmission.SolanaAttempt,

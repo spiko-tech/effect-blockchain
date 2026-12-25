@@ -36,7 +36,7 @@ declare const policy: Submission.Policy
 const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
 
 // succeeds with the outcome once the transaction is final
-const send = transfers.workflow.execute({ key: "payment-42", intent: { to: "0xabc", amount: BigInt(1) } })
+const send = transfers.workflow.execute({ key: "payment-42", payload: { to: "0xabc", amount: BigInt(1) } })
 
 // from anywhere that has the engine: stop the submission, or replace attempt 1 now
 const stop = TransactionWorkflow.cancel(transfers, { key: "payment-42" })

@@ -71,7 +71,7 @@ const workflowOver = Effect.fnUntraced(function*(
   const made = StellarSubmission.make({ network: "StellarStandalone", ...account })
   const priced: StellarSubmission.StellarSubmission = fee === undefined ? made : {
     ...made,
-    prepare: (intent) => Effect.map(made.prepare(intent), ({ fees }) => ({ fees: { ...fees, fee } }))
+    prepare: (payload) => Effect.map(made.prepare(payload), ({ fees }) => ({ fees: { ...fees, fee } }))
   }
   const events: Array<SubmissionEvent> = []
   const transactions = TransactionWorkflow.make({
@@ -96,7 +96,7 @@ const workflowOver = Effect.fnUntraced(function*(
     // `workflow/WorkflowEngine.ts`, `defaultRetrySchedule`): the final event tells when the outcome is there
     execute: Effect.fnUntraced(
       function*(key: string, ...operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>) {
-        const payload = { key, intent: { operations } }
+        const payload = { key, payload: { operations } }
         yield* transactions.workflow.execute(payload, { discard: true })
         yield* Effect.sleep("50 millis").pipe(
           Effect.repeat({ until: () => events.some((event) => event.key === key && TransactionHooks.isFinal(event)) })

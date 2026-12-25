@@ -80,15 +80,15 @@ sequencer, so that two stories share nothing but the node.
 
 - `submission`, `policy`, `pollInterval`, `retry`, `isFinal`: What `TransactionWorkflow.make` takes. Give the `isFinal`
   of the chain adapter.
-- `intentOf(key, intent)`: The intent of a business key. `intent` is `Succeeds`, `FailsInBlock` or `FailsAtPrepare`. Two
+- `payloadOf(key, payload)`: The payload of a business key. `payload` is `Succeeds`, `FailsInBlock` or `FailsAtPrepare`. Two
   keys must sign two different transactions at the same sequence, so vary an amount or a memo by key.
 - `attemptOf(attempt)`: The chain-neutral view: `hash`, `sequence` (`undefined` on a `None` lane) and `fee`, the value a
   replacement raises.
 - `answerOf(error)`: What a broadcast error says: `ReplacementUnderpriced`, `InvalidSequence`, `FeeTooLow` or `Refused`.
 - `refusals`: The error values of an injected broadcast failure: `retryable` for `RefuseBroadcast`, `final` for
   `RefuseBroadcastForGood`.
-- `onSigned(key, intent, attempt)`: Runs in the `Signed` hook, before the broadcast. A world uses it to change the state
-  of the chain so that a transaction signed for a `FailsInBlock` intent fails in its block.
+- `onSigned(key, payload, attempt)`: Runs in the `Signed` hook, before the broadcast. A world uses it to change the state
+  of the chain so that a transaction signed for a `FailsInBlock` payload fails in its block.
 - `layer`: The services of the chain (RPC, relayer).
 - `until(spans)`: The wait of the world: real time with a poll and a timeout on a node.
 
@@ -150,9 +150,9 @@ on it. The lane gives `CounterLane` and `Sequences`, `LeaseLane` and `Sequences`
   error on its node instead, in its own `refuseBroadcasts`.
 - `RefuseBroadcastForGood`: `refusals.final` is an error that the `isFinal` of the chain accepts at the `broadcast`
   step. Declare it absent when the adapter has no such error.
-- `FailInBlock`: `intentOf(key, "FailsInBlock")`, with `onSigned` when needed, gives a transaction that passes `prepare`
+- `FailInBlock`: `payloadOf(key, "FailsInBlock")`, with `onSigned` when needed, gives a transaction that passes `prepare`
   and fails in its block, where it uses its sequence.
-- `FailAtPrepare`: `intentOf(key, "FailsAtPrepare")` gives an intent whose `prepare` fails with an error the `isFinal`
+- `FailAtPrepare`: `payloadOf(key, "FailsAtPrepare")` gives a payload whose `prepare` fails with an error the `isFinal`
   of the chain accepts.
 - `ForeignTransaction`: `useSequence` above.
 - `ProviderFaults`: A provider stands between the workflow and the node, and `session.provider.fail` makes its next

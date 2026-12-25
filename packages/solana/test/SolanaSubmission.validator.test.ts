@@ -19,9 +19,9 @@ describe.skipIf(url === "")("SolanaSubmission on solana-test-validator", { timeo
       const payer = yield* funded
       const other = yield* generate
       const workflow = yield* workflowOf({ signer: payer })
-      const intent = { instructions: [transfer(payer.address, other.address, SOL / BigInt(10))] as const }
+      const payload = { instructions: [transfer(payer.address, other.address, SOL / BigInt(10))] as const }
       // the same key twice: the second execution joins the first, and nothing is signed again
-      const execute = workflow.transactions.workflow.execute({ key: "transfer-1", intent })
+      const execute = workflow.transactions.workflow.execute({ key: "transfer-1", payload })
       const [outcome, again] = yield* Effect.all([execute, execute]).pipe(Effect.provide(workflow.layer))
       expect(again).toStrictEqual(outcome)
       const attempts = workflow.signed("transfer-1")
@@ -48,7 +48,7 @@ describe.skipIf(url === "")("SolanaSubmission on solana-test-validator", { timeo
       const execute = (key: string, to: SolanaAddress) =>
         workflow.transactions.workflow.execute({
           key,
-          intent: { instructions: [transfer(payer.address, to, SOL / BigInt(10))] }
+          payload: { instructions: [transfer(payer.address, to, SOL / BigInt(10))] }
         })
       const outcomes = yield* Effect.all([execute("first", first.address), execute("second", second.address)], {
         concurrency: "unbounded"
@@ -69,8 +69,8 @@ describe.skipIf(url === "")("SolanaSubmission on solana-test-validator", { timeo
       const payer = yield* funded
       const workflow = yield* workflowOf({ signer: payer })
       // more than the payer holds
-      const intent = { instructions: [transfer(payer.address, (yield* generate).address, SOL * BigInt(10))] as const }
-      const outcome = yield* workflow.transactions.workflow.execute({ key: "too-much", intent }).pipe(
+      const payload = { instructions: [transfer(payer.address, (yield* generate).address, SOL * BigInt(10))] as const }
+      const outcome = yield* workflow.transactions.workflow.execute({ key: "too-much", payload }).pipe(
         Effect.provide(workflow.layer)
       )
       expect(outcome).toMatchObject({

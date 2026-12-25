@@ -313,13 +313,13 @@ export const make = Effect.fnUntraced(function*(options?: World.Options) {
       step(
         "when",
         `a transaction that fails in its block is submitted for ${key}`,
-        Effect.andThen(need("FailInBlock"), session.start(key, { intent: "FailsInBlock" }))
+        Effect.andThen(need("FailInBlock"), session.start(key, { payload: "FailsInBlock" }))
       ),
     aTransactionThatCannotBePreparedIsSubmitted: (key: string) =>
       step(
         "when",
         `a transaction that fails at prepare is submitted for ${key}`,
-        Effect.andThen(need("FailAtPrepare"), session.start(key, { intent: "FailsAtPrepare" }))
+        Effect.andThen(need("FailAtPrepare"), session.start(key, { payload: "FailsAtPrepare" }))
       ),
     aBlockIsProduced: () => step("when", "a block is produced", session.produceBlock),
     blocksAreProduced: (blocks: number) => step("when", `${blocks} blocks are produced`, produce(blocks)),

@@ -28,20 +28,20 @@ import type * as World from "./World.ts"
 export const postgresUrl = process.env.WORKFLOW_POSTGRES_URL ?? ""
 
 // One workflow of the session, for one account, as the entry script of the chain builds it too
-export interface Workflow<Intent> {
+export interface Workflow<Payload> {
   readonly account: World.Account
-  readonly transactions: TransactionWorkflow.TransactionWorkflow<string, Intent, any, any, any, any, any>
+  readonly transactions: TransactionWorkflow.TransactionWorkflow<string, Payload, any, any, any, any, any>
   readonly attemptOf: (attempt: any) => World.Attempt
-  readonly intentOf: (key: string) => Intent
+  readonly payloadOf: (key: string) => Payload
 }
 
-export interface Options<Chain, Intent> {
+export interface Options<Chain, Payload> {
   // the entry script of the chain, which `node` runs
   readonly entry: string
   // what the entry script reads of the chain
   readonly chain: Chain
   readonly settings: Wire.Settings
-  readonly workflows: ReadonlyArray<Workflow<Intent>>
+  readonly workflows: ReadonlyArray<Workflow<Payload>>
 }
 
 export const settings: Wire.Settings = {
@@ -105,7 +105,7 @@ interface Row {
   readonly runner: number
 }
 
-export const make = Effect.fnUntraced(function*<Chain, Intent>(options: Options<Chain, Intent>) {
+export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options<Chain, Payload>) {
   const database = `crash_${randomBytes(6).toString("hex")}`
   const admin = Context.get(yield* Layer.build(Layer.orDie(pg(postgresUrl))), SqlClient.SqlClient)
   yield* Effect.orDie(Effect.acquireRelease(
@@ -299,9 +299,9 @@ export const make = Effect.fnUntraced(function*<Chain, Intent>(options: Options<
     output: (pid) => runnerOf(pid).output.join(""),
     submit: (key) =>
       Effect.suspend(() => {
-        const { intentOf, transactions } = workflowOf(key)
+        const { payloadOf, transactions } = workflowOf(key)
         keys.push(key)
-        return Effect.asVoid(run(transactions.workflow.execute({ key, intent: intentOf(key) }, { discard: true })))
+        return Effect.asVoid(run(transactions.workflow.execute({ key, payload: payloadOf(key) }, { discard: true })))
       }),
     cancel: (key) => Effect.suspend(() => run(TransactionWorkflow.cancel(workflowOf(key).transactions, { key }))),
     bump: (key, attempt) =>

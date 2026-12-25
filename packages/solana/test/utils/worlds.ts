@@ -156,7 +156,7 @@ export interface Node {
   // the account every transfer of the story pays, which nothing else funds
   readonly recipient: SolanaAddress
   readonly amountOf: (key: string) => bigint
-  readonly intentOf: (key: string) => SolanaSubmission.SolanaIntent
+  readonly payloadOf: (key: string) => SolanaSubmission.SolanaPayload
   // the adapter of the account, as the workflow of the session calls it
   readonly submission: SolanaSubmission.SolanaSubmission
   readonly policy: Submission.Policy
@@ -280,9 +280,9 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
     retry: Schedule.spaced("100 millis"),
     isFinal: SolanaSubmission.isFinal,
     // a transfer of ten times the balance of the account fails in the simulation of `prepare`
-    intentOf: (key, intent): SolanaSubmission.SolanaIntent => ({
+    payloadOf: (key, payload): SolanaSubmission.SolanaPayload => ({
       instructions: [
-        transfer(signer.address, recipient, intent === "FailsAtPrepare" ? SOL * BigInt(10) : amountOf(key))
+        transfer(signer.address, recipient, payload === "FailsAtPrepare" ? SOL * BigInt(10) : amountOf(key))
       ]
     }),
     attemptOf: ({ computeUnitPrice, hash }) => ({ hash, sequence: undefined, fee: computeUnitPrice }),
@@ -343,7 +343,7 @@ const open = Effect.fnUntraced(function*(options: World.Options = {}) {
     signer,
     recipient,
     amountOf,
-    intentOf: (key) => ({ instructions: [transfer(signer.address, recipient, amountOf(key))] }),
+    payloadOf: (key) => ({ instructions: [transfer(signer.address, recipient, amountOf(key))] }),
     submission: adapter,
     policy: resolved,
     raw: executions.raw,

@@ -66,7 +66,7 @@ const open = (node: Worlds.Node) =>
         account: account as World.Account,
         transactions,
         attemptOf,
-        intentOf: (key: string) => ({ to: TO, value: amountOf(key) })
+        payloadOf: (key: string) => ({ to: TO, value: amountOf(key) })
       }))
     })
 

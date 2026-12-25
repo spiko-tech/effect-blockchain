@@ -68,26 +68,26 @@ const signing = (method: Wire.ChainMethod, key: string, params: unknown) =>
     SimulatedChain.SimulatedChainError | Submission.Unreplaceable
   >
 
-// the business key of a test is the `id` of its intent, which the memo of a signed payload starts with
+// the business key of a test is the `id` of its payload, which the memo of a signed payload starts with
 const keyOf = (attempt: SimulatedChain.SimulatedAttempt) => (attempt.signed.split("|")[4] ?? "").split(":")[0] ?? ""
 
 const submission: SimulatedChain.SimulatedSubmission = {
   // the schemas only: this chain is never called
   schemas: Effect.runSync(SimulatedChain.make({ lane: options.lane })).submission.schemas,
-  prepare: (intent) => step("prepare", intent.id, { intent }),
-  lane: (intent) =>
+  prepare: (payload) => step("prepare", payload.id, { payload }),
+  lane: (payload) =>
     options.lane === "None"
       ? { _tag: "None" }
-      : { _tag: options.lane, key: `simulated:${intent.sender}`, floor: step("floor", intent.id, { intent }) },
-  sign: (input) => step("sign", input.intent.id, input),
+      : { _tag: options.lane, key: `simulated:${payload.sender}`, floor: step("floor", payload.id, { payload }) },
+  sign: (input) => step("sign", input.payload.id, input),
   broadcast: (attempt) => step("broadcast", keyOf(attempt), { attempt }),
-  observe: (input) => step("observe", input.intent.id, input),
+  observe: (input) => step("observe", input.payload.id, input),
   // the chain server has the policy of the world
-  replace: ({ attempts, intent, prepared }) => signing("replace", intent.id, { attempts, intent, prepared }),
+  replace: ({ attempts, payload, prepared }) => signing("replace", payload.id, { attempts, payload, prepared }),
   ...(options.lane === "Counter"
     ? {
-      fill: ({ attempts, intent, prepared, sequence }) =>
-        signing("fill", intent.id, { attempts, intent, prepared, sequence })
+      fill: ({ attempts, payload, prepared, sequence }) =>
+        signing("fill", payload.id, { attempts, payload, prepared, sequence })
     }
     : {})
 }

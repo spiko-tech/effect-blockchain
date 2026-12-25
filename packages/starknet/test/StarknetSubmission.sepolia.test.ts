@@ -13,13 +13,13 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import { transfer } from "./utils/devnet.ts"
 import { account, accountType, hasKey, layer, poll, raw, signer, throwaway, url } from "./utils/sepolia.ts"
-import { intentOf, workflowOf } from "./utils/workflow.ts"
+import { payloadOf, workflowOf } from "./utils/workflow.ts"
 
 // how long a transaction is given to reach a confirmed block
 const LANDING = "4 minutes"
 
 // a transfer of 1 FRI from the account to itself: it costs its fee only
-const selfTransfer = (address: StarknetAddress) => intentOf(transfer(address, BigInt(1)))
+const selfTransfer = (address: StarknetAddress) => payloadOf(transfer(address, BigInt(1)))
 
 // the lowest value the sequencer takes in place of `value`: `StarknetRelayer.ReplacementUnderpriced` has the rule
 const lowestReplacement = (value: bigint) =>
@@ -28,7 +28,7 @@ const lowestReplacement = (value: bigint) =>
 const submissionOf = Effect.map(signer, (account) => ({
   account,
   submission: StarknetSubmission.make({ network: "StarknetSepolia", signer: account }),
-  intent: selfTransfer(account.address)
+  payload: selfTransfer(account.address)
 }))
 
 // The sender of a recent `INVOKE`, for the reads that need a deployed account and no key. An account deployed after
@@ -71,13 +71,13 @@ const TIP = BigInt(1000)
 // `InvalidNonce`: nothing was sent, and the answer is a sentence saying that the scenario was not exercised.
 const parked = Effect.gen(function*() {
   const relayer = yield* StarknetRelayer.StarknetRelayer
-  const { account, intent, submission } = yield* submissionOf
+  const { account, payload, submission } = yield* submissionOf
   const nonce = yield* relayer.fetchNonce({ address: account.address })
-  const prepared = { ...(yield* submission.prepare(intent)), tip: TIP }
-  const first = yield* submission.sign({ intent, prepared, sequence: nonce + BigInt(1), previous: [] })
+  const prepared = { ...(yield* submission.prepare(payload)), tip: TIP }
+  const first = yield* submission.sign({ payload, prepared, sequence: nonce + BigInt(1), previous: [] })
   const release = yield* Effect.cached(
     Effect.gen(function*() {
-      const unblocking = yield* submission.sign({ intent, prepared, sequence: nonce, previous: [] })
+      const unblocking = yield* submission.sign({ payload, prepared, sequence: nonce, previous: [] })
       yield* submission.broadcast(unblocking)
       yield* relayer.awaitConfirmation({ hash: unblocking.hash, poll })
       yield* relayer.fetchNonce({ address: account.address }).pipe(
@@ -97,7 +97,7 @@ const parked = Effect.gen(function*() {
     }
     return yield* error
   }
-  return { relayer, account, submission, intent, prepared, nonce, first, release }
+  return { relayer, account, submission, payload, prepared, nonce, first, release }
 })
 
 // A scenario that needs a transaction waiting in the mempool. It answers a sentence when the node gave it none: the
@@ -153,13 +153,13 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
         const rpc = yield* StarknetRpc.StarknetRpc
         const address = account!
         const submission = StarknetSubmission.make({ network: "StarknetSepolia", signer: yield* throwaway(address) })
-        const intent = selfTransfer(address)
+        const payload = selfTransfer(address)
         const classHash = yield* rpc.getClassHashAt({ address, blockTag: "latest" })
-        const prepared = yield* submission.prepare(intent)
+        const prepared = yield* submission.prepare(payload)
         // `fill` prices the empty `INVOKE` without its validation: `__execute__` ran an empty call list
         const { fill } = submission
         const policy = yield* Submission.makePolicy()
-        const filler = yield* fill({ intent, prepared, sequence: BigInt(0), attempts: [], policy })
+        const filler = yield* fill({ payload, prepared, sequence: BigInt(0), attempts: [], policy })
         expect(filler.signed.calldata).toStrictEqual(["0x0"])
         // the same estimate with the validation, as a query transaction (version 2^128 + 3)
         const bound = { max_amount: "0x0", max_price_per_unit: "0x0" }
@@ -209,11 +209,11 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
   describe.skipIf(!hasKey)("with the key of the account", () => {
     it.live("confirms an invocation through the workflow", () =>
       Effect.gen(function*() {
-        const { account, intent } = yield* submissionOf
+        const { account, payload } = yield* submissionOf
         // no replacement here: the attempt is given the time to land
         const h = yield* workflowOf({ signer: account, pollInterval: "2 seconds", policy: { replaceAfter: LANDING } })
         const nonce = yield* h.nonce
-        const outcome = yield* h.execute("payment-1", intent).pipe(Effect.timeout(LANDING))
+        const outcome = yield* h.execute("payment-1", payload).pipe(Effect.timeout(LANDING))
         expect(outcome).toMatchObject({ _tag: "Confirmed", attempts: [{ nonce }] })
         const [attempt] = outcome._tag === "Confirmed" ? outcome.attempts : []
         expect(outcome).toMatchObject({ hash: attempt?.hash })
@@ -233,13 +233,13 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
       Effect.gen(function*() {
         const waiting = yield* parked
         if (typeof waiting === "string") return waiting
-        const { first, intent, nonce, prepared, relayer, release, submission } = waiting
+        const { first, payload, nonce, prepared, relayer, release, submission } = waiting
         const sequence = first.nonce
-        const before = yield* submission.observe({ intent, attempts: [first], sequence })
+        const before = yield* submission.observe({ payload, attempts: [first], sequence })
         expect(["Pending", "NotFound"]).toContain(before._tag)
         // a multiplier of 1 leaves the raise to the minimum of the sequencer: the adapter offers exactly its rule
         const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
-        const second = yield* submission.replace({ intent, prepared, attempts: [first], policy })
+        const second = yield* submission.replace({ payload, prepared, attempts: [first], policy })
         expect(second.nonce).toBe(sequence)
         expect(second.hash).not.toBe(first.hash)
         const [was, is] = [first.signed, second.signed]
@@ -248,14 +248,14 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
         expect(is.tip >= lowestReplacement(was.tip) && is.tip > was.tip).toBe(true)
         // the node took the replacement: a refusal fails here, with `InvalidNonce`
         yield* submission.broadcast(second)
-        const replaced = yield* submission.observe({ intent, attempts: [first, second], sequence })
+        const replaced = yield* submission.observe({ payload, attempts: [first, second], sequence })
         yield* release
         const landed = yield* relayer.awaitConfirmation({ hash: second.hash, poll }).pipe(Effect.timeout(LANDING))
         expect(landed).toMatchObject({ _tag: "Confirmed" })
         // exactly one of the two landed: the first attempt is in no block, and the account is two nonces further
         const old = yield* relayer.fetchTransactionStatus({ hash: first.hash })
         expect(["Pending", "NotFound"]).toContain(old._tag)
-        expect(yield* submission.observe({ intent, attempts: [first, second], sequence })).toMatchObject({
+        expect(yield* submission.observe({ payload, attempts: [first, second], sequence })).toMatchObject({
           _tag: "Confirmed",
           hash: second.hash
         })
@@ -275,7 +275,7 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
       Effect.gen(function*() {
         const waiting = yield* parked
         if (typeof waiting === "string") return waiting
-        const { account, first, intent, nonce, relayer, release } = waiting
+        const { account, first, payload, nonce, relayer, release } = waiting
         const { resourceBounds, tip } = first.signed
         const price = resourceBounds.l2Gas.maxPricePerUnit
         // each one passes the rule on one fee and misses it by one FRI on the other
@@ -289,7 +289,7 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
         for (const each of underpriced) {
           const signed = yield* relayer.sign({
             signer: account,
-            calls: intent.calls,
+            calls: payload.calls,
             nonce: first.nonce,
             fees: {
               resourceBounds: { ...resourceBounds, l2Gas: { ...resourceBounds.l2Gas, maxPricePerUnit: each.price } },
@@ -320,14 +320,14 @@ describe.skipIf(url === "")("StarknetSubmission on Starknet Sepolia", { concurre
       Effect.gen(function*() {
         const relayer = yield* StarknetRelayer.StarknetRelayer
         const rpc = yield* StarknetRpc.StarknetRpc
-        const { account, intent, submission } = yield* submissionOf
+        const { account, payload, submission } = yield* submissionOf
         // oxlint's `no-array-fill-with-reference-type` reads `submission.fill(...)` as `Array.prototype.fill`
         const { fill } = submission
         const classHash = yield* rpc.getClassHashAt({ address: account.address, blockTag: "latest" })
         const nonce = yield* relayer.fetchNonce({ address: account.address })
-        const prepared = yield* submission.prepare(intent)
+        const prepared = yield* submission.prepare(payload)
         const policy = yield* Submission.makePolicy()
-        const filler = yield* fill({ intent, prepared, sequence: nonce, attempts: [], policy })
+        const filler = yield* fill({ payload, prepared, sequence: nonce, attempts: [], policy })
         expect(filler).toMatchObject({ nonce, signed: { calldata: ["0x0"] } })
         const sent = yield* Effect.result(submission.broadcast(filler))
         const about = `account ${account.address}, class ${classHash}${accountType === "" ? "" : `, ${accountType}`}`

@@ -111,8 +111,8 @@ describe.skipIf(url === "")("SolanaSubmission on Solana devnet", { concurrent: f
     Effect.gen(function*() {
       const other = yield* generate
       const workflow = yield* workflowOf({ signer, pollInterval: "2 seconds" })
-      const intent = { instructions: [transfer(signer.address, other.address, AMOUNT)] as const }
-      const outcome = yield* workflow.transactions.workflow.execute({ key: "transfer", intent }).pipe(
+      const payload = { instructions: [transfer(signer.address, other.address, AMOUNT)] as const }
+      const outcome = yield* workflow.transactions.workflow.execute({ key: "transfer", payload }).pipe(
         Effect.provide(workflow.layer)
       )
       const attempts = workflow.signed("transfer")
@@ -151,9 +151,9 @@ describe.skipIf(url === "")("SolanaSubmission on Solana devnet", { concurrent: f
               )
           })
         })
-        const intent = { instructions: [transfer(signer.address, other.address, AMOUNT)] as const }
+        const payload = { instructions: [transfer(signer.address, other.address, AMOUNT)] as const }
         const [outcome, later] = yield* Effect.all([
-          workflow.transactions.workflow.execute({ key: "expiring", intent }).pipe(Effect.provide(workflow.layer)),
+          workflow.transactions.workflow.execute({ key: "expiring", payload }).pipe(Effect.provide(workflow.layer)),
           Effect.flatMap(Deferred.await(first), watchExpiry)
         ], { concurrency: "unbounded" })
         const attempts = workflow.signed("expiring")
@@ -185,20 +185,20 @@ describe.skipIf(url === "")("SolanaSubmission on Solana devnet", { concurrent: f
         const signer = yield* generate
         const other = yield* generate
         const submission = SolanaSubmission.make({ signer })
-        const intent = { instructions: [transfer(signer.address, other.address, AMOUNT)] as const }
+        const payload = { instructions: [transfer(signer.address, other.address, AMOUNT)] as const }
         // `prepare` simulates, which fails for an account without SOL: this budget is never spent
         const prepared = { fees: { computeUnitPrice: BigInt(1) }, computeUnitLimit: 1000 }
         const policy = yield* Submission.makePolicy()
         const observe = (attempts: Arr.NonEmptyReadonlyArray<SolanaSubmission.SolanaAttempt>) =>
-          submission.observe({ intent, attempts, sequence: undefined })
-        const first = yield* submission.sign({ intent, prepared, sequence: undefined, previous: [] })
+          submission.observe({ payload, attempts, sequence: undefined })
+        const first = yield* submission.sign({ payload, prepared, sequence: undefined, previous: [] })
         // while the window is open, nothing is signed next to the attempt
         expect(yield* observe([first])).toStrictEqual({ _tag: "NotFound" })
         expect(
-          yield* Effect.flip(submission.sign({ intent, prepared, sequence: undefined, previous: [first] }))
+          yield* Effect.flip(submission.sign({ payload, prepared, sequence: undefined, previous: [first] }))
         ).toMatchObject({ _tag: "SolanaAttemptNotExpired", hash: first.hash, status: "NotFound" })
         expect(
-          yield* Effect.flip(submission.replace({ intent, prepared, attempts: [first], policy }))
+          yield* Effect.flip(submission.replace({ payload, prepared, attempts: [first], policy }))
         ).toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "NotReplaceableYet" } })
 
         const later = yield* watchExpiry(first)
@@ -210,7 +210,7 @@ describe.skipIf(url === "")("SolanaSubmission on Solana devnet", { concurrent: f
             Effect.repeat({ ...again, until: (observation) => observation._tag === "Expired" })
           )
         ).toStrictEqual({ _tag: "Expired" })
-        const second = yield* submission.sign({ intent, prepared, sequence: undefined, previous: [first] }).pipe(
+        const second = yield* submission.sign({ payload, prepared, sequence: undefined, previous: [first] }).pipe(
           Effect.retry(again)
         )
         expect(second.hash).not.toBe(first.hash)
@@ -219,9 +219,9 @@ describe.skipIf(url === "")("SolanaSubmission on Solana devnet", { concurrent: f
         // the second attempt can land: the submission is not expired any more
         expect(yield* observe([first, second])).toStrictEqual({ _tag: "NotFound" })
         expect(
-          yield* Effect.flip(submission.replace({ intent, prepared, attempts: [first, second], policy }))
+          yield* Effect.flip(submission.replace({ payload, prepared, attempts: [first, second], policy }))
         ).toMatchObject({ _tag: "Unreplaceable", reason: { _tag: "NotReplaceableYet" } })
-        const replacement = yield* submission.replace({ intent, prepared, attempts: [first], policy }).pipe(
+        const replacement = yield* submission.replace({ payload, prepared, attempts: [first], policy }).pipe(
           Effect.retry(again)
         )
         expect(replacement.computeUnitPrice > first.computeUnitPrice).toBe(true)

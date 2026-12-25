@@ -280,8 +280,8 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       pollInterval: "100 millis",
       retry: Schedule.spaced("100 millis"),
       isFinal: StellarSubmission.isFinal,
-      intentOf: (key, intent): StellarSubmission.StellarSubmissionIntent => {
-        switch (intent) {
+      payloadOf: (key, payload): StellarSubmission.StellarSubmissionPayload => {
+        switch (payload) {
           case "Succeeds":
             return { operations: planned.get(key) ?? payments(key, OPERATIONS) }
           // classic operations are not simulated: a payment to an account that does not exist fails in its ledger

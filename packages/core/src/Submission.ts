@@ -11,18 +11,18 @@
  * import * as Effect from "effect/Effect"
  *
  * // one attempt, without a sequencer: the sequence is the one the chain accepts next
- * const submitOnce = <Intent, Prepared, A extends Submission.Attempt<Hash, unknown>, Hash, Reason, E, R>(
- *   submission: Submission.Submission<Intent, Prepared, A, Hash, Reason, E, R>,
- *   intent: Intent
+ * const submitOnce = <Payload, Prepared, A extends Submission.Attempt<Hash, unknown>, Hash, Reason, E, R>(
+ *   submission: Submission.Submission<Payload, Prepared, A, Hash, Reason, E, R>,
+ *   payload: Payload
  * ) =>
  *   Effect.gen(function*() {
- *     const prepared = yield* submission.prepare(intent)
- *     const lane = submission.lane(intent)
+ *     const prepared = yield* submission.prepare(payload)
+ *     const lane = submission.lane(payload)
  *     const sequence = lane._tag === "None" ? undefined : yield* lane.floor
- *     const attempt = yield* submission.sign({ intent, prepared, sequence, previous: [] })
+ *     const attempt = yield* submission.sign({ payload, prepared, sequence, previous: [] })
  *     // store `attempt` here, before the broadcast
  *     yield* submission.broadcast(attempt)
- *     const observation = yield* submission.observe({ intent, attempts: [attempt], sequence })
+ *     const observation = yield* submission.observe({ payload, attempts: [attempt], sequence })
  *     return Submission.isFinal(observation) ? Submission.landed(observation, [attempt]) : undefined
  *   })
  * ```
@@ -40,7 +40,7 @@ import type * as Confirmations from "./Confirmations.ts"
 import * as Options from "./Options.ts"
 
 /**
- * One signed transaction of a submission: `hash` is its transaction hash and `signed` the payload `broadcast` sends.
+ * One signed transaction of a submission: `hash` is its transaction hash and `signed` the bytes `broadcast` sends.
  * A chain adds what its status lookup and its replacement need, such as the nonce, the expiry and the fees it offers.
  * Every `<Chain>SignedTransaction` is one.
  *
@@ -466,7 +466,7 @@ export type Step = "prepare" | "sequence" | "sign" | "broadcast" | "observe"
 
 /**
  * The submission of one transaction on a chain, in steps a caller stores one by one: see the steps in
- * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission). `Intent` is what
+ * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission). `Payload` is what
  * to send, `Prepared` its simulated gas and fees, `A` the chain's {@link Attempt}, `Reason` why a transaction failed
  * in a block, and `E` the chain's errors. The module's `@example` runs the steps once.
  *
@@ -474,7 +474,7 @@ export type Step = "prepare" | "sequence" | "sign" | "broadcast" | "observe"
  * @category models
  */
 export interface Submission<
-  Intent,
+  Payload,
   Prepared,
   A extends Attempt<Hash, unknown>,
   Hash,
@@ -488,7 +488,7 @@ export interface Submission<
    * own schema.
    */
   readonly schemas: {
-    readonly intent: Schema.Codec<Intent, unknown>
+    readonly payload: Schema.Codec<Payload, unknown>
     readonly prepared: Schema.Codec<Prepared, unknown>
     readonly attempt: Schema.Codec<A, unknown>
     readonly hash: Schema.Codec<Hash, unknown>
@@ -497,12 +497,12 @@ export interface Submission<
     readonly error: Schema.Codec<E, unknown>
   }
   /**
-   * Simulates `intent` and estimates its gas and fees, before any sequence is taken: an intent that would revert
+   * Simulates `payload` and estimates its gas and fees, before any sequence is taken: a payload that would revert
    * fails here.
    */
-  readonly prepare: (intent: Intent) => Effect.Effect<Prepared, E, R>
-  /** The lane of the account sending `intent`, read from `intent` alone: it is the same on every call. */
-  readonly lane: (intent: Intent) => Lane<E, R>
+  readonly prepare: (payload: Payload) => Effect.Effect<Prepared, E, R>
+  /** The lane of the account sending `payload`, read from `payload` alone: it is the same on every call. */
+  readonly lane: (payload: Payload) => Lane<E, R>
   /**
    * Signs an attempt with the fees of `prepared` at `sequence`, without sending it. `sequence` is the one allocated
    * on the lane, `undefined` on a `None` lane. `previous` holds the earlier attempts of the submission: it is empty
@@ -510,7 +510,7 @@ export interface Submission<
    * with a later expiry.
    */
   readonly sign: (options: {
-    readonly intent: Intent
+    readonly payload: Payload
     readonly prepared: Prepared
     readonly sequence: bigint | undefined
     readonly previous: ReadonlyArray<A>
@@ -528,7 +528,7 @@ export interface Submission<
    * otherwise. An implementation that does not read `last` answers what the endpoint sees.
    */
   readonly observe: (options: {
-    readonly intent: Intent
+    readonly payload: Payload
     readonly attempts: Arr.NonEmptyReadonlyArray<A>
     readonly sequence: bigint | undefined
     /** @since 0.7.0 */
@@ -541,7 +541,7 @@ export interface Submission<
    * the attempts now.
    */
   readonly replace: (options: {
-    readonly intent: Intent
+    readonly payload: Payload
     readonly prepared: Prepared
     readonly attempts: Arr.NonEmptyReadonlyArray<A>
     readonly policy: Policy
@@ -555,7 +555,7 @@ export interface Submission<
    */
   readonly fill?:
     | ((options: {
-      readonly intent: Intent
+      readonly payload: Payload
       readonly prepared: Prepared
       readonly sequence: bigint
       readonly attempts: ReadonlyArray<A>

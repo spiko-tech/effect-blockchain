@@ -28,7 +28,7 @@ const submission = EvmSubmission.make({ signer, network: "Ethereum" })
 // called through a constant: oxlint reads `.fill(object)` as `Array.prototype.fill`
 const fill = submission.fill
 
-const intent: EvmSubmission.EvmIntent = { to: TO, data: DATA, value: BigInt(7) }
+const payload: EvmSubmission.EvmPayload = { to: TO, data: DATA, value: BigInt(7) }
 
 const gwei = (value: number) => BigInt(value) * BigInt(1_000_000_000)
 
@@ -172,7 +172,7 @@ const observe = (
 ) => {
   const { calls, names, run } = setup(node)
   return Effect.map(
-    run(submission.observe({ intent, attempts, sequence: BigInt(5), last })),
+    run(submission.observe({ payload, attempts, sequence: BigInt(5), last })),
     (observation) => ({ observation, calls, names: names() })
   )
 }
@@ -185,7 +185,7 @@ const replace = (
   const { calls, run } = setup(node)
   return Effect.gen(function*() {
     const policy = yield* Submission.makePolicy(policyOptions)
-    const replaced = yield* run(submission.replace({ intent, prepared, attempts, policy }))
+    const replaced = yield* run(submission.replace({ payload, prepared, attempts, policy }))
     return { replaced, calls }
   })
 }
@@ -199,10 +199,10 @@ describe("EvmSubmission", () => {
   it.effect("names a Counter lane after the chain and the signer, with the pending nonce as its floor", () =>
     Effect.gen(function*() {
       const { calls, run } = setup({ pendingNonce: BigInt(9) })
-      const lane = submission.lane(intent)
+      const lane = submission.lane(payload)
       expect(lane).toMatchObject({ _tag: "Counter", key: `evm:1:${ADDRESS}` })
       expect(submission.lane({ to: ADDRESS })).toBe(lane)
-      expect(EvmSubmission.make({ signer, network: "Polygon" }).lane(intent)).toMatchObject({
+      expect(EvmSubmission.make({ signer, network: "Polygon" }).lane(payload)).toMatchObject({
         key: `evm:137:${ADDRESS}`
       })
       expect(yield* run(lane.floor)).toBe(BigInt(9))
@@ -212,20 +212,20 @@ describe("EvmSubmission", () => {
   it.effect("prepares with estimateFees for the signer's address", () =>
     Effect.gen(function*() {
       const { calls, run } = setup()
-      expect(yield* run(submission.prepare(intent))).toStrictEqual(prepared)
-      expect(calls).toStrictEqual([["estimateFees", { address: ADDRESS, ...intent }]])
+      expect(yield* run(submission.prepare(payload))).toStrictEqual(prepared)
+      expect(calls).toStrictEqual([["estimateFees", { address: ADDRESS, ...payload }]])
     }))
 
   it.effect("fails prepare with the simulation error of a call that reverts", () =>
     Effect.gen(function*() {
       const { run } = setup({ estimate: Effect.fail(simulationError) })
-      expect(yield* Effect.flip(run(submission.prepare(intent)))).toBe(simulationError)
+      expect(yield* Effect.flip(run(submission.prepare(payload)))).toBe(simulationError)
     }))
 
   it.effect("dies at prepare when the rpc serves another network than the lane names", () =>
     Effect.gen(function*() {
       const { names, run } = setup({ network: "Polygon" })
-      const exit = yield* Effect.exit(run(submission.prepare(intent)))
+      const exit = yield* Effect.exit(run(submission.prepare(payload)))
       expect(Exit.hasDies(exit)).toBe(true)
       expect(names()).toStrictEqual([])
     }))
@@ -233,8 +233,8 @@ describe("EvmSubmission", () => {
   it.effect("signs at the sequence with the prepared gas and fees, and reads nothing", () =>
     Effect.gen(function*() {
       const { calls, run } = setup()
-      const signed = yield* run(submission.sign({ intent, prepared, sequence: BigInt(5), previous: [] }))
-      expect(calls).toStrictEqual([["sign", { signer, ...intent, nonce: BigInt(5), ...prepared }]])
+      const signed = yield* run(submission.sign({ payload, prepared, sequence: BigInt(5), previous: [] }))
+      expect(calls).toStrictEqual([["sign", { signer, ...payload, nonce: BigInt(5), ...prepared }]])
       expect(signed).toStrictEqual({
         hash: hashOf(100),
         signed: "0x02ab",
@@ -247,8 +247,8 @@ describe("EvmSubmission", () => {
   it.effect("leaves the nonce to the relayer when no sequence was allocated", () =>
     Effect.gen(function*() {
       const { calls, run } = setup({ pendingNonce: BigInt(3) })
-      const signed = yield* run(submission.sign({ intent, prepared, sequence: undefined, previous: [] }))
-      expect(calls).toStrictEqual([["sign", { signer, ...intent, nonce: undefined, ...prepared }]])
+      const signed = yield* run(submission.sign({ payload, prepared, sequence: undefined, previous: [] }))
+      expect(calls).toStrictEqual([["sign", { signer, ...payload, nonce: undefined, ...prepared }]])
       expect(signed.nonce).toBe(BigInt(3))
     }))
 
@@ -496,7 +496,7 @@ describe("EvmSubmission", () => {
       Effect.gen(function*() {
         const unavailable = rpcError(new JsonRpc.Unavailable())
         const { run } = setup()
-        const failing = submission.observe({ intent, attempts: [attempt(1)], sequence: BigInt(5) }).pipe(
+        const failing = submission.observe({ payload, attempts: [attempt(1)], sequence: BigInt(5) }).pipe(
           Effect.provideService(
             EvmRelayer.EvmRelayer,
             { fetchConfirmedNonce: () => Effect.fail(unavailable) } as unknown as Relayer
@@ -516,8 +516,8 @@ describe("EvmSubmission", () => {
         expect(replaced.fees).toStrictEqual(fees(gwei(30), gwei(3)))
         expect(replaced).toMatchObject({ nonce: BigInt(5), gas: prepared.gas })
         expect(calls).toStrictEqual([
-          ["estimateFees", { address: ADDRESS, ...intent }],
-          ["sign", { signer, ...intent, nonce: BigInt(5), gas: prepared.gas, fees: replaced.fees }]
+          ["estimateFees", { address: ADDRESS, ...payload }],
+          ["sign", { signer, ...payload, nonce: BigInt(5), gas: prepared.gas, fees: replaced.fees }]
         ])
       }))
 
@@ -581,7 +581,7 @@ describe("EvmSubmission", () => {
               // the filler of a cancelled submission replaces the last attempt with the same fees
               const { calls, run } = setup(node)
               const policy = yield* Submission.makePolicy({ feeMultiplier })
-              yield* run(fill({ intent, prepared, sequence: BigInt(5), attempts: [attempt(1, old)], policy }))
+              yield* run(fill({ payload, prepared, sequence: BigInt(5), attempts: [attempt(1, old)], policy }))
               const signed = calls.find(([name]) => name === "sign")?.[1] as { readonly fees: EvmRelayer.EvmFees }
               expect(accepted(old, signed.fees)).toBe(true)
               checked++
@@ -610,7 +610,7 @@ describe("EvmSubmission", () => {
       Effect.gen(function*() {
         const { calls, run } = setup()
         const policy = yield* Submission.makePolicy({ feeCap: gwei(25) - BigInt(1) })
-        const error = yield* Effect.flip(run(submission.replace({ intent, prepared, attempts: [attempt(1)], policy })))
+        const error = yield* Effect.flip(run(submission.replace({ payload, prepared, attempts: [attempt(1)], policy })))
         expect(error).toBeInstanceOf(Submission.Unreplaceable)
         expect(error).toMatchObject({ reason: { _tag: "FeeCapReached" } })
         expect(calls).toStrictEqual([])
@@ -636,7 +636,7 @@ describe("EvmSubmission", () => {
         expect(replaced.fees).toStrictEqual(fees(gwei(30), gwei(30)))
       }))
 
-    it.effect("keeps the multiplied fees when the node refuses to simulate the intent again", () =>
+    it.effect("keeps the multiplied fees when the node refuses to simulate the payload again", () =>
       Effect.gen(function*() {
         const { replaced } = yield* replace({ estimate: Effect.fail(simulationError) }, [attempt(1)])
         expect(replaced.fees).toStrictEqual(fees(gwei(25), BigInt(2_500_000_000)))
@@ -656,7 +656,7 @@ describe("EvmSubmission", () => {
           estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) })
         })
         const policy = yield* Submission.makePolicy()
-        const filler = yield* run(fill({ intent, prepared, sequence: BigInt(5), attempts: [], policy }))
+        const filler = yield* run(fill({ payload, prepared, sequence: BigInt(5), attempts: [], policy }))
         // a transfer to the signer itself would run the code an EIP-7702 account delegates to
         const transfer = { to: NULL_ADDRESS, value: BigInt(0) }
         expect(calls).toStrictEqual([
@@ -670,7 +670,8 @@ describe("EvmSubmission", () => {
       Effect.gen(function*() {
         const cheap = setup({ estimate: Effect.succeed({ gas: BigInt(25_200), fees: fees(gwei(9), gwei(1)) }) })
         const attempts = [attempt(1, fees(gwei(8), gwei(1))), attempt(2)]
-        const filling = (policy: Submission.Policy) => fill({ intent, prepared, sequence: BigInt(5), attempts, policy })
+        const filling = (policy: Submission.Policy) =>
+          fill({ payload, prepared, sequence: BigInt(5), attempts, policy })
         const policy = yield* Submission.makePolicy()
         expect((yield* cheap.run(filling(policy))).fees).toStrictEqual(fees(gwei(25), BigInt(2_500_000_000)))
         // a multiplier under the 10% a node asks for still replaces the attempt
@@ -686,7 +687,7 @@ describe("EvmSubmission", () => {
         const filling = (feeCap: bigint) =>
           Effect.flatMap(
             Submission.makePolicy({ feeCap }),
-            (policy) => run(fill({ intent, prepared, sequence: BigInt(5), attempts: [attempt(1)], policy }))
+            (policy) => run(fill({ payload, prepared, sequence: BigInt(5), attempts: [attempt(1)], policy }))
           )
         expect(yield* Effect.flip(filling(gwei(25) - BigInt(1)))).toMatchObject({
           _tag: "Unreplaceable",
@@ -724,8 +725,8 @@ describe("EvmSubmission", () => {
 
   it("its schemas encode what a workflow stores to JSON and back", () => {
     const { schemas } = submission
-    expect(roundTrip(schemas.intent, intent)).toStrictEqual(intent)
-    expect(roundTrip(schemas.intent, { to: TO })).toStrictEqual({ to: TO })
+    expect(roundTrip(schemas.payload, payload)).toStrictEqual(payload)
+    expect(roundTrip(schemas.payload, { to: TO })).toStrictEqual({ to: TO })
     expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
     expect(roundTrip(schemas.attempt, attempt(1))).toStrictEqual(attempt(1))
     expect(roundTrip(schemas.hash, hashOf(1))).toBe(hashOf(1))

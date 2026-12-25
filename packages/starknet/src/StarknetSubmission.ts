@@ -35,7 +35,7 @@
  *     isFinal: StarknetSubmission.isFinal
  *   })
  *   // an ERC-20 `transfer(recipient, amount)`, the amount being a u256 as two felts
- *   const intent = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: [to, "0x1", "0x0"] }] } as const
+ *   const payload = { calls: [{ contractAddress: token, entrypoint: "transfer", calldata: [to, "0x1", "0x0"] }] } as const
  *   // These layers keep their state in one process and recover nothing after a restart. Production replaces the
  *   // engine with `ClusterWorkflowEngine.layer` over SQL storage, and the sequencer with a durable one that every
  *   // runner shares: a nonce allocated twice sends two competing transactions.
@@ -44,7 +44,7 @@
  *     Layer.provide([Sequencer.layerMemory, TransactionHooks.layerNoop])
  *   )
  *   // succeeds with the outcome once the transaction is final
- *   return yield* transfers.workflow.execute({ key: "payment-42", intent }).pipe(Effect.provide(TransfersLive))
+ *   return yield* transfers.workflow.execute({ key: "payment-42", payload }).pipe(Effect.provide(TransfersLive))
  * })
  *
  * const RpcLive = StarknetRpc.layerConfig({
@@ -79,10 +79,10 @@ import { StarknetTransactionHash } from "./StarknetTransactionHash.ts"
  * What a submission sends: the calls of one `INVOKE`, run in order by the account of the signer given to
  * {@link make}. `calldata` holds felts as 0x-prefixed hexadecimal strings.
  *
- * @since 0.12.0
+ * @since 0.13.0
  * @category schemas
  */
-export const StarknetSubmissionIntent = Schema.Struct({
+export const StarknetSubmissionPayload = Schema.Struct({
   calls: Schema.NonEmptyArray(Schema.Struct({
     contractAddress: StarknetAddress,
     entrypoint: Schema.String,
@@ -91,10 +91,10 @@ export const StarknetSubmissionIntent = Schema.Struct({
 })
 
 /**
- * @since 0.12.0
+ * @since 0.13.0
  * @category models
  */
-export type StarknetSubmissionIntent = typeof StarknetSubmissionIntent.Type
+export type StarknetSubmissionPayload = typeof StarknetSubmissionPayload.Type
 
 const ResourceBound = Schema.Struct({ maxAmount: Schema.BigInt, maxPricePerUnit: Schema.BigInt })
 
@@ -205,7 +205,7 @@ export type StarknetSubmissionError = typeof StarknetSubmissionError.Type
  */
 export interface StarknetSubmission extends
   Submission.Submission<
-    StarknetSubmissionIntent,
+    StarknetSubmissionPayload,
     StarknetSubmissionPrepared,
     StarknetSubmissionAttempt,
     StarknetTransactionHash,
@@ -216,7 +216,7 @@ export interface StarknetSubmission extends
 {
   readonly fill: NonNullable<
     Submission.Submission<
-      StarknetSubmissionIntent,
+      StarknetSubmissionPayload,
       StarknetSubmissionPrepared,
       StarknetSubmissionAttempt,
       StarknetTransactionHash,
@@ -475,7 +475,7 @@ export const make = (options: {
 
   return {
     schemas: {
-      intent: StarknetSubmissionIntent,
+      payload: StarknetSubmissionPayload,
       prepared: StarknetSubmissionPrepared,
       attempt: StarknetSubmissionAttempt,
       hash: StarknetTransactionHash,
@@ -483,17 +483,17 @@ export const make = (options: {
       observation: StarknetSubmissionObservation,
       error: StarknetSubmissionError
     },
-    prepare: (intent) =>
+    prepare: (payload) =>
       Effect.flatMap(
         StarknetRelayer.StarknetRelayer,
-        (relayer) => relayer.estimateFees({ address, calls: intent.calls })
+        (relayer) => relayer.estimateFees({ address, calls: payload.calls })
       ),
     lane: () => ({ _tag: "Counter", key: `starknet:${network.chainId}:${address}`, floor }),
-    sign: Effect.fnUntraced(function*({ intent, prepared, sequence }) {
+    sign: Effect.fnUntraced(function*({ payload, prepared, sequence }) {
       const relayer = yield* StarknetRelayer.StarknetRelayer
       const { resourceBounds, tip } = prepared
       return yield* toAttempt(
-        yield* relayer.sign({ signer, calls: intent.calls, nonce: sequence, fees: { resourceBounds, tip } })
+        yield* relayer.sign({ signer, calls: payload.calls, nonce: sequence, fees: { resourceBounds, tip } })
       )
     }),
     broadcast: (attempt) =>
@@ -514,11 +514,11 @@ export const make = (options: {
       const next = sequence === undefined ? observation : (yield* nonceUse(rpc, attempts, sequence)) ?? observation
       return yield* Submission.keepIncluded({ last, next, left: (included) => leftBlock(rpc, included) })
     }),
-    replace: Effect.fnUntraced(function*({ attempts, intent, policy }) {
+    replace: Effect.fnUntraced(function*({ attempts, payload, policy }) {
       const last = Arr.lastNonEmpty(attempts)
       const fees = yield* raisedFees(last.signed, policy)
       const relayer = yield* StarknetRelayer.StarknetRelayer
-      return yield* toAttempt(yield* relayer.sign({ signer, calls: intent.calls, nonce: last.nonce, fees }))
+      return yield* toAttempt(yield* relayer.sign({ signer, calls: payload.calls, nonce: last.nonce, fees }))
     }),
     fill: Effect.fnUntraced(function*({ attempts, policy, sequence }) {
       const rpc = yield* StarknetRpc.StarknetRpc

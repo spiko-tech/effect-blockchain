@@ -24,7 +24,7 @@ const ADDRESS = StarknetAddress.make("0x064b48806902a367c8598f4f95c305e8c1a1acba
 const TOKEN = StarknetAddress.make("0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d")
 const TO = StarknetAddress.make("0x049dfb8ce986e21d354ac93ea65e6a11f639c1934ea253e5ff14ca62eca0f38e")
 
-const intent: StarknetSubmission.StarknetSubmissionIntent = {
+const payload: StarknetSubmission.StarknetSubmissionPayload = {
   calls: [{ contractAddress: TOKEN, entrypoint: "transfer", calldata: [TO, "0x1", "0x0"] }]
 }
 
@@ -103,7 +103,7 @@ const setup = Effect.fnUntraced(function*(network: StarknetNetwork.StarknetNetwo
           type: "INVOKE" as const,
           chainId,
           senderAddress: options.signer.address,
-          // enough to tell two intents apart
+          // enough to tell two payloads apart
           calldata: options.calls.flatMap((call) => [call.contractAddress, ...call.calldata]),
           nonce: options.nonce ?? node.nonce,
           ...fees
@@ -197,7 +197,7 @@ const setup = Effect.fnUntraced(function*(network: StarknetNetwork.StarknetNetwo
   const submission = StarknetSubmission.make({ network: "Starknet", signer })
   // signs the first attempt at nonce 7 and forgets its requests
   const first = Effect.gen(function*() {
-    const attempt = yield* submission.sign({ intent, prepared, sequence: BigInt(7), previous: [] })
+    const attempt = yield* submission.sign({ payload, prepared, sequence: BigInt(7), previous: [] })
     calls.length = 0
     return attempt
   })
@@ -221,11 +221,11 @@ describe("StarknetSubmission", () => {
       "is a Counter keyed by the chain ID and the account, with the pre-confirmed nonce as floor",
       (h) =>
         Effect.gen(function*() {
-          const lane = h.submission.lane(intent)
+          const lane = h.submission.lane(payload)
           expect(lane).toMatchObject({ _tag: "Counter", key: `starknet:SN_MAIN:${ADDRESS}` })
           expect(lane._tag === "Counter" ? yield* lane.floor : undefined).toBe(BigInt(7))
           expect(h.calls).toStrictEqual([`fetchNonce ${ADDRESS}`])
-          // the same lane for another intent of the account
+          // the same lane for another payload of the account
           const other = h.submission.lane({ calls: [{ contractAddress: TO, entrypoint: "ping", calldata: [] }] })
           expect(other).toMatchObject({ _tag: "Counter", key: `starknet:SN_MAIN:${ADDRESS}` })
         })
@@ -234,7 +234,7 @@ describe("StarknetSubmission", () => {
     it.effect("dies when the StarknetRpc serves another network", () =>
       Effect.gen(function*() {
         const h = yield* setup("StarknetSepolia")
-        const lane = h.submission.lane(intent)
+        const lane = h.submission.lane(payload)
         const exit = yield* Effect.exit(
           (lane._tag === "Counter" ? lane.floor : Effect.void).pipe(Effect.provide(h.layer))
         )
@@ -248,7 +248,7 @@ describe("StarknetSubmission", () => {
       "answers the fees of estimateFees for the account, before any nonce is taken",
       (h) =>
         Effect.gen(function*() {
-          expect(yield* h.submission.prepare(intent)).toStrictEqual(prepared)
+          expect(yield* h.submission.prepare(payload)).toStrictEqual(prepared)
           expect(h.calls).toStrictEqual([`estimateFees ${ADDRESS} undefined`])
         })
     )
@@ -259,7 +259,7 @@ describe("StarknetSubmission", () => {
           reason: new StarknetRelayer.SimulationFailed({ error: "u256_sub Overflow" }),
           cause: rpcError("starknet_estimateFee", new JsonRpc.Rejected(), 41)
         })
-        const error = yield* Effect.flip(h.submission.prepare(intent))
+        const error = yield* Effect.flip(h.submission.prepare(payload))
         expect(error).toBe(h.node.estimateError)
         expect(StarknetSubmission.isFinal(error, "prepare")).toBe(true)
       }))
@@ -270,11 +270,11 @@ describe("StarknetSubmission", () => {
       "signs the prepared fees at the allocated nonce with one request to the relayer",
       (h) =>
         Effect.gen(function*() {
-          const attempt = yield* h.submission.sign({ intent, prepared, sequence: BigInt(9), previous: [] })
+          const attempt = yield* h.submission.sign({ payload, prepared, sequence: BigInt(9), previous: [] })
           expect(h.calls).toStrictEqual(["sign"])
           expect(h.signed).toStrictEqual([{
             signer: h.signer,
-            calls: intent.calls,
+            calls: payload.calls,
             nonce: BigInt(9),
             fees: { resourceBounds: prepared.resourceBounds, tip: prepared.tip }
           }])
@@ -309,14 +309,14 @@ describe("StarknetSubmission", () => {
         Effect.gen(function*() {
           const first = yield* h.first
           const second = yield* h.submission.replace({
-            intent,
+            payload,
             prepared,
             attempts: [first],
             policy: yield* policyOf()
           })
           h.node.statuses.set(first.hash, statuses[0])
           h.node.statuses.set(second.hash, statuses[1])
-          const observation = yield* h.submission.observe({ intent, attempts: [first, second], sequence: BigInt(7) })
+          const observation = yield* h.submission.observe({ payload, attempts: [first, second], sequence: BigInt(7) })
           expect(observation).toStrictEqual(expected([first.hash, second.hash]))
           return h
         }))
@@ -354,13 +354,13 @@ describe("StarknetSubmission", () => {
     scenario("reads the confirmed nonce only while no attempt is in a block", (h) =>
       Effect.gen(function*() {
         const attempt = yield* h.first
-        yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })
+        yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })
         expect(h.calls).toStrictEqual(["fetchTransactionStatus", `fetchConfirmedNonce ${ADDRESS}`])
         h.calls.length = 0
         h.node.statuses.set(attempt.hash, { _tag: "Included", block: BigInt(101) })
         // the nonce is used at a later block than the confirmed one: it is not read
         h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
-        expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toMatchObject({
+        expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toMatchObject({
           _tag: "Included"
         })
         expect(h.calls).toStrictEqual(["fetchTransactionStatus"])
@@ -387,7 +387,7 @@ describe("StarknetSubmission", () => {
             deployed: ADDRESS,
             nonce: BigInt(0)
           }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(0) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(0) })).toStrictEqual({
             _tag: "SequenceTaken",
             block: BigInt(100),
             usedBy: FOREIGN
@@ -406,7 +406,7 @@ describe("StarknetSubmission", () => {
             sender: ADDRESS,
             nonce: BigInt(7)
           }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "SequenceTaken",
             block: BigInt(100),
             usedBy: FOREIGN
@@ -429,7 +429,7 @@ describe("StarknetSubmission", () => {
         Effect.gen(function*() {
           const attempt = yield* h.first
           usedAt98(h, [{ hash: attempt.hash, sender: ADDRESS, nonce: BigInt(7) }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "Confirmed",
             hash: attempt.hash,
             block: BigInt(98)
@@ -440,7 +440,7 @@ describe("StarknetSubmission", () => {
             nonce: BigInt(7),
             revertReason: "argent/multicall-failed"
           }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "Failed",
             hash: attempt.hash,
             block: BigInt(98),
@@ -457,7 +457,7 @@ describe("StarknetSubmission", () => {
           h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
           h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(8) : "undeployed"
           h.node.blocks.set(BigInt(98), [{ hash: FOREIGN, sender: ADDRESS, nonce: BigInt(7) }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toMatchObject({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toMatchObject({
             _tag: "SequenceTaken",
             usedBy: FOREIGN
           })
@@ -474,13 +474,13 @@ describe("StarknetSubmission", () => {
           // the nodes keep the state of the last blocks only: the nonce was used before them
           h.node.nonceAt = (block) => block >= BigInt(990) ? BigInt(8) : undefined
           h.node.blocks.set(BigInt(990), [{ hash: "0x1", sender: TO, nonce: BigInt(7) }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "Pending"
           })
           expect(h.calls.filter((call) => call.startsWith("starknet_getNonce"))).toHaveLength(7)
           // no node answers the block
           h.node.nonceAt = (block) => block >= BigInt(98) ? BigInt(8) : BigInt(7)
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "Pending"
           })
           expect(h.calls[h.calls.length - 1]).toBe("starknet_getBlockWithReceipts at 98")
@@ -497,7 +497,7 @@ describe("StarknetSubmission", () => {
             sender: ADDRESS,
             nonce: BigInt(6)
           }])
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "NotFound"
           })
         })
@@ -510,7 +510,7 @@ describe("StarknetSubmission", () => {
           const attempt = yield* h.first
           h.node.confirmed = { nonce: BigInt(8), block: BigInt(2) ** BigInt(80) }
           h.node.nonceAt = () => BigInt(8)
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "NotFound"
           })
           expect(h.calls.filter((call) => call.startsWith("starknet_getNonce"))).toHaveLength(64)
@@ -524,13 +524,13 @@ describe("StarknetSubmission", () => {
         Effect.gen(function*() {
           const attempt = yield* h.first
           h.node.confirmed = { nonce: BigInt(7), block: BigInt(100) }
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) })).toStrictEqual({
             _tag: "NotFound"
           })
           expect(h.calls).toStrictEqual(["fetchTransactionStatus", `fetchConfirmedNonce ${ADDRESS}`])
           h.calls.length = 0
           h.node.confirmed = { nonce: BigInt(8), block: BigInt(100) }
-          expect(yield* h.submission.observe({ intent, attempts: [attempt], sequence: undefined })).toStrictEqual({
+          expect(yield* h.submission.observe({ payload, attempts: [attempt], sequence: undefined })).toStrictEqual({
             _tag: "NotFound"
           })
           expect(h.calls).toStrictEqual(["fetchTransactionStatus"])
@@ -544,7 +544,7 @@ describe("StarknetSubmission", () => {
           const attempt = yield* h.first
           const unavailable = rpcError("starknet_getNonce", new JsonRpc.Unavailable({}))
           const error = yield* Effect.flip(
-            h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7) }).pipe(
+            h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7) }).pipe(
               Effect.provideService(
                 StarknetRelayer.StarknetRelayer,
                 {
@@ -572,7 +572,7 @@ describe("StarknetSubmission", () => {
           Effect.gen(function*() {
             const attempt = yield* h.first
             const last = included(attempt.hash)
-            const observe = h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7), last })
+            const observe = h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7), last })
             // a node behind the block answers no block at that height
             expect(yield* observe).toStrictEqual(last)
             expect(h.calls[h.calls.length - 1]).toBe("starknet_getBlockWithTxHashes at 101")
@@ -590,7 +590,7 @@ describe("StarknetSubmission", () => {
           Effect.gen(function*() {
             const attempt = yield* h.first
             const last = included(attempt.hash)
-            const observe = h.submission.observe({ intent, attempts: [attempt], sequence: BigInt(7), last })
+            const observe = h.submission.observe({ payload, attempts: [attempt], sequence: BigInt(7), last })
             h.node.blocks.set(BigInt(101), [{ hash: FOREIGN }])
             expect(yield* observe).toStrictEqual({ _tag: "NotFound" })
             h.node.statuses.set(attempt.hash, { _tag: "Pending" })
@@ -604,7 +604,7 @@ describe("StarknetSubmission", () => {
           h.node.statuses.set(attempt.hash, { _tag: "Included", block: BigInt(102) })
           expect(
             yield* h.submission.observe({
-              intent,
+              payload,
               attempts: [attempt],
               sequence: BigInt(7),
               last: included(attempt.hash)
@@ -622,14 +622,14 @@ describe("StarknetSubmission", () => {
       policy: Submission.PolicyOptions
     ) {
       const first = yield* h.submission.sign({
-        intent,
+        payload,
         prepared: { ...feesOf(fees.price, fees.tip), overallFee: BigInt(0) },
         sequence: BigInt(7),
         previous: []
       })
       h.calls.length = 0
       const replacement = yield* h.submission.replace({
-        intent,
+        payload,
         prepared,
         attempts: [first],
         policy: yield* policyOf(policy)
@@ -663,7 +663,7 @@ describe("StarknetSubmission", () => {
           })
           // signing sends no request: the relayer is given the nonce and the fees
           expect(h.calls).toStrictEqual(["sign"])
-          expect(h.signed[1]).toMatchObject({ nonce: BigInt(7), calls: intent.calls })
+          expect(h.signed[1]).toMatchObject({ nonce: BigInt(7), calls: payload.calls })
         })
     )
 
@@ -683,7 +683,7 @@ describe("StarknetSubmission", () => {
         })
         expect(raised(replacement)).toStrictEqual({ price: BigInt(3_300), tip: BigInt(1) })
         const policy = yield* policyOf({ feeMultiplier: 1 })
-        const third = yield* h.submission.replace({ intent, prepared, attempts: [first, replacement], policy })
+        const third = yield* h.submission.replace({ payload, prepared, attempts: [first, replacement], policy })
         // the base is the last attempt
         expect(raised(third)).toStrictEqual({ price: BigInt(3_630), tip: BigInt(2) })
       }))
@@ -728,13 +728,13 @@ describe("StarknetSubmission", () => {
       (h) =>
         Effect.gen(function*() {
           const last = yield* h.submission.sign({
-            intent,
+            payload,
             prepared: { ...feesOf(BigInt(3_001), (BigInt(1) << BigInt(64)) - BigInt(2)), overallFee: BigInt(0) },
             sequence: BigInt(7),
             previous: []
           })
           const filling = (policy: Submission.Policy, attempts: ReadonlyArray<typeof last>) =>
-            h.signFiller({ intent, prepared, sequence: BigInt(7), attempts, policy })
+            h.signFiller({ payload, prepared, sequence: BigInt(7), attempts, policy })
           const capReached = { _tag: "Unreplaceable", reason: { _tag: "FeeCapReached" } }
           expect(yield* Effect.flip(filling(yield* policyOf(), [last]))).toMatchObject(capReached)
           // 3750 + 1: the cap bounds the L2 gas price plus the tip, as for `replace`
@@ -751,13 +751,13 @@ describe("StarknetSubmission", () => {
       (h) =>
         Effect.gen(function*() {
           const first = yield* h.submission.sign({
-            intent,
+            payload,
             prepared: { ...feesOf(BigInt(3_001), BigInt(0)), overallFee: BigInt(0) },
             sequence: BigInt(7),
             previous: []
           })
           const second = yield* h.submission.replace({
-            intent,
+            payload,
             prepared,
             attempts: [first],
             policy: yield* policyOf({ feeMultiplier: 2 })
@@ -765,14 +765,14 @@ describe("StarknetSubmission", () => {
           h.calls.length = 0
           // a multiplier of 1 gives the 10% the sequencer asks for
           const filler = yield* h.signFiller({
-            intent,
+            payload,
             prepared,
             sequence: BigInt(7),
             attempts: [first, second],
             policy: yield* policyOf({ feeMultiplier: 1 })
           })
           const raised = yield* h.signFiller({
-            intent,
+            payload,
             prepared,
             sequence: BigInt(7),
             attempts: [first, second],
@@ -811,7 +811,7 @@ describe("StarknetSubmission", () => {
       Effect.gen(function*() {
         // the sequence is ahead of the account's nonce: the estimate would refuse it
         const filler = yield* h.signFiller({
-          intent,
+          payload,
           prepared,
           sequence: BigInt(9),
           attempts: [],
@@ -838,7 +838,7 @@ describe("StarknetSubmission", () => {
           })
           const first = yield* h.first
           const filler = yield* signFiller({
-            intent,
+            payload,
             prepared,
             sequence: BigInt(7),
             attempts: [first],
@@ -916,13 +916,13 @@ describe("StarknetSubmission", () => {
         const { schemas } = h.submission
         const attempt = yield* h.first
         const filler = yield* h.signFiller({
-          intent,
+          payload,
           prepared,
           sequence: BigInt(7),
           attempts: [attempt],
           policy: yield* policyOf()
         })
-        expect(roundTrip(schemas.intent, intent)).toStrictEqual(intent)
+        expect(roundTrip(schemas.payload, payload)).toStrictEqual(payload)
         expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
         expect(roundTrip(schemas.attempt, attempt)).toStrictEqual(attempt)
         expect(roundTrip(schemas.attempt, filler)).toStrictEqual(filler)
@@ -979,7 +979,7 @@ describe("StarknetSubmission", () => {
         const { schemas } = h.submission
         const attempt = yield* h.first
         const filler = yield* h.signFiller({
-          intent,
+          payload,
           prepared,
           sequence: BigInt(7),
           attempts: [attempt],
@@ -1025,7 +1025,7 @@ describe("StarknetSubmission", () => {
           onEvent(event)
         })
       )
-      const outcome = yield* transactions.workflow.execute({ key: "payment-1", intent }).pipe(
+      const outcome = yield* transactions.workflow.execute({ key: "payment-1", payload }).pipe(
         Effect.provide(
           transactions.layer.pipe(
             Layer.provideMerge(WorkflowEngine.layerMemory),

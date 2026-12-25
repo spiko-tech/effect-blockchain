@@ -75,7 +75,7 @@ interface Node {
   readonly url: string
   readonly network: StarknetNetwork.StarknetNetworkInput
   // An account the node predeploys with STRK: it declares the classes, and holds the allowance of a `FailsInBlock`
-  // intent. `undefined` on a node that runs no contract
+  // payload. `undefined` on a node that runs no contract
   readonly funder: { readonly address: StarknetAddress; readonly key: string } | undefined
   // gives `BALANCE` to `address`, in the block being built
   readonly fund: (address: StarknetAddress) => Effect.Effect<void, unknown, StarknetRelayer.StarknetRelayer>
@@ -234,13 +234,13 @@ const fillAnswer = ({ fillerCalls, kind, node }: Options) =>
       network,
       ...(fillerCalls === undefined ? {} : { fillerCalls: fillerCalls(address) })
     })
-    const intent = { calls: [transfer(address, BigInt(0))] as const }
+    const payload = { calls: [transfer(address, BigInt(0))] as const }
     // oxlint's `no-array-fill-with-reference-type` reads `submission.fill(...)` as `Array.prototype.fill`
     const { fill: signFiller } = submission
     return yield* Effect.gen(function*() {
       const filler = yield* signFiller({
-        intent,
-        prepared: yield* submission.prepare(intent),
+        payload,
+        prepared: yield* submission.prepare(payload),
         // the nonce after the deployment
         sequence: BigInt(1),
         attempts: [],
@@ -288,7 +288,7 @@ const open = ({ fillerCalls, kind, node }: Options) =>
       amounts.set(key, amount)
       return amount
     }
-    // the funder lets the account spend `amount` of its STRK: a `FailsInBlock` intent spends that allowance
+    // the funder lets the account spend `amount` of its STRK: a `FailsInBlock` payload spends that allowance
     const ALLOWANCE = BigInt(5)
     const approve = Effect.fnUntraced(function*(amount: bigint) {
       if (funder === undefined) return yield* World.lacking("FailInBlock")
@@ -303,10 +303,10 @@ const open = ({ fillerCalls, kind, node }: Options) =>
       yield* relayer.broadcast(approval)
       yield* executed(approval.hash)
     }, Effect.orDie)
-    const failsInBlock = (intent: StarknetSubmission.StarknetSubmissionIntent) =>
-      intent.calls[0].entrypoint === "transfer_from"
-    const intentOf = (key: string, intent: World.Intent): StarknetSubmission.StarknetSubmissionIntent => {
-      switch (intent) {
+    const failsInBlock = (payload: StarknetSubmission.StarknetSubmissionPayload) =>
+      payload.calls[0].entrypoint === "transfer_from"
+    const payloadOf = (key: string, payload: World.Payload): StarknetSubmission.StarknetSubmissionPayload => {
+      switch (payload) {
         case "Succeeds":
           return { calls: [transfer(to, amountOf(key))] }
         // more STRK than the account holds: the estimate reverts
@@ -354,16 +354,16 @@ const open = ({ fillerCalls, kind, node }: Options) =>
           ...submission,
           broadcast: (attempt) =>
             Effect.tapError(submission.broadcast(attempt), (error) => Effect.sync(() => refused.push(error))),
-          prepare: (intent) =>
-            failsInBlock(intent)
-              ? Effect.andThen(approve(ALLOWANCE), submission.prepare(intent))
-              : submission.prepare(intent)
+          prepare: (payload) =>
+            failsInBlock(payload)
+              ? Effect.andThen(approve(ALLOWANCE), submission.prepare(payload))
+              : submission.prepare(payload)
         },
         policy: workflowPolicy,
         pollInterval: "50 millis",
         retry: Schedule.spaced("50 millis"),
         isFinal: StarknetSubmission.isFinal,
-        intentOf,
+        payloadOf,
         attemptOf: ({ hash, nonce, signed }) => ({ hash, sequence: nonce, fee: feeOf(signed) }),
         answerOf,
         refusals: {
@@ -378,7 +378,7 @@ const open = ({ fillerCalls, kind, node }: Options) =>
             cause: "a broadcast the story makes fail for good"
           })
         },
-        onSigned: (_key, intent) => intent === "FailsInBlock" ? approve(BigInt(0)) : Effect.void,
+        onSigned: (_key, payload) => payload === "FailsInBlock" ? approve(BigInt(0)) : Effect.void,
         layer: Layer.succeedContext(provided),
         direct: Layer.succeedContext(chain),
         until

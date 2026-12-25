@@ -590,9 +590,9 @@ const open = (node: Node) =>
       retry: Schedule.spaced("50 millis"),
       isFinal: EvmSubmission.isFinal,
       // a transfer of ten times the balance of the account is one the node refuses to estimate
-      intentOf: (key, intent): EvmSubmission.EvmIntent => ({
+      payloadOf: (key, payload): EvmSubmission.EvmPayload => ({
         to: TO,
-        value: intent === "FailsAtPrepare" ? balance * BigInt(10) : amountOf(key)
+        value: payload === "FailsAtPrepare" ? balance * BigInt(10) : amountOf(key)
       }),
       attemptOf: ({ fees, hash, nonce }) => ({ hash, sequence: nonce, fee: fees.maxFeePerGas }),
       answerOf,

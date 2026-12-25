@@ -27,7 +27,7 @@
  * const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
  *
  * // succeeds with the outcome once the transaction is final
- * const send = transfers.workflow.execute({ key: "payment-42", intent: { to: "0xabc", amount: BigInt(1) } })
+ * const send = transfers.workflow.execute({ key: "payment-42", payload: { to: "0xabc", amount: BigInt(1) } })
  *
  * // from anywhere that has the engine: stop the submission, or replace attempt 1 now
  * const stop = TransactionWorkflow.cancel(transfers, { key: "payment-42" })
@@ -74,7 +74,7 @@ import * as TransactionHooks from "./TransactionHooks.ts"
 export type Step = Submission.Step
 
 /**
- * How an execution ended, by `_tag`. `attempts` holds every attempt signed for the intent, in order.
+ * How an execution ended, by `_tag`. `attempts` holds every attempt signed for the payload, in order.
  *
  * - `Confirmed`: the attempt `hash` succeeded in `block`. It can be any of `attempts`, an older one mined after its
  *   replacement or after a cancel included.
@@ -162,7 +162,7 @@ export const Outcome = <A, Hash, Reason, E>(schemas: {
  */
 export interface Options<
   Name extends string,
-  Intent,
+  Payload,
   Prepared,
   A extends Submission.Attempt<Hash, unknown>,
   Hash,
@@ -175,7 +175,7 @@ export interface Options<
    * are in flight: a breaking change of a `Submission` schema ships under a new name.
    */
   readonly name: Name
-  readonly submission: Submission.Submission<Intent, Prepared, A, Hash, Reason, E, R>
+  readonly submission: Submission.Submission<Payload, Prepared, A, Hash, Reason, E, R>
   readonly policy: Submission.Policy
   /** How often `observe` is read while nothing changes, 2 seconds by default. */
   readonly pollInterval?: Duration.Input | undefined
@@ -201,15 +201,15 @@ export interface Options<
 }
 
 /**
- * The payload of an execution: the business `key`, which is its idempotency key, and the `intent` to send. A second
- * execution with the same `key` joins the first one and its `intent` is ignored.
+ * What an execution takes: the business `key`, which is its idempotency key, and the `payload` to send. A second
+ * execution with the same `key` joins the first one and its `payload` is ignored.
  *
- * @since 0.1.0
+ * @since 0.2.0
  * @category models
  */
-export interface Payload<Intent> {
+export interface Input<Payload> {
   readonly key: string
-  readonly intent: Intent
+  readonly payload: Payload
 }
 
 /**
@@ -220,7 +220,7 @@ export interface Payload<Intent> {
  */
 export interface TransactionWorkflow<
   Name extends string,
-  Intent,
+  Payload,
   A extends Submission.Attempt<Hash, unknown>,
   Hash,
   Reason,
@@ -228,13 +228,13 @@ export interface TransactionWorkflow<
   R
 > {
   /**
-   * The workflow: `workflow.execute({ key, intent })` succeeds with the {@link Outcome}, and with
+   * The workflow: `workflow.execute({ key, payload })` succeeds with the {@link Outcome}, and with
    * `{ discard: true }` it returns the execution id at once. It carries `Workflow.SuspendOnFailure`, so a failure,
    * which is a defect or a bad deploy, suspends the execution until `workflow.resume`.
    */
   readonly workflow: Workflow.Workflow<
     Name,
-    Schema.Struct<{ readonly key: Schema.String; readonly intent: Schema.Codec<Intent, unknown> }>,
+    Schema.Struct<{ readonly key: Schema.String; readonly payload: Schema.Codec<Payload, unknown> }>,
     Schema.Codec<Outcome<A, Hash, Reason, E>, unknown>,
     Schema.Never
   >
@@ -388,7 +388,7 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  */
 export const make = <
   const Name extends string,
-  Intent,
+  Payload,
   Prepared,
   A extends Submission.Attempt<Hash, unknown>,
   Hash,
@@ -396,8 +396,8 @@ export const make = <
   E = never,
   R = never
 >(
-  options: Options<Name, Intent, Prepared, A, Hash, Reason, E, R>
-): TransactionWorkflow<Name, Intent, A, Hash, Reason, E, R> => {
+  options: Options<Name, Payload, Prepared, A, Hash, Reason, E, R>
+): TransactionWorkflow<Name, Payload, A, Hash, Reason, E, R> => {
   const { name, policy, submission } = options
   const { schemas } = submission
   const pollInterval = Duration.fromInputUnsafe(options.pollInterval ?? Duration.seconds(2))
@@ -413,13 +413,13 @@ export const make = <
   type Running = R | WorkflowEngine.WorkflowEngine | WorkflowEngine.WorkflowInstance
 
   const workflow = Workflow.make(name, {
-    payload: { key: Schema.String, intent: schemas.intent },
+    payload: { key: Schema.String, payload: schemas.payload },
     idempotencyKey: (payload) => payload.key,
     success: Outcome(schemas),
     annotations: Context.make(Workflow.SuspendOnFailure, true)
   })
 
-  // the execution id only reads the tag and the key: a workflow of the same tag gives it without an intent
+  // the execution id only reads the tag and the key: a workflow of the same tag gives it without a payload
   const keyed = Workflow.make(name, { payload: { key: Schema.String }, idempotencyKey: (payload) => payload.key })
 
   const stepResult = <T>(value: Schema.Codec<T, unknown>): Schema.Codec<StepResult<T, E>, unknown> =>
@@ -504,10 +504,10 @@ export const make = <
 
   const cancelArm = Effect.as(DurableDeferred.await(CancelSignal), { _tag: "Cancel" as const })
 
-  const submit = Effect.fnUntraced(function*({ intent, key }: Payload<Intent>) {
+  const submit = Effect.fnUntraced(function*({ payload, key }: Input<Payload>) {
     const sequencer = yield* Sequencer.Sequencer
     const hooks = yield* TransactionHooks.TransactionHooks
-    const lane = submission.lane(intent)
+    const lane = submission.lane(payload)
     const fill = lane._tag === "Counter" ? submission.fill : undefined
     // two workflows can share a business key: the execution id names the allocation of this one
     const allocation = { lane, key: (yield* WorkflowEngine.WorkflowInstance).executionId }
@@ -578,7 +578,7 @@ export const make = <
       return { _tag: "Abandoned", cause, attempts, sequence: disposition, filler } satisfies Result
     })
 
-    const preparing = yield* step("prepare", "prepare", schemas.prepared, submission.prepare(intent))
+    const preparing = yield* step("prepare", "prepare", schemas.prepared, submission.prepare(payload))
     if (preparing._tag === "Cancelled") {
       end({ _tag: "Cancelled" })
       return yield* ended("None")
@@ -615,7 +615,7 @@ export const make = <
     const startFiller = Effect.fnUntraced(function*() {
       if (fill === undefined || sequence === undefined || fillClosed) return false
       fillFailedAt = undefined
-      const signed = yield* signing(numbered("fill"), fill({ intent, prepared, sequence, attempts, policy }))
+      const signed = yield* signing(numbered("fill"), fill({ payload, prepared, sequence, attempts, policy }))
       if (signed._tag === "StepFailed" && !isFinal(signed.error, "sign")) {
         fillFailedAt = signed.at
         return false
@@ -680,7 +680,7 @@ export const make = <
         `sign/${number}`,
         "sign",
         schemas.attempt,
-        submission.sign({ intent, prepared, sequence, previous: [...attempts] })
+        submission.sign({ payload, prepared, sequence, previous: [...attempts] })
       )
       if (signed._tag === "Cancelled") {
         end({ _tag: "Cancelled" })
@@ -723,7 +723,7 @@ export const make = <
       }
       const result = yield* signing(
         numbered("replace"),
-        submission.replace({ intent, prepared, attempts: current, policy })
+        submission.replace({ payload, prepared, attempts: current, policy })
       )
       if (result._tag === "Unreplaceable" && result.reason === "FeeCapReached") {
         replacing = false
@@ -758,7 +758,7 @@ export const make = <
         execute: Effect.gen(function*() {
           while (true) {
             // a defect suspends the execution, and `workflow.resume` runs this activity again
-            const next = yield* submission.observe({ intent, attempts: all, sequence, last: from }).pipe(
+            const next = yield* submission.observe({ payload, attempts: all, sequence, last: from }).pipe(
               Effect.retry({ schedule: retry, while: (error) => !isFinal(error, "observe") }),
               Effect.orDie
             )
@@ -915,7 +915,7 @@ export const make = <
 
   // The last activity: the engine cannot list completed executions, so the retention job reads this index. Without
   // a `Retention` in the context of the layer, nothing is stored and the journal is kept
-  const execute = Effect.fnUntraced(function*(payload: Payload<Intent>, executionId: string) {
+  const execute = Effect.fnUntraced(function*(payload: Input<Payload>, executionId: string) {
     const outcome = yield* submit(payload)
     const retention = yield* Effect.serviceOption(Retention.Retention)
     if (Option.isSome(retention)) {

@@ -18,7 +18,7 @@
  * const submission = SolanaSubmission.make({ signer })
  *
  * // plain data: the application stores it, and a workflow journals it
- * const intent: SolanaSubmission.SolanaIntent = {
+ * const payload: SolanaSubmission.SolanaPayload = {
  *   instructions: [{
  *     programAddress: SYSTEM_PROGRAM_ADDRESS,
  *     accounts: [{ address: signer.address, signer: true, writable: true }],
@@ -29,11 +29,11 @@
  * // needs a `SolanaRelayer`
  * const program = Effect.gen(function*() {
  *   // instructions that would fail stop here, before anything is signed
- *   const prepared = yield* submission.prepare(intent)
- *   const attempt = yield* submission.sign({ intent, prepared, sequence: undefined, previous: [] })
+ *   const prepared = yield* submission.prepare(payload)
+ *   const attempt = yield* submission.sign({ payload, prepared, sequence: undefined, previous: [] })
  *   // store `attempt` here, before the broadcast
  *   yield* submission.broadcast(attempt)
- *   const observation = yield* submission.observe({ intent, attempts: [attempt], sequence: undefined })
+ *   const observation = yield* submission.observe({ payload, attempts: [attempt], sequence: undefined })
  *   return Submission.isFinal(observation)
  * })
  * ```
@@ -91,20 +91,20 @@ export type SolanaInstruction = typeof SolanaInstruction.Type
 
 /**
  * What to send: the `instructions` of one transaction, in order. The account that pays and signs is the `signer` of
- * {@link make}, not a part of the intent.
+ * {@link make}, not a part of the payload.
  *
- * @since 0.14.0
+ * @since 0.15.0
  * @category schemas
  */
-export const SolanaIntent = Schema.Struct({
+export const SolanaPayload = Schema.Struct({
   instructions: Schema.NonEmptyArray(SolanaInstruction)
 })
 
 /**
- * @since 0.14.0
+ * @since 0.15.0
  * @category models
  */
-export type SolanaIntent = typeof SolanaIntent.Type
+export type SolanaPayload = typeof SolanaPayload.Type
 
 /**
  * What `prepare` answers: the `SolanaRelayer.SolanaComputeBudget` of `estimateFees`. `fees.computeUnitPrice` is in
@@ -228,7 +228,7 @@ export type SolanaSubmissionError = typeof SolanaSubmissionError.Type
  */
 export interface SolanaSubmission extends
   Submission.Submission<
-    SolanaIntent,
+    SolanaPayload,
     SolanaPrepared,
     SolanaAttempt,
     SolanaTransactionHash,
@@ -334,7 +334,7 @@ export const make = (options: {
   })
 
   const signWith = Effect.fnUntraced(function*(
-    intent: SolanaIntent,
+    payload: SolanaPayload,
     computeUnitLimit: number,
     price: bigint,
     previous: ReadonlyArray<SolanaAttempt>
@@ -343,7 +343,7 @@ export const make = (options: {
     const { blockhashSlot, hash, lastValidBlockHeight, signed } = yield* relayer.sign({
       signer,
       cosigners,
-      instructions: intent.instructions,
+      instructions: payload.instructions,
       computeUnitLimit,
       fees: { computeUnitPrice: price }
     })
@@ -364,7 +364,7 @@ export const make = (options: {
 
   return {
     schemas: {
-      intent: SolanaIntent,
+      payload: SolanaPayload,
       prepared: SolanaPrepared,
       attempt: SolanaAttempt,
       hash: SolanaTransactionHash,
@@ -372,9 +372,9 @@ export const make = (options: {
       observation: SolanaObservation,
       error: SolanaSubmissionError
     },
-    prepare: Effect.fnUntraced(function*(intent) {
+    prepare: Effect.fnUntraced(function*(payload) {
       // the simulation verifies no signature: without this check the missing signer would only fail `sign`, forever
-      for (const instruction of intent.instructions) {
+      for (const instruction of payload.instructions) {
         for (const account of instruction.accounts ?? []) {
           if (account.signer === true && !signers.has(account.address)) {
             return yield* new SolanaSignerError({
@@ -384,10 +384,10 @@ export const make = (options: {
         }
       }
       const relayer = yield* SolanaRelayer.SolanaRelayer
-      return yield* relayer.estimateFees({ address: signer.address, instructions: intent.instructions })
+      return yield* relayer.estimateFees({ address: signer.address, instructions: payload.instructions })
     }),
     lane: () => ({ _tag: "None" }),
-    sign: Effect.fnUntraced(function*({ intent, prepared, previous }) {
+    sign: Effect.fnUntraced(function*({ payload, prepared, previous }) {
       // two transactions of the same instructions with different blockhashes can both land
       const live = yield* unexpired(previous)
       if (live !== undefined) return yield* new SolanaAttemptNotExpired(live)
@@ -395,7 +395,7 @@ export const make = (options: {
         (highest, attempt) => BigInt_.max(highest, attempt.computeUnitPrice),
         prepared.fees.computeUnitPrice
       )
-      return yield* signWith(intent, prepared.computeUnitLimit, price, previous)
+      return yield* signWith(payload, prepared.computeUnitLimit, price, previous)
     }),
     broadcast: (attempt) =>
       Effect.flatMap(
@@ -416,7 +416,7 @@ export const make = (options: {
         ),
         Submission.observationOf
       ),
-    replace: Effect.fnUntraced(function*({ attempts, intent, policy, prepared }) {
+    replace: Effect.fnUntraced(function*({ attempts, payload, policy, prepared }) {
       // nothing ties two attempts together: a replacement is safe only when no earlier attempt can land
       if ((yield* unexpired(attempts)) !== undefined) {
         return yield* new Submission.Unreplaceable({ reason: new Submission.NotReplaceableYet() })
@@ -428,7 +428,7 @@ export const make = (options: {
           ? MAX_COMPUTE_UNIT_PRICE
           : BigInt_.min(policy.feeCap, MAX_COMPUTE_UNIT_PRICE)
       })
-      return yield* signWith(intent, prepared.computeUnitLimit, price, attempts)
+      return yield* signWith(payload, prepared.computeUnitLimit, price, attempts)
     })
   }
 }

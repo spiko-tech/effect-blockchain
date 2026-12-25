@@ -13,7 +13,7 @@ interface RpcError {
 interface Rpc {
   readonly _: unique symbol
 }
-interface Intent {
+interface Payload {
   readonly to: string
 }
 type Hex = `0x${string}`
@@ -22,7 +22,7 @@ interface NonceAttempt extends Submission.Attempt<Hex, Hex> {
 }
 
 declare const submission: Submission.Submission<
-  Intent,
+  Payload,
   { readonly gas: bigint },
   NonceAttempt,
   Hex,
@@ -30,14 +30,14 @@ declare const submission: Submission.Submission<
   RpcError,
   Rpc
 >
-declare const infallible: Submission.Submission<Intent, { readonly gas: bigint }, NonceAttempt, Hex>
+declare const infallible: Submission.Submission<Payload, { readonly gas: bigint }, NonceAttempt, Hex>
 declare const policy: Submission.Policy
 
 describe("TransactionWorkflow", () => {
   const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
 
   it("succeeds with an outcome in the types of the chain, and never fails", () => {
-    expect(transfers.workflow.execute({ key: "payment-1", intent: { to: "0xabc" } })).type.toBe<
+    expect(transfers.workflow.execute({ key: "payment-1", payload: { to: "0xabc" } })).type.toBe<
       Effect.Effect<
         TransactionWorkflow.Outcome<NonceAttempt, Hex, string, RpcError>,
         never,

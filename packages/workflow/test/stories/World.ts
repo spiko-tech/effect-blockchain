@@ -211,7 +211,7 @@ export type Answer = "Accepted" | "ReplacementUnderpriced" | "InvalidSequence" |
 
 // What the transaction of a business key does. `FailsInBlock` needs `FailInBlock`, and `FailsAtPrepare` needs
 // `FailAtPrepare`
-export type Intent = "Succeeds" | "FailsInBlock" | "FailsAtPrepare"
+export type Payload = "Succeeds" | "FailsInBlock" | "FailsAtPrepare"
 
 // What an injected broadcast does. `Retryable`: the node did not take the transaction, and the error is not final.
 // `AnswerLost`: the node took it, and the same error is answered. `Final`: the node did not take it, and the
@@ -271,7 +271,7 @@ export interface Session {
   // twice joins the execution it already has
   readonly start: (
     key: string,
-    options?: { readonly holdBeforeBroadcast?: boolean | undefined; readonly intent?: Intent | undefined }
+    options?: { readonly holdBeforeBroadcast?: boolean | undefined; readonly payload?: Payload | undefined }
   ) => Effect.Effect<void>
   readonly release: (key: string) => Effect.Effect<void>
   // Runs the effect once, when the sequencer is next asked for a sequence and before it reads the chain: `prepare` is
