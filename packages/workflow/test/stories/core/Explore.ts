@@ -89,12 +89,10 @@ export interface Options {
   readonly steps?: number | undefined
   // the most shrinking candidates played after a failure, 500 by default
   readonly shrinks?: number | undefined
-  // the `Replay` line of a report: plays that sequence alone. The other options are then ignored
-  readonly replay?: string | undefined
 }
 
 // The options a run reads from the environment, over `defaults`: `STORY_EXPLORE_RUNS`, `STORY_EXPLORE_SEED` (a number,
-// or `random`), `STORY_EXPLORE_STEPS` and `STORY_EXPLORE_REPLAY`
+// or `random`) and `STORY_EXPLORE_STEPS`
 export const optionsFromEnvironment = (
   defaults: Options = {},
   environment: Record<string, string | undefined> = globalThis.process?.env ?? {}
@@ -106,13 +104,11 @@ export const optionsFromEnvironment = (
     if (!Number.isSafeInteger(number) || number < 0) throw new Error(`${name} is not a natural number: ${value}`)
     return number
   }
-  const replay = environment["STORY_EXPLORE_REPLAY"]
   return {
     runs: natural("STORY_EXPLORE_RUNS") ?? defaults.runs,
     seed: environment["STORY_EXPLORE_SEED"] === "random" ? "random" : natural("STORY_EXPLORE_SEED") ?? defaults.seed,
     steps: natural("STORY_EXPLORE_STEPS") ?? defaults.steps,
-    shrinks: defaults.shrinks,
-    replay: replay === undefined || replay === "" ? defaults.replay : replay
+    shrinks: defaults.shrinks
   }
 }
 
@@ -304,27 +300,16 @@ export interface Failed<Config> {
   // the shrunk sequence, without the steps a precondition skipped: what `replay` takes
   readonly sequence: Sequence<Config>
   readonly failure: Failure
-  // what `Options.replay` takes to play the shrunk sequence again
-  readonly replay: string
   readonly report: string
   readonly leftOut: ReadonlyArray<string>
 }
 
 export type Explored<Config> = Passed | Failed<Config>
 
-// The parts of a `Replay` line, `<longest sequence>/<seed>/<token of effect/Arbitrary>`. The token is opaque: it is
-// given back to `effect/Arbitrary` as it is, and the line carries what the report tells beside it
-const replayOf = (line: string) => {
-  const [, steps, seed, token] = /^(\d+)\/(-?\d+)\/(.*)$/s.exec(line) ?? []
-  return steps === undefined || seed === undefined || token === undefined
-    ? undefined
-    : { token, seed: Number(seed), steps: Number(steps) }
-}
-
 const int = (maximum: number) => Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum })))
 
 // Generates sequences and plays each of them. It answers the first one that breaks an invariant, shrunk, with its
-// report: the steps as a story, the invariant, the seed, the `Replay` line and the sequence as a fixed test
+// report: the steps as a story, the invariant, the seed and the sequence as a fixed test
 export const explore = <Capability extends string, World, Config, Session, State>(
   exploration: Exploration<Capability, World, Config, Session, State>,
   world: Story.Capabilities<Capability>,
@@ -333,17 +318,8 @@ export const explore = <Capability extends string, World, Config, Session, State
   Effect.gen(function*() {
     const { actions, leftOut } = actionsOf(exploration, world)
     if (actions.length === 0) return yield* Effect.die(new Error(`${world.name} can run no action`))
-    // a replay carries the longest sequence and the seed of the run that found it: the same token names another
-    // sequence under another length
-    const replayed = options.replay === undefined ? undefined : replayOf(options.replay)
-    if (options.replay !== undefined && replayed === undefined) {
-      return yield* Effect.die(
-        new Error(`${options.replay} is not the \`Replay\` line of a report: <longest sequence>/<seed>/<token>`)
-      )
-    }
-    const seed = replayed?.seed ??
-      (options.seed === "random" ? Math.floor(Math.random() * 0x1_0000_0000) : options.seed ?? 1)
-    const steps = replayed?.steps ?? options.steps ?? 30
+    const seed = options.seed === "random" ? Math.floor(Math.random() * 0x1_0000_0000) : options.seed ?? 1
+    const steps = options.steps ?? 30
     // one index per unit of weight: an action is drawn as often as its weight says
     const drawn = actions.flatMap((action, index) => Array.from({ length: action.weight ?? 1 }, () => index))
     const step = Arbitrary.flatMap(int(drawn.length - 1), (index): Arbitrary.Arbitrary<Step> => {
@@ -369,21 +345,10 @@ export const explore = <Capability extends string, World, Config, Session, State
           }
           return played.failure === undefined
         }),
-      replayed === undefined
-        ? { runs: options.runs ?? 100, seed, size: steps, maxShrinks: options.shrinks ?? 500 }
-        : { replay: replayed.token }
+      { runs: options.runs ?? 100, seed, size: steps, maxShrinks: options.shrinks ?? 500 }
     )
     if (result._tag === "Passed") {
       return { _tag: "Passed", seed, runs: result.runs, steps: ran, skipped, leftOut } satisfies Passed
-    }
-    if (options.replay !== undefined && result._tag === "ReplayMismatch") {
-      // the token is a path in what the generator draws: it names the same sequence only for the same actions
-      return yield* Effect.die(
-        new Error(
-          `the sequence of ${options.replay} breaks no invariant of ${exploration.name} on ${world.name}: either ` +
-            "it is fixed, or the actions changed since the report, which the fixed test of the report does not depend on"
-        )
-      )
     }
     if (result._tag !== "Falsified") {
       return yield* Effect.die(
@@ -411,7 +376,6 @@ export const explore = <Capability extends string, World, Config, Session, State
       "",
       `Found by sequence ${result.runs} of seed ${seed}, and shrunk ${result.shrinks} times from ` +
       `${result.initialInput.steps.length} steps.`,
-      `Replay: ${steps}/${seed}/${result.replay}`,
       "As a fixed test:",
       printSequence(sequence)
     ].join("\n")
@@ -422,7 +386,6 @@ export const explore = <Capability extends string, World, Config, Session, State
       shrinks: result.shrinks,
       sequence,
       failure,
-      replay: `${steps}/${seed}/${result.replay}`,
       report,
       leftOut
     } satisfies Failed<Config>
