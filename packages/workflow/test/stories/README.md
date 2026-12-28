@@ -352,11 +352,10 @@ STORY_EXPLORE_RUNS=20000 STORY_EXPLORE_SEED=random \
 
 ### Replaying a counterexample
 
-The report of a failing run ends with the three ways to play it again:
+The report of a failing run ends with the two ways to play it again:
 
 ```
 Found by sequence 17200 of seed 100, and shrunk 7 times from 16 steps.
-Replay: 30/100/[0,"100",17199,26,[3,21,12,14,26,30,20],"ReturnedFalse"]
 As a fixed test:
 {
   config: { confirmations: 0, rebroadcastAfter: 4, replaceAfter: 6, feeMultiplier: 1.1, feeCapPercent: null, maxAttempts: 5 },
@@ -371,12 +370,8 @@ As a fixed test:
 - The fixed test: paste the object into `exploration/found.ts` with a name and what it showed. It then runs as one test
   per lane, alone with `-t "<its name>"`, and it depends on the names and the arguments of its actions only. A sequence
   of a bug that is not fixed yet takes a `skip` with the reason in the list given to `replay`.
-- The `Replay` line: `STORY_EXPLORE_REPLAY='<the line>' pnpm vitest run
-  packages/workflow/test/TransactionWorkflow.exploration.test.ts -t "<lane> lane"` plays the shrunk sequence again, on
-  the commit that found it: the line is a path in what the generator draws, and names another sequence once an action
-  is added or changed. It carries the longest sequence and the seed of its run in front of the token of
-  `effect/Arbitrary`, which is given back as it is, so no other variable is needed.
-- The seed: `STORY_EXPLORE_SEED=100 STORY_EXPLORE_RUNS=20000` finds the sequence again, on the same commit.
+- The seed: `STORY_EXPLORE_SEED=100 STORY_EXPLORE_RUNS=20000` finds the sequence again, on the same commit and with the
+  same `STORY_EXPLORE_STEPS`.
 
 When the bug is in `src`, also write it as a story in the file of its behaviour family: the story runs on the real
 nodes, and the fixed sequence does not.
