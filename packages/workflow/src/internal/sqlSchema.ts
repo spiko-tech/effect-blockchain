@@ -8,6 +8,7 @@ export const defaultPrefix = "transaction_workflow"
 /** @internal */
 export const tables = (prefix: string = defaultPrefix) => ({
   allocations: `${prefix}_allocations`,
+  attempts: `${prefix}_attempts`,
   executions: `${prefix}_executions`,
   migrations: `${prefix}_migrations`
 })
@@ -76,9 +77,47 @@ export const loader = (prefix: string = defaultPrefix): Migrator.Loader => {
         CREATE INDEX IF NOT EXISTS ${sql(`${names.executions}_completed_idx`)}
         ON ${executions} (completed_at, workflow, execution_id)
       `
+    }),
+    "0002_create_attempts": Effect.gen(function*() {
+      const sql = (yield* SqlClient.SqlClient).withoutTransforms()
+      // One row per signed transaction of a submission, at its position among them. The primary key is the
+      // compare-and-set: a second transaction signed for a position is never stored. `hash` and `attempt` are the
+      // JSON of the schemas of the `Submission`, and `recorded_at` is in Unix milliseconds
+      yield* sql`
+        CREATE TABLE IF NOT EXISTS ${sql(names.attempts)} (
+          submission_key TEXT NOT NULL,
+          position INT NOT NULL,
+          kind VARCHAR(16) NOT NULL,
+          hash TEXT NOT NULL,
+          attempt TEXT NOT NULL,
+          recorded_at BIGINT NOT NULL,
+          PRIMARY KEY (submission_key, position)
+        )
+      `
     })
   })
 }
+
+// A layer built with `migrate: false` on tables of an earlier version would fail at its first signature
+/** @internal */
+export const requireMigrated = (prefix: string = defaultPrefix): Effect.Effect<void, never, SqlClient.SqlClient> =>
+  Effect.andThen(
+    requirePostgres,
+    Effect.flatMap(SqlClient.SqlClient, (client) => {
+      const sql = client.withoutTransforms()
+      return Effect.mapError(
+        sql`SELECT 1 FROM ${sql(tables(prefix).attempts)} LIMIT 0`,
+        (cause) =>
+          new Error(
+            `@effect-blockchain/workflow: the table ${
+              tables(prefix).attempts
+            } cannot be read. With \`migrate: false\`, ` +
+              "run `Migrations.run` before the runners start",
+            { cause }
+          )
+      )
+    })
+  ).pipe(Effect.asVoid, Effect.orDie)
 
 /** @internal */
 export const migrate = (prefix: string = defaultPrefix): Effect.Effect<void, never, SqlClient.SqlClient> =>

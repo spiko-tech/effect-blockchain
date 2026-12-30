@@ -11,26 +11,17 @@ import type * as Shared from "../World.ts"
 import type * as Wire from "./Wire.ts"
 
 // The capabilities of the transaction layer, which a world of a node declares for both kinds of stories, and
-// `FencedRunners`: a runner that lost its executions to another one writes nothing more to their journal
+// `FencedRunners`: a runner that lost its executions to another one signs nothing of its own for them, and every
+// runner continues an execution from the same attempts
 export type Capability = Shared.Capability | "FencedRunners"
 
-// Adds `FencedRunners` to the capabilities of a node. It is a property of the engine of the runners, and it is
-// absent: `STORY_CRASH_UNFENCED` declares it present, to run its stories while working on it
+// Adds `FencedRunners` to the capabilities of a node. It is a property of the workflow, whatever the node
 export const withEngine = (
   declaration: Pick<Core.Capabilities<Shared.Capability>, "capabilities" | "absent">
-): Pick<Core.Capabilities<Capability>, "capabilities" | "absent"> =>
-  process.env.STORY_CRASH_UNFENCED !== undefined
-    ? { capabilities: new Set<Capability>([...declaration.capabilities, "FencedRunners"]), absent: declaration.absent }
-    : {
-      capabilities: declaration.capabilities,
-      absent: {
-        ...declaration.absent,
-        FencedRunners: "`ClusterWorkflowEngine` of effect 4.2.0 does not fence a runner that stopped for longer than " +
-          "`shardLockExpiration` and runs again: it still writes to the journal of an execution another runner " +
-          "took, and a later replay honours one `bump` twice (about 1 run in 9 on a busy machine). " +
-          "`STORY_CRASH_UNFENCED=1` runs the story"
-      }
-    }
+): Pick<Core.Capabilities<Capability>, "capabilities" | "absent"> => ({
+  capabilities: new Set<Capability>([...declaration.capabilities, "FencedRunners"]),
+  absent: declaration.absent
+})
 
 // the accounts of a session. A key names its account before a slash, as `bob/payment-1`, and is of `alice` otherwise
 export const accounts = ["alice", "bob"] as const
@@ -152,6 +143,10 @@ export interface Session {
   // SIGSTOP and SIGCONT: the process stays, runs nothing, and keeps its connections until the other side closes them
   readonly freezeRunner: (runner: number) => Effect.Effect<void>
   readonly wakeRunner: (runner: number) => Effect.Effect<void>
+  // Releases the claims on the messages of the execution of `key` that no runner answered, as 10 minutes do: the
+  // runner that holds the execution reads them at its next poll (effect 4.2.0, `tenMinutesAgo` in
+  // `cluster/SqlMessageStorage.ts`)
+  readonly releaseClaims: (key: string) => Effect.Effect<void>
   // the runners alive, in the order they started
   readonly runners: () => ReadonlyArray<number>
   // what a runner printed

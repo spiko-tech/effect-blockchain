@@ -306,6 +306,11 @@ export const make = Effect.fnUntraced(function*(options: FleetOptions) {
       runner.process.kill("SIGKILL")
     })
 
+  // SIGSTOP and SIGCONT: the process stays and runs nothing, and its connections stay open until the other side
+  // closes them
+  const signal = (pid: number, name: "SIGSTOP" | "SIGCONT") =>
+    Effect.sync(() => void runners.get(pid)?.process.kill(name))
+
   const payload = (key: string) => ({ key, payload: { sender: "alice", id: key, outcome: "Success" as const } })
 
   const hookRows = (key?: string) =>
@@ -326,6 +331,18 @@ export const make = Effect.fnUntraced(function*(options: FleetOptions) {
     run,
     start,
     kill,
+    freeze: (pid: number) => signal(pid, "SIGSTOP"),
+    wake: (pid: number) => signal(pid, "SIGCONT"),
+    // the transactions the sequencer recorded for a key, in order
+    attempts: (key: string) =>
+      Effect.orDie(Effect.flatMap(
+        run(transactions.executionId(key)),
+        (id) =>
+          sql<{ readonly position: number; readonly kind: string; readonly hash: string }>`
+            SELECT position, kind, hash FROM transaction_workflow_attempts
+            WHERE submission_key = ${id} ORDER BY position
+          `
+      )),
     alive: () =>
       [...runners].filter(([, runner]) => runner.process.exitCode === null && runner.process.signalCode === null)
         .map(([pid]) => pid),

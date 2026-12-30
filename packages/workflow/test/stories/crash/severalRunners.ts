@@ -244,8 +244,7 @@ export const crashLoop = (runners: number): ReadonlyArray<Story.Story> =>
 const joinAt = ({ when }: Story.Steps, address: number) => Effect.as(when.aRunnerStartsAt(address), address)
 
 // One of `runners` runners stops running for longer than `shardLockExpiration` and runs again once another one took
-// its execution, as `twoRunnersAlive` of `restarts.ts` with the other runners already alive. It needs
-// `FencedRunners`, which no engine has: `STORY_CRASH_UNFENCED=1` runs it
+// its execution, as `twoRunnersAlive` of `restarts.ts` with the other runners already alive
 export const stoppedBeyondTheLock = (runners: number): Story.Story =>
   Story.story(
     `sends one replacement when one of ${runners} runners stops running for longer than the shard lock expiration ` +

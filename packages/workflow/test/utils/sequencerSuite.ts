@@ -191,4 +191,98 @@ export const suite = (makeLayer: () => Layer.Layer<Sequencer.Sequencer>) => {
       expect(yield* sequencer.prune(later)).toBe(0)
       expect(yield* sequencer.allocate({ lane, key: "a" })).toBe(BigInt(7))
     }))
+
+  const signed = (hash: string, kind: Sequencer.AttemptKind = "Sign"): Sequencer.RecordedAttempt => ({
+    kind,
+    hash,
+    attempt: `{"hash":"${hash}"}`
+  })
+
+  test("answers the first transaction recorded for a position to every later caller", (sequencer) =>
+    Effect.gen(function*() {
+      expect(yield* sequencer.record({ key: "a", position: 1, attempt: signed("h1"), previous: [] }))
+        .toStrictEqual(signed("h1"))
+      // the same step ran again and signed other bytes
+      expect(yield* sequencer.record({ key: "a", position: 1, attempt: signed("other"), previous: [] }))
+        .toStrictEqual(signed("h1"))
+      // the kind stored is answered too: the caller sees that another step signed the position
+      expect(yield* sequencer.record({ key: "a", position: 1, attempt: signed("filler", "Fill"), previous: [] }))
+        .toStrictEqual(signed("h1"))
+      // another key has its own positions
+      expect(yield* sequencer.record({ key: "b", position: 1, attempt: signed("other"), previous: [] }))
+        .toStrictEqual(signed("other"))
+    }))
+
+  test("records a replacement after the attempts the caller holds, and refuses another history", (sequencer) =>
+    Effect.gen(function*() {
+      yield* sequencer.record({ key: "a", position: 1, attempt: signed("h1"), previous: [] })
+      const replacement = signed("h2", "Replace")
+      expect(yield* sequencer.record({ key: "a", position: 2, attempt: replacement, previous: [signed("h1")] }))
+        .toStrictEqual(replacement)
+      // a runner that holds another first attempt signs nothing the others continue from
+      expect(
+        yield* Effect.flip(
+          sequencer.record({ key: "a", position: 2, attempt: signed("x2", "Replace"), previous: [signed("x1")] })
+        )
+      ).toStrictEqual(new Sequencer.AttemptsDiverged({ key: "a", position: 1 }))
+      expect(
+        yield* Effect.flip(
+          sequencer.record({
+            key: "a",
+            position: 3,
+            attempt: signed("x3", "Replace"),
+            previous: [signed("h1"), signed("x2", "Replace")]
+          })
+        )
+      ).toStrictEqual(new Sequencer.AttemptsDiverged({ key: "a", position: 2 }))
+      // nothing of the refused history is stored
+      expect(
+        yield* sequencer.record({
+          key: "a",
+          position: 3,
+          attempt: signed("h3", "Replace"),
+          previous: [signed("h1"), replacement]
+        })
+      ).toStrictEqual(signed("h3", "Replace"))
+    }))
+
+  test("stores the earlier attempts of an execution that signed them before it recorded any", (sequencer) =>
+    Effect.gen(function*() {
+      // an execution started on a version that recorded nothing replaces its second attempt
+      const previous = [signed("h1"), signed("h2", "Replace")]
+      expect(yield* sequencer.record({ key: "a", position: 3, attempt: signed("h3", "Replace"), previous }))
+        .toStrictEqual(signed("h3", "Replace"))
+      expect(yield* sequencer.record({ key: "a", position: 1, attempt: signed("other"), previous: [] }))
+        .toStrictEqual(signed("h1"))
+      expect(
+        yield* Effect.flip(
+          sequencer.record({ key: "a", position: 2, attempt: signed("x2", "Replace"), previous: [signed("other")] })
+        )
+      ).toStrictEqual(new Sequencer.AttemptsDiverged({ key: "a", position: 1 }))
+      // a caller that holds fewer attempts than the position it records holds no history of the submission
+      expect(yield* Effect.flip(sequencer.record({ key: "c", position: 2, attempt: signed("h2"), previous: [] })))
+        .toStrictEqual(new Sequencer.AttemptsDiverged({ key: "c", position: 1 }))
+    }))
+
+  test("answers one transaction to callers that record the same position at once", (sequencer) =>
+    Effect.gen(function*() {
+      const answers = yield* Effect.forEach(
+        Array.from({ length: 16 }, (_, index) => signed(`h${index}`)),
+        (attempt) => sequencer.record({ key: "a", position: 1, attempt, previous: [] }),
+        { concurrency: "unbounded" }
+      )
+      expect(new Set(answers.map((answer) => answer.hash)).size).toBe(1)
+    }))
+
+  test("forgets the transactions of a key, and of that key only", (sequencer) =>
+    Effect.gen(function*() {
+      yield* sequencer.record({ key: "a", position: 1, attempt: signed("h1"), previous: [] })
+      yield* sequencer.record({ key: "b", position: 1, attempt: signed("h1"), previous: [] })
+      yield* sequencer.forget({ key: "a" })
+      yield* sequencer.forget({ key: "never-recorded" })
+      expect(yield* sequencer.record({ key: "a", position: 1, attempt: signed("again"), previous: [] }))
+        .toStrictEqual(signed("again"))
+      expect(yield* sequencer.record({ key: "b", position: 1, attempt: signed("again"), previous: [] }))
+        .toStrictEqual(signed("h1"))
+    }))
 }

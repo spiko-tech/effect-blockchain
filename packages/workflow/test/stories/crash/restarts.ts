@@ -75,9 +75,8 @@ export const bumpedWhileNoRunnerIsAlive = Story.story(
 )
 
 // The first runner stops running and keeps its process: its shard locks expire after `shardLockExpiration`, the second
-// runner takes its executions, and the first one then runs again next to it. It needs `FencedRunners`, which no
-// engine has: the first runner then stores an observation and the `bump` under the names of its own history, and a
-// replay that reads both histories signs a second replacement
+// runner takes its executions, and the first one then runs again next to it. The first runner then holds an
+// observation the journal may not, and continues from what the journal holds: `frozen.ts` has the other stories of it
 export const twoRunnersAlive = Story.story(
   "sends one replacement when a second runner takes over from a runner that stopped running and then runs again",
   { requires: ["ManualBlocks", "VisiblePool", "ReplaceByFee", "FencedRunners"] },

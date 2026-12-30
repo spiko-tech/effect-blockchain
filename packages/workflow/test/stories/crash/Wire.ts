@@ -119,6 +119,13 @@ export const shardingConfig = {
   sendRetryInterval: "50 millis"
 } as const
 
+// `idle_in_transaction_session_timeout` of the sessions of a runner, in milliseconds. A runner that stops running
+// inside a transaction keeps the row locks of that transaction, and the runner that takes its shards waits for them
+// when it releases the claims of the first one: it gives up after one refresh interval, and the messages stay claimed
+// for 10 minutes (effect 4.2.0, `resetShards` in `cluster/Sharding.ts`). PostgreSQL therefore ends such a session
+// before the shard locks expire: the timeout is below `shardLockExpiration` minus `shardLockRefreshInterval`
+export const idleInTransactionSessionTimeout = "4000"
+
 // The tables of the hooks. `hook_events` is written through the `SqlClient` of the journal, in the transaction of
 // the hook activity: one row per event that committed. `hook_deliveries` is written through another connection,
 // which commits at once: one row per call of the handler, as an HTTP callback would count them

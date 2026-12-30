@@ -31,6 +31,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
@@ -48,6 +49,40 @@ import * as SqlSchema from "./internal/sqlSchema.ts"
 export class AllocationEnded extends Schema.TaggedError<AllocationEnded>()("AllocationEnded", {
   key: Schema.String
 }) {}
+
+/**
+ * `record` was called with `previous` attempts that are not the ones stored for `key`: at `position`, another
+ * transaction is recorded. The caller holds a history of the submission that no other runner continues from, and
+ * signs nothing more.
+ *
+ * @since 0.3.0
+ * @category errors
+ */
+export class AttemptsDiverged extends Schema.TaggedError<AttemptsDiverged>()("AttemptsDiverged", {
+  key: Schema.String,
+  position: Schema.Number
+}) {}
+
+/**
+ * What signed a recorded transaction: `Sign` for `Submission.sign`, `Replace` for `replace` and `Fill` for `fill`.
+ *
+ * @since 0.3.0
+ * @category models
+ */
+export type AttemptKind = "Sign" | "Replace" | "Fill"
+
+/**
+ * One signed transaction of a submission, as `record` stores it. `hash` identifies the transaction and `attempt` is
+ * the whole signed attempt, both as text the caller encodes and decodes.
+ *
+ * @since 0.3.0
+ * @category models
+ */
+export interface RecordedAttempt {
+  readonly kind: AttemptKind
+  readonly hash: string
+  readonly attempt: string
+}
 
 /**
  * One allocation that is still held, as `allocations` lists it. `sequence` is the nonce of a `Counter` lane or the
@@ -81,6 +116,8 @@ export interface Allocation {
  *   rows included: a released sequence can belong to a transaction that is still in the mempool.
  * - A `Lease` lane is held while one of its rows is held, and its `floor` is read while the lane is held, since the
  *   transaction of the previous holder moved it.
+ * - `record` stores one row per `key` and position, and never changes it: the first transaction recorded for a
+ *   position is the only one, across processes.
  * - `release` and `abandon` are safe to call again after they succeeded, and for a `key` that allocated nothing.
  * - `prune` deletes ended rows only, and never the released row with the highest sequence of a `Counter` lane: every
  *   released row it deletes is below that one, so the last sequence of the lane never goes down and no `floor` has
@@ -126,12 +163,60 @@ export class Sequencer extends Context.Service<Sequencer, {
    */
   readonly allocations: (laneKey: string) => Effect.Effect<ReadonlyArray<Allocation>>
   /**
+   * Stores `attempt` as the transaction signed for `key` at `position`, which counts from 1 over every transaction
+   * signed for the submission, and answers the one stored there: `attempt` itself, or the transaction another caller
+   * recorded first, which the caller then continues with instead of its own. `previous` holds the transactions the
+   * caller has for the positions before, in order: the ones not stored yet are stored, and it fails with
+   * {@link AttemptsDiverged} when one of them has another `hash` than the one stored. The caller records a
+   * transaction before it broadcasts it.
+   */
+  readonly record: (options: {
+    readonly key: string
+    readonly position: number
+    readonly attempt: RecordedAttempt
+    readonly previous: ReadonlyArray<RecordedAttempt>
+  }) => Effect.Effect<RecordedAttempt, AttemptsDiverged>
+  /**
+   * Deletes the transactions recorded for `key`. `Retention` calls it with the journal of the execution, so that a
+   * later submission under the same `key` signs its own transactions.
+   */
+  readonly forget: (options: { readonly key: string }) => Effect.Effect<void>
+  /**
    * Deletes the allocations that ended before `endedBefore`, in Unix milliseconds, and answers how many. A `key`
    * that ended before is forgotten: `allocate` no longer fails with {@link AllocationEnded} for it. One released
    * row stays per `Counter` lane, under a key of the lane, and is not counted.
    */
   readonly prune: (options: { readonly endedBefore: number }) => Effect.Effect<number>
 }>()("@effect-blockchain/workflow/Sequencer") {}
+
+// Compares what the caller holds with what is stored, position by position, and answers the rows to store, in order,
+// and the transaction of `position`. Nothing is to store when an earlier position holds another transaction
+const settleRecord = (
+  key: string,
+  position: number,
+  attempt: RecordedAttempt,
+  previous: ReadonlyArray<RecordedAttempt>,
+  storedAt: (position: number) => RecordedAttempt | undefined
+): Result.Result<
+  {
+    readonly missing: ReadonlyArray<readonly [position: number, attempt: RecordedAttempt]>
+    readonly at: RecordedAttempt
+  },
+  AttemptsDiverged
+> => {
+  const missing: Array<readonly [number, RecordedAttempt]> = []
+  for (let each = 1; each < position; each++) {
+    const mine = previous[each - 1]
+    const stored = storedAt(each)
+    if (mine === undefined || (stored !== undefined && stored.hash !== mine.hash)) {
+      return Result.fail(new AttemptsDiverged({ key, position: each }))
+    }
+    if (stored === undefined) missing.push([each, mine])
+  }
+  const stored = storedAt(position)
+  if (stored === undefined) missing.push([position, attempt])
+  return Result.succeed({ missing, at: stored ?? attempt })
+}
 
 interface Row {
   readonly lane: "Counter" | "Lease"
@@ -169,6 +254,20 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
       if (row === undefined) return Effect.succeed(undefined)
       return row.state === "Held" ? Effect.succeed(row.sequence) : Effect.fail(new AllocationEnded({ key }))
     }
+
+    // the transactions recorded per key, by position
+    const recorded = new Map<string, Map<number, RecordedAttempt>>()
+
+    const record: Sequencer["Service"]["record"] = ({ attempt, key, position, previous }) =>
+      // the comparison and the write are one synchronous step: no other fiber runs between them
+      Effect.suspend(() => {
+        const stored = recorded.get(key) ?? new Map<number, RecordedAttempt>()
+        const settled = settleRecord(key, position, attempt, previous, (each) => stored.get(each))
+        if (Result.isFailure(settled)) return Effect.fail(settled.failure)
+        for (const [each, mine] of settled.success.missing) stored.set(each, mine)
+        recorded.set(key, stored)
+        return Effect.succeed(settled.success.at)
+      })
 
     const allocate: Sequencer["Service"]["allocate"] = Effect.fnUntraced(function*({ key, lane }) {
       if (lane._tag === "None") return undefined
@@ -224,6 +323,8 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
 
     return Sequencer.of({
       allocate,
+      record,
+      forget: ({ key }) => Effect.sync(() => void recorded.delete(key)),
       release: ({ key }) =>
         Effect.suspend(() => {
           const known = rows.get(key)
@@ -287,14 +388,15 @@ const watermarkKey = (laneKey: string) => `${watermarkPrefix}${laneKey}`
 export interface SqlOptions {
   /**
    * The prefix of the table names, `transaction_workflow` by default: the allocations are in
-   * `<prefix>_allocations` and the migration history in `<prefix>_migrations`. `Retention.layer` takes the same one.
+   * `<prefix>_allocations`, the signed transactions in `<prefix>_attempts` and the migration history in
+   * `<prefix>_migrations`. `Retention.layer` takes the same one.
    */
   readonly prefix?: string | undefined
   /** How often a waiting `allocate` reads a held `Lease` lane again, 1 second by default. */
   readonly pollInterval?: Duration.Input | undefined
   /**
    * Whether the layer creates its tables, `true` by default. With `false`, `Migrations.layer` runs them first, from a
-   * connection that may alter the schema.
+   * connection that may alter the schema, and the layer is a defect when a table is missing.
    */
   readonly migrate?: boolean | undefined
 }
@@ -317,8 +419,9 @@ const isUniqueViolation = (error: SqlError.SqlError): boolean => error.reason._t
 const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), Schedule.spaced("30 seconds")]) }
 
 /**
- * A {@link Sequencer} that keeps its allocations in one table of a PostgreSQL database, through the `SqlClient` of
- * the application: runners in several processes share the lanes, and a restart finds every allocation again.
+ * A {@link Sequencer} that keeps its allocations and its recorded transactions in two tables of a PostgreSQL database,
+ * through the `SqlClient` of the application: runners in several processes share the lanes, and a restart finds every
+ * allocation again.
  *
  * - A `Counter` lane is locked with `pg_advisory_xact_lock` on its key, for the transaction that reads the last
  *   sequence and inserts the row. `floor` is read before that transaction, so a node that stalls holds neither a
@@ -330,6 +433,9 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  *   the same `key` reads the floor again when it allocates again.
  * - A waiting `allocate` reads a held `Lease` lane again every `pollInterval`, and at once when the holder releases
  *   the lane through the same layer.
+ * - `record` takes no lock and opens no transaction: it reads the stored rows, then inserts each missing one with
+ *   `ON CONFLICT DO NOTHING` on the primary key (`submission_key`, `position`) and reads again. A process that stops
+ *   running inside `record` therefore blocks no other one.
  *
  * A statement that fails with a transient error is run again until it succeeds, the delay doubling from 100
  * milliseconds up to 30 seconds: a call waits for the database through an outage. Any other error is a defect. The
@@ -341,7 +447,7 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  * import type * as Layer from "effect/Layer"
  * import type * as SqlClient from "effect/sql/SqlClient"
  *
- * // creates `transfers_allocations` on the first start, and needs the `SqlClient` of the application
+ * // creates `transfers_allocations` and `transfers_attempts` on the first start, with the application's `SqlClient`
  * const SequencerLive: Layer.Layer<Sequencer.Sequencer, never, SqlClient.SqlClient> = Sequencer.layerSql({
  *   prefix: "transfers",
  *   pollInterval: "500 millis"
@@ -355,11 +461,14 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
   Layer.effect(
     Sequencer,
     Effect.gen(function*() {
-      yield* (options?.migrate === false ? SqlSchema.requirePostgres : SqlSchema.migrate(options?.prefix))
+      yield* (options?.migrate === false
+        ? SqlSchema.requireMigrated(options.prefix)
+        : SqlSchema.migrate(options?.prefix))
       const sql = (yield* SqlClient.SqlClient).withoutTransforms()
       const pollInterval = Duration.fromInputUnsafe(options?.pollInterval ?? Duration.seconds(1))
       const names = SqlSchema.tables(options?.prefix)
       const table = sql(names.allocations)
+      const attempts = sql(names.attempts)
 
       const run = <A>(effect: Effect.Effect<A, SqlError.SqlError>): Effect.Effect<A> =>
         Effect.orDie(Effect.retry(effect, { ...transient, while: (error: SqlError.SqlError) => error.isRetryable }))
@@ -514,8 +623,44 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
         }
       })
 
+      interface AttemptRow extends RecordedAttempt {
+        readonly position: number
+      }
+
+      // No lock and no transaction: each statement commits by itself, so a runner that stops running without dying
+      // inside `record` holds nothing another runner waits for. A row is never changed, the positions of a key are
+      // stored in order, and a row is inserted once every earlier position was read and compared: a caller whose
+      // earlier attempts are not the stored ones writes nothing from the position that differs on, whatever another
+      // process records meanwhile. `ON CONFLICT DO NOTHING` leaves the row another caller inserted first
+      const record: Sequencer["Service"]["record"] = Effect.fnUntraced(function*({ attempt, key, position, previous }) {
+        const now = yield* Clock.currentTimeMillis
+        while (true) {
+          const rows = yield* run(sql<AttemptRow>`
+            SELECT position, kind, hash, attempt FROM ${attempts}
+            WHERE submission_key = ${key} AND position <= ${position}
+          `)
+          const stored = new Map(rows.map((row) => [row.position, row]))
+          const { at, missing } = yield* Effect.fromResult(settleRecord(key, position, attempt, previous, (each) => {
+            const row = stored.get(each)
+            return row === undefined ? undefined : { kind: row.kind, hash: row.hash, attempt: row.attempt }
+          }))
+          const [next] = missing
+          if (next === undefined) return at
+          const [each, mine] = next
+          const inserted = yield* run(sql<{ readonly position: number }>`
+            INSERT INTO ${attempts} (submission_key, position, kind, hash, attempt, recorded_at)
+            VALUES (${key}, ${each}, ${mine.kind}, ${mine.hash}, ${mine.attempt}, ${now})
+            ON CONFLICT (submission_key, position) DO NOTHING
+            RETURNING position
+          `)
+          if (inserted.length > 0 && each === position) return attempt
+        }
+      })
+
       return Sequencer.of({
         allocate,
+        record,
+        forget: ({ key }) => Effect.asVoid(run(sql`DELETE FROM ${attempts} WHERE submission_key = ${key}`)),
         release: ({ key }) => Effect.flatMap(run(end(key, "Released")), (rows) => wake(rows[0])),
         abandon,
         allocations: (laneKey) =>

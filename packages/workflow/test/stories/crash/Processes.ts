@@ -532,6 +532,12 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
         if (gone(runnerOf(pid).process)) return yield* Effect.die(new Error(`the runner ${pid} did not stop: it ended`))
         return written()!
       }),
+    releaseClaims: (key) =>
+      Effect.flatMap(idOf(key), (id) =>
+        Effect.orDie(sql`
+          UPDATE cluster_messages SET last_read = NULL
+          WHERE entity_id = ${id} AND processed = FALSE AND last_read IS NOT NULL
+        `)).pipe(Effect.asVoid),
     freezeRunner: (pid) =>
       Effect.sync(() => {
         runnerOf(pid).pauses.push({ from: Date.now() })
@@ -569,6 +575,16 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
           yield* sql`
             SELECT shard_id, entity_type, entity_id, tag, kind, last_read, deliver_at FROM cluster_messages
             WHERE processed = FALSE ORDER BY rowid
+          `
+        ),
+        // a session that stays in a transaction keeps its row locks, and the runner that takes its shards waits for them
+        table(
+          "sessions in a transaction",
+          yield* sql`
+            SELECT application_name, state, CAST(pg_blocking_pids(pid) AS TEXT) AS blocked_by, xact_start,
+              LEFT(query, 120) AS query
+            FROM pg_stat_activity
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND xact_start IS NOT NULL
           `
         ),
         ...(process.env.WORKFLOW_RUNNER_LOGS === undefined ? [] : [table("trace", traces())])

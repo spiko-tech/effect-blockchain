@@ -133,7 +133,12 @@ export const main = <Chain, R>(
   runner: Wire.RunnerOptions<Chain>,
   hosted: { readonly workflows: ReadonlyArray<Hosted<R>>; readonly layer: Layer.Layer<R> }
 ): void => {
-  const pg = PgClient.layer({ url: Redacted.make(runner.postgres), maxConnections: 10 })
+  const pg = PgClient.layer({
+    url: Redacted.make(runner.postgres),
+    maxConnections: 10,
+    applicationName: `crash-runner-${process.pid}`,
+    startupParameters: { idle_in_transaction_session_timeout: Wire.idleInTransactionSessionTimeout }
+  })
 
   const Runner = Layer.unwrap(Effect.gen(function*() {
     // a connection outside the transaction of a hook activity: what it writes stays when the activity is rolled back

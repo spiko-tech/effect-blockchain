@@ -464,13 +464,34 @@ locks of the first expired, and the first one then runs again.
 
 - It stops inside `broadcast/1`, after the node took the transaction and before the record: the second runner sends
   the same transaction again, the first one reads the stored result when it runs again, and one transaction lands.
-- It stops while it waits for a block, and a `bump` comes: the story asks for one replacement, and requires
-  `FencedRunners`, a capability of the engine that every world declares absent. `ClusterWorkflowEngine` of effect
-  4.2.0 does not fence a runner that outlived its shard lock: the first runner stores an observation and the `bump`
-  under the names of its own history, and a replay that reads both histories signs a second replacement, about 1 run
-  in 9 on a busy machine. `STORY_CRASH_UNFENCED=1` runs the story, and `docs/concepts.md` tells what holds.
+- It stops while it waits for a block, and a `bump` comes: one replacement is signed. The story requires
+  `FencedRunners`, which every world declares present: the workflow reads the stored winner of each race back, so the
+  first runner continues from what the second one stored. In 0.2.0 a replay signed a second replacement, about 1 run
+  in 9 on a busy machine.
 
-A pull request runs the `BeforeRecord` stories, the stories of `lease.ts` on that side and the restarts. The night
+`frozen.ts` has the other stories of a runner that stops running and runs again next to a second one: it stops after
+the work of `sign/1`, of `hook:Signed/1` and of each activity of a bump (`replace/1`, `hook:Signed/2`, `broadcast/2`,
+`hook:Replaced/1`), while a `bump` and then a `cancel` reach the second runner, and twice in one execution. On a
+`Lease` lane it stops after the work of `sign/1`, `hook:Signed/1` and `broadcast/1`, and runs again as soon as the
+second runner stored that activity. Each story ends with one transaction per attempt, each event committed once, and
+the handler of the hook the first runner stopped in delivered twice. On the `Lease` lane both runners run the
+execution from that activity on, and the handler of a later event runs once or twice: it ran twice for `Broadcast` in
+1 run of 18 on Stellar quickstart.
+
+After the first runner runs again, an execution sometimes waits for a message that runner claimed and no runner runs,
+in 2 of 180 stories on a busy machine: `docs/concepts.md`, "Stale runners", has the cause in effect 4.2.0 and its 10
+minutes. In a story where a runner ran again, the wait for the end of an execution therefore releases the claims on
+the messages of that execution when the end did not come within 10 seconds, as the 10 minutes of effect do, and
+prints `the execution of <key> waits for a claimed message: its claims are released`. Every assertion on the
+transactions, the events and the deliveries stays as it is.
+
+The sessions of a runner have `idle_in_transaction_session_timeout` at 4 seconds (`crash/Wire.ts`), below
+`shardLockExpiration` minus `shardLockRefreshInterval`, as the same section asks of a deployment. Without it a runner
+stopped inside the transaction that stores a reply kept the second runner from the execution: 4 of 80 stories failed
+that way on a busy machine, and 0 of 180 with it.
+
+A pull request runs the `BeforeRecord` stories, the stories of `lease.ts` on that side, the restarts and the stories
+of `frozen.ts`. The night
 adds the `AfterRecord` ones with `STORY_CRASH_ALL`.
 
 Every story ends on `then.nothingIsLeftBehind()`, the invariants of `Invariants.ts`: every execution ended, one
