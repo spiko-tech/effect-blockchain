@@ -397,8 +397,8 @@ describe("StarknetRelayer sending", () => {
         .toStrictEqual({ ...FEES, overallFee: ESTIMATE.overallFee })
       expect(estimating.seen.estimates.map(({ transactions }) => transactions[0]?.nonce))
         .toStrictEqual([BigInt(7), BigInt(8)])
-      // the nonce of each estimate, and the one that tells the first estimate ran at a used nonce
-      expect(estimating.seen.nonces).toHaveLength(3)
+      // the nonce of the first estimate, and the one that tells it ran at a used nonce, which the second one takes
+      expect(estimating.seen.nonces).toHaveLength(2)
 
       const signing = sender(node)
       expect((yield* signing.run((relayer) => relayer.sign({ signer, calls }))).nonce).toBe(BigInt(8))
