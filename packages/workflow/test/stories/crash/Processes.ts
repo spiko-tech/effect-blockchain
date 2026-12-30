@@ -280,11 +280,14 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
     // a runner that dies at a kill point of an execution already stored may do so before it is ready
     yield* Deferred.await(ready).pipe(
       Effect.timeoutOrElse({ duration: "60 seconds", orElse: () => Effect.fail("the process was not ready in 60 s") }),
-      Effect.catch((error) =>
-        member.killAt !== undefined && child.signalCode === "SIGKILL"
-          ? Effect.void
-          : Effect.die(new Error(`${error}\n${output.join("")}`))
-      )
+      Effect.catch((error) => {
+        if (member.killAt !== undefined && child.signalCode === "SIGKILL") return Effect.void
+        const report = new Error(`${error}\n${output.join("")}`)
+        if (!output.join("").includes("EADDRINUSE")) return Effect.die(report)
+        runners.delete(pid)
+        started.delete(child)
+        return Effect.fail(report)
+      })
     )
     return pid
   })
@@ -293,17 +296,20 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
     [...runners].flatMap(([pid, runner]) => runner.role !== role || gone(runner.process) ? [] : [pid])
 
   const startRunner: Shared["startRunner"] = Effect.fnUntraced(function*({ address, killAt } = {}) {
-    if (address === undefined) {
-      const alone = alive("Runner").length === 0
-      if (port === undefined || !alone) port = yield* freePort
-    }
-    return yield* spawn({
-      role: "Runner",
-      port: address ?? port!,
-      killAt: killAt === undefined
-        ? undefined
-        : { activity: killAt.activity, side: killAt.side, execution: yield* idOf(killAt.key), stop: killAt.stop }
-    })
+    const point = killAt === undefined
+      ? undefined
+      : { activity: killAt.activity, side: killAt.side, execution: yield* idOf(killAt.key), stop: killAt.stop }
+    const at = (port: number) => spawn({ role: "Runner", port, killAt: point })
+    if (address !== undefined) return yield* Effect.orDie(at(address))
+    if (port !== undefined && alive("Runner").length === 0) return yield* Effect.orDie(at(port))
+    // Between `freePort` and the `listen` of the runner, another process of the machine can take the port: the
+    // runner then ends with EADDRINUSE, and another port is tried
+    return yield* freePort.pipe(
+      Effect.tap((free) => Effect.sync(() => void (port = free))),
+      Effect.flatMap(at),
+      Effect.retry({ times: 5 }),
+      Effect.orDie
+    )
   })
 
   const kill = (pid: number) =>
@@ -429,7 +435,7 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
     killRunner: kill,
     stopRunner: stop,
     addressOf: (pid) => runnerOf(pid).port,
-    startClient: spawn({ role: "Client", port: 0 }),
+    startClient: Effect.orDie(spawn({ role: "Client", port: 0 })),
     clients: () => alive("Client"),
     hosts: () => {
       const last = new Map<string, Wire.Trace>()
