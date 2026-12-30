@@ -94,11 +94,52 @@ export interface KillAt {
   readonly stop?: boolean | undefined
 }
 
+// One time the activities of an execution went from a runner to another one. `how` tells why the first one gave
+// it: it was killed, it received SIGTERM, it stopped running for a while, or the shards were assigned again while
+// it ran. `millis` is how long the execution had no runner
+export interface Handover {
+  readonly key: string
+  readonly from: number
+  readonly to: number
+  readonly how: "Killed" | "Stopped" | "Frozen" | "Rebalanced"
+  readonly millis: number
+  // the last line of the trace of the first runner, as `Interrupt of observe/1`, and the time the second one started
+  readonly after: string
+  readonly at: number
+  // the trace of the execution in the 90 seconds before and after that time
+  readonly later: ReadonlyArray<string>
+}
+
 export interface Session {
   // Starts a runner process on the storage of the session and waits until it is ready. With `killAt`, the runner
   // kills itself there. A runner started while none is alive takes the address of the last one, as a process that
   // is started again on its host. It answers the process id
-  readonly startRunner: (options?: { readonly killAt?: KillAt | undefined }) => Effect.Effect<number>
+  // `address` is the port of a runner that is gone, for a process started again where it was
+  readonly startRunner: (
+    options?: { readonly killAt?: KillAt | undefined; readonly address?: number | undefined }
+  ) => Effect.Effect<number>
+  // SIGTERM, as a pod that is replaced receives it: returns the milliseconds the process took to end, and dies when
+  // it does not end by itself within the grace period
+  readonly stopRunner: (runner: number) => Effect.Effect<number>
+  // the port of a runner
+  readonly addressOf: (runner: number) => number
+  // Starts a member of the cluster that runs no execution, as the API process of an application, and answers its
+  // process id: `submit`, `cancel` and `bump` take it as `from`. `killRunner` and `stopRunner` end it
+  readonly startClient: Effect.Effect<number>
+  readonly clients: () => ReadonlyArray<number>
+  // the number of executions whose last activity ran in each runner
+  readonly hosts: () => ReadonlyMap<number, number>
+  // the runner in which the last activity of the execution of `key` ran, none before its first activity
+  readonly hostOf: (key: string) => Effect.Effect<number | undefined>
+  readonly handovers: Effect.Effect<ReadonlyArray<Handover>>
+  // the milliseconds each runner that received SIGTERM took to end
+  readonly stops: () => ReadonlyArray<number>
+  // The client process `from` executes the workflow of `key` and waits for its outcome, as a caller of `execute`
+  // that does not discard. `awaited` answers the tag of the outcome it received, and dies when it received none
+  readonly awaitOutcome: (key: string, from: number) => Effect.Effect<void>
+  readonly awaited: (key: string) => Effect.Effect<string>
+  // the number of the shard of the execution of `key`, from 1
+  readonly shardOf: (key: string) => Effect.Effect<number>
   // `kill -9` from outside: returns once the process is gone
   readonly killRunner: (runner: number) => Effect.Effect<void>
   // Waits until the runner killed itself, and answers the kill point it wrote before. It dies when the runner stopped
@@ -115,11 +156,15 @@ export interface Session {
   readonly runners: () => ReadonlyArray<number>
   // what a runner printed
   readonly output: (runner: number) => string
+  // what the engine stores of the session, for the report of a story that fails: the runners, the shard locks, the
+  // messages that are not processed and the trace
+  readonly diagnostics: Effect.Effect<string>
 
   // Stores the request of the execution of `key`, and returns without waiting for a runner
-  readonly submit: (key: string) => Effect.Effect<void>
-  readonly cancel: (key: string) => Effect.Effect<void>
-  readonly bump: (key: string, attempt: number) => Effect.Effect<void>
+  // `from` is a client process, and the client of the test process when absent
+  readonly submit: (key: string, from?: number) => Effect.Effect<void>
+  readonly cancel: (key: string, from?: number) => Effect.Effect<void>
+  readonly bump: (key: string, attempt: number, from?: number) => Effect.Effect<void>
   // the keys submitted
   readonly keys: () => ReadonlyArray<string>
   // the outcome the engine stores for `key`, none while the execution runs

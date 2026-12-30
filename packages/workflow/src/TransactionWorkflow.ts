@@ -290,6 +290,67 @@ const signal = (
  * can be signed, the last attempt is still sent again after `rebroadcastAfter` of `NotFound`: only an attempt can use
  * the sequence, which holds the later ones back.
  *
+ * A process that runs no execution sends it as a client-only member of the cluster.
+ *
+ * @example
+ * ```ts
+ * import type * as Submission from "@effect-blockchain/core/Submission"
+ * import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
+ * import type * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
+ * import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+ * import * as NodeClusterSocket from "@effect/platform-node/NodeClusterSocket"
+ * import * as NodeRuntime from "@effect/platform-node/NodeRuntime"
+ * import * as ClusterWorkflowEngine from "effect/cluster/ClusterWorkflowEngine"
+ * import * as RunnerAddress from "effect/cluster/RunnerAddress"
+ * import * as Effect from "effect/Effect"
+ * import * as Layer from "effect/Layer"
+ * import * as Option from "effect/Option"
+ * import type * as SqlClient from "effect/sql/SqlClient"
+ *
+ * interface Attempt extends Submission.Attempt<string, string> {}
+ *
+ * declare const submission: Submission.Submission<{ readonly to: string }, { readonly fee: bigint }, Attempt, string>
+ * declare const policy: Submission.Policy
+ * // the `SqlClient` of the application on PostgreSQL, and a hook that writes through it
+ * declare const SqlLive: Layer.Layer<SqlClient.SqlClient>
+ * declare const HooksLive: Layer.Layer<TransactionHooks.TransactionHooks, never, SqlClient.SqlClient>
+ * // the address the other pods reach this pod at: its IP, which changes with each pod
+ * declare const podIp: string
+ *
+ * const transfers = TransactionWorkflow.make({ name: "Transfers", submission, policy })
+ *
+ * // a runner pod: its own `runnerAddress`, and the journal and the shard locks in PostgreSQL
+ * const RunnerLive = transfers.layer.pipe(
+ *   Layer.provide(HooksLive),
+ *   Layer.provideMerge(Sequencer.layerSql()),
+ *   Layer.provideMerge(ClusterWorkflowEngine.layer),
+ *   Layer.provideMerge(
+ *     NodeClusterSocket.layer({
+ *       storage: "sql",
+ *       shardingConfig: { runnerAddress: Option.some(RunnerAddress.make(podIp, 34431)) }
+ *     })
+ *   ),
+ *   Layer.provideMerge(SqlLive),
+ *   Layer.orDie
+ * )
+ *
+ * // SIGTERM interrupts the layer: the runner gives its executions to the other pods before the process ends
+ * const runner = () => NodeRuntime.runMain(Layer.launch(RunnerLive))
+ *
+ * // an API pod: a member of the cluster that is assigned no shard and runs no execution
+ * const ClientLive = ClusterWorkflowEngine.layer.pipe(
+ *   Layer.provideMerge(NodeClusterSocket.layer({ clientOnly: true, storage: "sql" })),
+ *   Layer.provideMerge(SqlLive),
+ *   Layer.orDie
+ * )
+ *
+ * // both are stored in PostgreSQL, whether a runner is alive or not: the runner that holds the execution reads them
+ * const submit = transfers.workflow.execute({ key: "payment-42", payload: { to: "0xabc" } }, { discard: true })
+ * const stop = TransactionWorkflow.cancel(transfers, { key: "payment-42" })
+ *
+ * const api = Effect.andThen(submit, stop).pipe(Effect.provide(ClientLive))
+ * ```
+ *
  * @since 0.1.0
  * @category signals
  */

@@ -4,13 +4,17 @@
 // `Sequencer.layerSql` and a transactional hook, all on one `PgClient`. It reaches the node of the chain by itself.
 //
 // A runner started with a kill point kills itself there with SIGKILL: no finalizer runs, no transaction is closed.
+// SIGTERM stops it as it stops a pod: `NodeRuntime.runMain` interrupts the layer, whose finalizers hand the shards
+// to the other runners. With the `Client` role the process is a member of the cluster that runs no execution.
 import * as NodeClusterSocket from "@effect/platform-node/NodeClusterSocket"
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime"
 import * as PgClient from "@effect/sql-pg/PgClient"
 import * as ClusterWorkflowEngine from "effect/cluster/ClusterWorkflowEngine"
 import * as RunnerAddress from "effect/cluster/RunnerAddress"
 import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -18,9 +22,10 @@ import * as Schedule from "effect/Schedule"
 import * as SqlClient from "effect/sql/SqlClient"
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
 import * as Fs from "node:fs"
+import * as Readline from "node:readline"
 import * as Sequencer from "../../../src/Sequencer.ts"
 import * as TransactionHooks from "../../../src/TransactionHooks.ts"
-import type * as TransactionWorkflow from "../../../src/TransactionWorkflow.ts"
+import * as TransactionWorkflow from "../../../src/TransactionWorkflow.ts"
 import * as Wire from "./Wire.ts"
 
 // One workflow the runner hosts, for one account. `attemptOf` is what a row of the hooks stores of a signed attempt
@@ -77,6 +82,22 @@ const watched = (runner: Wire.RunnerOptions<unknown>) =>
         activityExecute: (activity, attempt) =>
           Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) => {
             const point = runner.killAt
+            const trace = (what: Wire.Trace["what"]) =>
+              Fs.appendFileSync(
+                runner.trace,
+                `${
+                  JSON.stringify(
+                    {
+                      execution: instance.executionId,
+                      activity: activity.name,
+                      runner: process.pid,
+                      at: Date.now(),
+                      what
+                    } satisfies Wire.Trace
+                  )
+                }\n`
+              )
+            trace("Start")
             const here = point !== undefined && activity.name === point.activity &&
               (point.execution === undefined || point.execution === instance.executionId)
             const dying: typeof activity = here && point.side === "BeforeRecord"
@@ -85,13 +106,25 @@ const watched = (runner: Wire.RunnerOptions<unknown>) =>
                 executeEncoded: Effect.tap(activity.executeEncoded, () => Effect.sync(() => die(runner.deaths, point)))
               })
               : activity
-            return Effect.tap(engine.activityExecute(dying, attempt), (result) =>
-              Effect.sync(() => {
-                if (result._tag !== "Complete") return
-                Fs.appendFileSync(runner.stored, `${JSON.stringify([instance.executionId, activity.name])}\n`)
-                // an activity the journal already holds answers without running: it is no `BeforeRecord` point
-                if (here && point.side === "AfterRecord") die(runner.deaths, point)
-              }))
+            const traced: typeof activity = Object.assign(Object.create(Object.getPrototypeOf(dying)), dying, {
+              executeEncoded: Effect.suspend(() => {
+                trace("Run")
+                return dying.executeEncoded
+              }).pipe(
+                Effect.onExit((exit) => Effect.sync(() => trace(Exit.hasInterrupts(exit) ? "Interrupt" : "Ran")))
+              )
+            })
+            return Effect.tap(
+              Effect.onInterrupt(engine.activityExecute(traced, attempt), () => Effect.sync(() => trace("Left"))),
+              (result) =>
+                Effect.sync(() => {
+                  if (result._tag !== "Complete") return
+                  trace("Stored")
+                  Fs.appendFileSync(runner.stored, `${JSON.stringify([instance.executionId, activity.name])}\n`)
+                  // an activity the journal already holds answers without running: it is no `BeforeRecord` point
+                  if (here && point.side === "AfterRecord") die(runner.deaths, point)
+                })
+            )
           })
       }))
   )
@@ -133,7 +166,7 @@ export const main = <Chain, R>(
     const Cluster = NodeClusterSocket.layer({
       storage: "sql",
       shardingConfig: {
-        ...Wire.shardingConfig,
+        ...runner.sharding,
         runnerAddress: Option.some(RunnerAddress.RunnerAddress.make({ host: "127.0.0.1", port: runner.port }))
       }
     }).pipe(Layer.orDie)
@@ -152,15 +185,66 @@ export const main = <Chain, R>(
     )
   }))
 
-  // a runner must not outlive the test process, whose end closes this pipe
+  // The member of the cluster of an API process: it stores requests and signals, runs no execution, and is assigned
+  // no shard. It builds no workflow layer, no sequencer and no hook
+  const Client = ClusterWorkflowEngine.layer.pipe(
+    Layer.provideMerge(
+      NodeClusterSocket.layer({
+        clientOnly: true,
+        storage: "sql",
+        shardingConfig: { ...runner.sharding, runnerAddress: Option.none() }
+      }).pipe(Layer.orDie)
+    ),
+    Layer.provideMerge(Layer.orDie(pg))
+  )
+
+  const store = (command: Wire.Command) => {
+    const workflow = hosted.workflows.find(({ transactions }) => transactions.workflow._tag === command.workflow)
+    if (workflow === undefined) return Effect.die(`the client knows no workflow ${command.workflow}`)
+    const { transactions } = workflow
+    switch (command._tag) {
+      case "Submit":
+        return Effect.asVoid(
+          transactions.workflow.execute({ key: command.key, payload: Wire.decode(command.payload) }, { discard: true })
+        )
+      case "Await":
+        return Effect.map(
+          transactions.workflow.execute({ key: command.key, payload: Wire.decode(command.payload) }),
+          (outcome) => (outcome as { readonly _tag: string })._tag
+        )
+      case "Cancel":
+        return TransactionWorkflow.cancel(transactions, { key: command.key })
+      case "Bump":
+        return TransactionWorkflow.bump(transactions, { key: command.key, attempt: command.attempt })
+    }
+  }
+
+  // one command per line, each answered once it is stored
+  const serve = Effect.gen(function*() {
+    const context = yield* Effect.context<WorkflowEngine.WorkflowEngine>()
+    Readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const command = JSON.parse(line) as Wire.Command
+      Effect.runFork(
+        (store(command) as Effect.Effect<string | void, unknown, WorkflowEngine.WorkflowEngine>).pipe(
+          Effect.provide(context),
+          Effect.matchCause({
+            onFailure: (cause) => ({ id: command.id, error: String(cause) }),
+            onSuccess: (outcome) => ({ id: command.id, outcome: outcome ?? undefined })
+          }),
+          Effect.map((answer) => void console.log(`${Wire.reply}${JSON.stringify(answer)}`))
+        )
+      )
+    })
+  })
+
+  // a process must not outlive the test process, whose end closes this pipe
   process.stdin.on("end", () => process.exit(0))
   process.stdin.resume()
 
-  Effect.runFork(
-    Effect.scoped(Effect.gen(function*() {
-      yield* Layer.build(Runner)
-      yield* Effect.sync(() => console.log(Wire.ready))
-      return yield* Effect.never
-    }))
-  )
+  const ready = Layer.effectDiscard(Effect.sync(() => console.log(Wire.ready)))
+  const Main = runner.role === "Client"
+    ? Layer.effectDiscard(serve).pipe(Layer.provide(Client))
+    : Layer.provide(Layer.empty, Runner)
+  // SIGTERM interrupts the layer: its finalizers run before the process ends
+  NodeRuntime.runMain(Layer.launch(Layer.provideMerge(ready, Main)) as Effect.Effect<never>)
 }

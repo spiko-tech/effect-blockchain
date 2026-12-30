@@ -2,6 +2,8 @@
 // the hooks of a runner write. `node` runs this file and `RunnerProcess.ts` as they are, removing the types only: relative
 // imports, no enum.
 
+import type * as Duration from "effect/Duration"
+
 // Where a runner can be killed around one activity of an execution. An activity is durable once the engine stored its
 // result, so its two sides are:
 // - `BeforeRecord`: the activity did its work (the node answered, the sequencer or the hook wrote) and its result is
@@ -35,7 +37,55 @@ export interface Settings {
   readonly hookRetryMillis: number
 }
 
+// One line of the trace file. A runner appends `Start` when the workflow of an execution asks for an activity in its
+// process, which a replay does for each activity the journal holds, `Run` and `Ran` around the body of the activity,
+// `Stored` once the engine stored the result, `Interrupt` when the body is interrupted and `Left` when the workflow
+// is, as the engine does to hand its shard to another runner
+export interface Trace {
+  readonly execution: string
+  readonly activity: string
+  readonly runner: number
+  readonly at: number
+  readonly what: "Start" | "Run" | "Ran" | "Interrupt" | "Left" | "Stored"
+}
+
+// What a client process reads on its standard input, one JSON value per line. `payload` is `encode`d
+export type Command =
+  | {
+    readonly id: number
+    readonly _tag: "Submit"
+    readonly workflow: string
+    readonly key: string
+    readonly payload: string
+  }
+  // joins the execution of `key` and answers its outcome once it ended, as a caller that waits for `execute`
+  | {
+    readonly id: number
+    readonly _tag: "Await"
+    readonly workflow: string
+    readonly key: string
+    readonly payload: string
+  }
+  | { readonly id: number; readonly _tag: "Cancel"; readonly workflow: string; readonly key: string }
+  | {
+    readonly id: number
+    readonly _tag: "Bump"
+    readonly workflow: string
+    readonly key: string
+    readonly attempt: number
+  }
+
+// the line a client process prints once a command is stored, followed by `{ id, error?, outcome? }` in JSON
+export const reply = "crash-client-reply "
+
 export interface RunnerOptions<Chain = unknown> {
+  // `Client`: the process is a member of the cluster that runs no execution (`clientOnly`). It takes no address,
+  // and stores the commands it reads on its standard input. A runner by default
+  readonly role?: "Runner" | "Client" | undefined
+  // overrides of `shardingConfig`, the same for every member of a session
+  readonly sharding: ShardingOverrides
+  // the file a runner appends a `Trace` line to
+  readonly trace: string
   // the database of the session: the journal, the allocations and the rows of the hooks
   readonly postgres: string
   // the port other members of the cluster reach this runner at, on 127.0.0.1
@@ -96,6 +146,19 @@ export const tables = [
     runner INT NOT NULL
   )`
 ]
+
+export type ShardingOverrides = Partial<
+  { readonly [Key in keyof typeof shardingConfig]: Key extends "shardsPerGroup" ? number : Duration.Input }
+>
+
+// `STORY_CRASH_SHARDING=defaults` runs a session on the defaults of `ShardingConfig`, to measure what a deployment
+// that sets nothing waits for. A JSON object overrides single settings
+export const shardingOverrides = (environment: Record<string, string | undefined> = process.env): ShardingOverrides => {
+  const value = environment.STORY_CRASH_SHARDING
+  if (value === undefined || value === "") return shardingConfig
+  if (value === "defaults") return {}
+  return { ...shardingConfig, ...(JSON.parse(value) as ShardingOverrides) }
+}
 
 // JSON has neither `bigint` nor `undefined`, and an event holds both
 export const encode = (value: unknown): string =>
