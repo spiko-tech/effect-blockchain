@@ -240,7 +240,16 @@ describe("EvmSubmission", () => {
       expect(yield* run(submission.prepare(creation))).toStrictEqual(prepared)
       expect(calls).toStrictEqual([
         ["estimateFees", { address: ADDRESS, ...creation }],
-        ["call", { from: ADDRESS, data: INIT_CODE, value: BigInt(7), blockTag: "latest" }]
+        // with the gas and the fees the attempt is signed with: a node runs a call without fees at a gas price of 0
+        ["call", {
+          from: ADDRESS,
+          data: INIT_CODE,
+          value: BigInt(7),
+          gas: prepared.gas,
+          maxFeePerGas: prepared.fees.maxFeePerGas,
+          maxPriorityFeePerGas: prepared.fees.maxPriorityFeePerGas,
+          blockTag: "latest"
+        }]
       ])
     }))
 

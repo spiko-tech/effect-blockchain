@@ -418,8 +418,18 @@ export const make = (options: {
       const prepared = yield* (yield* EvmRelayer.EvmRelayer).estimateFees({ address, ...payload })
       if (payload.to !== undefined) return prepared
       // `eth_call` of a creation answers the code it deploys (`core/state_transition.go` of go-ethereum 1.17.12, and
-      // `Output::Create` of revm). A creation that leaves none still lands with status 1
-      const code = yield* rpc.call({ from: address, data: payload.data, value: payload.value, blockTag: "latest" })
+      // `Output::Create` of revm). A creation that leaves none still lands with status 1. The call carries the gas
+      // and the fees the attempt is signed with: without them a node runs it at a gas price of 0, which a
+      // constructor can read
+      const code = yield* rpc.call({
+        from: address,
+        data: payload.data,
+        value: payload.value,
+        gas: prepared.gas,
+        maxFeePerGas: prepared.fees.maxFeePerGas,
+        maxPriorityFeePerGas: prepared.fees.maxPriorityFeePerGas,
+        blockTag: "latest"
+      })
       if (isEmpty(code)) {
         return yield* new EvmRelayer.EvmSimulationError({
           reason: new EvmRelayer.NoCodeDeployed(),
