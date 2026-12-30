@@ -269,8 +269,9 @@ export class StarknetRelayer extends Context.Service<StarknetRelayer, {
   /**
    * Signs an `INVOKE` running `calls` in order from the account at `signer.address`, without sending it. A missing
    * `nonce` is the account's nonce at the pre-confirmed block, and missing `fees` come from the layer's fee strategy
-   * over `starknet_estimateFee`: calls that revert fail with a {@link StarknetSimulationError}. With a `nonce` and
-   * the `fees` of `estimateFees`, it sends no request.
+   * over `starknet_estimateFee`: calls that revert fail with a {@link StarknetSimulationError}. An estimate that fails
+   * at a nonce it read is made again when the account's nonce has moved since. With a `nonce` and the `fees` of
+   * `estimateFees`, it sends no request.
    */
   readonly sign: (options: {
     readonly signer: StarknetSigner
@@ -574,6 +575,30 @@ export const layer = (options: {
           nonce: nonce ?? (yield* rpc.getNonce({ address: senderAddress, blockTag: "pre_confirmed" }))
         }
       })
+      // The nonce of an account moves between `starknet_getNonce` and `starknet_estimateFee` when the node executes
+      // another transaction of the account in that time. The estimate then runs at a used nonce, and the node answers
+      // `TRANSACTION_EXECUTION_ERROR` as it does for calls that revert: "Invalid transaction nonce of contract at
+      // address 0x2bc[...]. Account nonce: 0x2; got: 0x1." on Madara 0.11.0-alpha.9. So an estimate that failed at
+      // a nonce the relayer read is kept only when the account still has that nonce. Each estimate made again
+      // answers one more transaction of the account executed
+      const estimatedInvoke = (
+        senderAddress: StarknetAddress,
+        calls: ReadonlyArray<StarknetCall>,
+        nonce: bigint | undefined
+      ): Effect.Effect<
+        { readonly draft: StarknetUnsignedTransaction; readonly fees: Effect.Success<ReturnType<typeof estimate>> },
+        StarknetRpc.StarknetRpcError | StarknetSimulationError
+      > =>
+        Effect.gen(function*() {
+          const draft = yield* invokeDraft(senderAddress, calls, nonce)
+          const estimated = yield* Effect.result(estimate(draft))
+          if (estimated._tag === "Success") return { draft, fees: estimated.success }
+          const error = estimated.failure
+          if (nonce !== undefined || error._tag !== "StarknetSimulationError") return yield* error
+          const current = yield* rpc.getNonce({ address: senderAddress, blockTag: "pre_confirmed" })
+          if (current === draft.nonce) return yield* error
+          return yield* estimatedInvoke(senderAddress, calls, undefined)
+        })
       const deployAccountDraft = Effect.fnUntraced(function*(
         { classHash, constructorCalldata, salt, signer }: Parameters<
           StarknetRelayer["Service"]["estimateDeployAccountFees"]
@@ -617,7 +642,9 @@ export const layer = (options: {
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("StarknetRelayer.sign")(
         function*({ calls, fees, nonce, signer }: Parameters<StarknetRelayer["Service"]["sign"]>[0]) {
-          return yield* finish(signer, yield* invokeDraft(signer.address, calls, nonce), fees)
+          if (fees !== undefined) return yield* finish(signer, yield* invokeDraft(signer.address, calls, nonce), fees)
+          const estimated = yield* estimatedInvoke(signer.address, calls, nonce)
+          return yield* finish(signer, estimated.draft, estimated.fees)
         }
       )
       const signDeployAccount = Effect.fn("StarknetRelayer.signDeployAccount")(
@@ -628,7 +655,7 @@ export const layer = (options: {
       const estimateFees = Effect.fn("StarknetRelayer.estimateFees")(
         function*(options: Parameters<StarknetRelayer["Service"]["estimateFees"]>[0]) {
           const address = "signer" in options ? options.signer.address : options.address
-          return yield* estimate(yield* invokeDraft(address, options.calls, options.nonce))
+          return (yield* estimatedInvoke(address, options.calls, options.nonce)).fees
         }
       )
       const estimateDeployAccountFees = Effect.fn("StarknetRelayer.estimateDeployAccountFees")(

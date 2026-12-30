@@ -234,6 +234,9 @@ const sender = (
     readonly estimate?: StarknetRpc.StarknetRpcError | undefined
     readonly head?: number | undefined
     readonly nonce?: StarknetRpc.StarknetRpcError | undefined
+    // what `getNonce` answers in order, the last one from then on: the estimate of a transaction under that last
+    // nonce fails with `estimate`, and any other one succeeds
+    readonly nonces?: Arr.NonEmptyReadonlyArray<bigint> | undefined
   } = {},
   options?: Parameters<typeof StarknetRelayer.layer>[0]
 ) => {
@@ -261,13 +264,17 @@ const sender = (
       getNonce: (options) =>
         Effect.suspend(() => {
           seen.nonces.push(options)
-          return node.nonce === undefined ? Effect.succeed(BigInt(7)) : Effect.fail(node.nonce)
+          if (node.nonce !== undefined) return Effect.fail(node.nonce)
+          const nonces = node.nonces ?? Arr.of(BigInt(7))
+          return Effect.succeed(nonces[Math.min(seen.nonces.length, nonces.length) - 1]!)
         }),
       getClassHashAt: () => Effect.die("unused"),
       estimateFee: (options) =>
         Effect.suspend(() => {
           seen.estimates.push(options)
-          return node.estimate === undefined ? Effect.succeed(Arr.of(ESTIMATE)) : Effect.fail(node.estimate)
+          const used = node.nonces !== undefined &&
+            options.transactions.every(({ nonce }) => nonce >= Arr.lastNonEmpty(node.nonces!))
+          return node.estimate === undefined || used ? Effect.succeed(Arr.of(ESTIMATE)) : Effect.fail(node.estimate)
         }),
       addInvokeTransaction: ({ transaction }) => add(transaction),
       addDeployAccountTransaction: ({ transaction }) =>
@@ -369,6 +376,46 @@ describe("StarknetRelayer sending", () => {
       expect(yield* Effect.flip(sender({ estimate: down }).run((relayer) => relayer.sign({ signer, calls })))).toBe(
         down
       )
+    })
+  })
+
+  it.effect("estimates again when the nonce of the account moved under a failed estimate", () => {
+    const { signer } = hashSigner()
+    // Madara 0.11.0-alpha.9, for an estimate at the nonce 1 of an account whose transaction at 1 it had just executed
+    const usedNonce = refused(41, new JsonRpc.Rejected(), {
+      code: 41,
+      message: "Transaction execution error",
+      data: {
+        transaction_index: 0,
+        execution_error: "Invalid transaction nonce of contract at address 0x2bc. Account nonce: 0x8; got: 0x7."
+      }
+    })
+    const node = { estimate: usedNonce, nonces: [BigInt(7), BigInt(8)] } as const
+    return Effect.gen(function*() {
+      const estimating = sender(node)
+      expect(yield* estimating.run((relayer) => relayer.estimateFees({ address: ADDRESS, calls })))
+        .toStrictEqual({ ...FEES, overallFee: ESTIMATE.overallFee })
+      expect(estimating.seen.estimates.map(({ transactions }) => transactions[0]?.nonce))
+        .toStrictEqual([BigInt(7), BigInt(8)])
+      // the nonce of each estimate, and the one that tells the first estimate ran at a used nonce
+      expect(estimating.seen.nonces).toHaveLength(3)
+
+      const signing = sender(node)
+      expect((yield* signing.run((relayer) => relayer.sign({ signer, calls }))).nonce).toBe(BigInt(8))
+
+      // a nonce the caller chose is not read again
+      const given = sender(node)
+      const error = yield* Effect.flip(
+        given.run((relayer) => relayer.estimateFees({ address: ADDRESS, calls, nonce: BigInt(7) }))
+      )
+      expect(error).toMatchObject({ _tag: "StarknetSimulationError", cause: usedNonce })
+      expect(given.seen.nonces).toHaveLength(0)
+
+      // the account still has the nonce of the estimate: the calls revert
+      const reverting = sender({ estimate: usedNonce })
+      expect(yield* Effect.flip(reverting.run((relayer) => relayer.estimateFees({ address: ADDRESS, calls }))))
+        .toMatchObject({ _tag: "StarknetSimulationError" })
+      expect(reverting.seen.estimates).toHaveLength(1)
     })
   })
 
