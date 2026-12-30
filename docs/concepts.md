@@ -578,10 +578,11 @@ instead). Its rules hold across processes:
 | `Counter` | a transaction takes `pg_advisory_xact_lock` on the lane, reads the highest sequence and inserts the row |
 | `Lease`   | a partial unique index allows one `Held` row per lane, and the holder inserts its row to take the lane  |
 
-`record` takes `pg_advisory_xact_lock` on the key of the submission, reads the rows of the key, and inserts the missing
-ones when the earlier attempts of the caller are the stored ones. The primary key of `<prefix>_attempts` is the key
-and the position, so a position holds one row whatever the callers do. A signed attempt costs one transaction of
-three statements, and a poll of `observe` costs none.
+`record` takes no lock and opens no transaction. It reads the rows of the key, and when the earlier attempts of the
+caller are the stored ones it inserts each missing row with `ON CONFLICT DO NOTHING` and reads again. The primary key
+of `<prefix>_attempts` is the key and the position, so a position holds the row inserted first whatever the callers
+do, and a process that stops running inside `record` blocks no other one. A signed attempt costs two statements, three
+when another runner records the same position at the same time, and a poll of `observe` costs none.
 
 `floor` is read outside any transaction, so a node that stalls holds no lock and no connection. A `Counter` allocation
 reads it before taking the lock: the sequence is the highest of `floor` and of the last row plus 1, so a stale `floor`
@@ -752,18 +753,36 @@ These stay open:
   so the three properties hold. The stored reply of a hook is then the one of the stale runner.
 - A hook is delivered at least once: both runners can run the handler of one event, with the same `idempotencyKey`
   and the same content. `TransactionHooks.layerTransactional` commits one of the two.
-- An execution can stop moving after the paused runner runs again: the request of the next activity, stored by the
-  runner that holds the execution at that moment, is run by no runner, and both runners stay idle. It was seen in
-  about 1 story in 50 on a busy machine, with every transaction and event as expected, and it signs nothing. 0.2.0
-  has it too. The likely cause is in effect 4.2.0: the storage read loop of `cluster/Sharding.ts` claims the messages of the shards a
-  runner believes it holds, skips a message whose shard it lost meanwhile and keeps the claim, and
-  `SqlMessageStorage` delivers a claimed message again 10 minutes later. The claim itself was not read in the table,
-  and the end of the wait was not observed. A `cancel` or a `bump` sent meanwhile waits with the execution.
+- An execution can wait for 10 minutes after the paused runner runs again. That runner reads the message storage
+  with the shards it held before the pause until its next lock refresh, at most `shardLockRefreshInterval` later
+  (`cluster/Sharding.ts` of effect 4.2.0, lines 885 to 897). It claims a request that the runner holding the
+  execution just stored, skips it once it knows that the shard is no longer its own, and keeps the claim.
+  `SqlMessageStorage` delivers a claimed message again 10 minutes later (`cluster/SqlMessageStorage.ts`, line 443),
+  and a `cancel` or a `bump` sent meanwhile waits with the execution. Nothing is signed twice. It was seen in 2 of 180 stories on a busy
+  machine, and 0.2.0 has it too. The statement below ends the wait at once: every runner then reads the messages of
+  the execution again, and the one that holds its shard runs them.
+
+  ```sql
+  UPDATE cluster_messages SET last_read = NULL WHERE entity_id = '<execution id>' AND processed = FALSE
+  ```
 - A runner of 0.2.0 next to runners of 0.3.0 still continues with its own winner: the properties hold once every
   runner runs 0.3.0.
 
 `shardLockExpiration` is how long the executions of a paused or killed runner wait for another runner. It no longer
 has to stay above the longest pause of a runner.
+
+The sessions of a runner on PostgreSQL need `idle_in_transaction_session_timeout`, set below `shardLockExpiration`
+minus `shardLockRefreshInterval`: 20 seconds fits the defaults of 35 and 10 seconds. A runner that stops running
+inside a transaction keeps the row locks of that transaction. The engine stores a reply in a transaction that locks
+a row of `cluster_messages` (`saveReply` in `cluster/SqlMessageStorage.ts`, lines 485 and 785). The runner that takes
+the shards releases the claims of the paused one with a statement that waits for that row, gives up after
+`shardLockRefreshInterval` and ignores the failure (`resetShards`, `cluster/Sharding.ts`, lines 663 to 666). The
+executions of the paused runner then wait for the same 10 minutes, for as long as the pause lasts. With the timeout
+PostgreSQL ends the session before the shard locks expire, and the other runner takes the executions after
+`shardLockExpiration`. The timeout also bounds the lock of a `Counter` lane. PostgreSQL ends the session of a hook of
+`TransactionHooks.layerTransactional` that leaves its transaction idle for longer than the timeout between two
+statements: keep the work between two statements of a hook below it. `PgClient.layer` of `@effect/sql-pg` takes the
+setting as `startupParameters: { idle_in_transaction_session_timeout: "20000" }`, in milliseconds.
 
 [retention]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/Retention.ts
 

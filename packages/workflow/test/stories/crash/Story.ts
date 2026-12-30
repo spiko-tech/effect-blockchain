@@ -7,6 +7,7 @@ import { expect } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import type * as Scope from "effect/Scope"
 import * as Core from "../core/Story.ts"
 import * as Invariants from "./Invariants.ts"
@@ -57,8 +58,29 @@ export const make = Effect.fnUntraced(function*() {
   let checked = false
   const asserted = new Set<string>()
 
+  // a runner received SIGCONT in this story
+  let resumed = false
+  const wake = (runner: number) => Effect.andThen(session.wakeRunner(runner), Effect.sync(() => void (resumed = true)))
+
+  // A runner that runs again reads the storage for the shards it held before it learns that it lost them, and claims
+  // the messages stored meanwhile: a request the runner that holds the execution just stored for itself. No runner
+  // then runs that request before its claim expires, 10 minutes later (effect 4.2.0, the storage read loop of
+  // `cluster/Sharding.ts`, which reads for `acquiredShards` as the runner last knew them, and `tenMinutesAgo` in
+  // `cluster/SqlMessageStorage.ts`). A story cannot wait that long: once a runner ran again, an end that did not come
+  // in 10 seconds is given those 10 minutes by releasing the claims, and the story prints that it did
   const ended = Effect.fnUntraced(function*(key: string) {
-    yield* session.until(`the end of the execution of ${key}`, Effect.map(session.outcome(key), Option.isSome))
+    const over = Effect.map(session.outcome(key), Option.isSome)
+    if (resumed) {
+      const came = yield* over.pipe(
+        Effect.repeat({ until: (met) => met, schedule: Schedule.spaced("20 millis") }),
+        Effect.timeoutOption("10 seconds")
+      )
+      if (Option.isNone(came)) {
+        console.log(`the execution of ${key} waits for a claimed message: its claims are released`)
+        yield* session.releaseClaims(key)
+      }
+    }
+    yield* session.until(`the end of the execution of ${key}`, over)
     asserted.add(key)
     return Option.getOrThrow(yield* session.outcome(key))
   })
@@ -185,7 +207,7 @@ export const make = Effect.fnUntraced(function*() {
       step(
         "when",
         "the first runner runs again",
-        Effect.suspend(() => frozen === undefined ? Effect.die("no runner is frozen") : session.wakeRunner(frozen))
+        Effect.suspend(() => frozen === undefined ? Effect.die("no runner is frozen") : wake(frozen))
       ),
     // the runner starts on what the storage already holds, and dies when the execution of the key gets there
     aRunnerStartsThatIsKilled: (at: World.KillAt) =>
@@ -429,7 +451,7 @@ export const make = Effect.fnUntraced(function*() {
     // oxlint-disable-next-line unicorn/no-thenable
     then,
     world,
-    // `ended` waits for the outcome of a key and counts it as asserted
-    extension: { session, step, need, ended }
+    // `ended` waits for the outcome of a key and counts it as asserted, and `wake` sends SIGCONT to a runner
+    extension: { session, step, need, ended, wake }
   }
 })

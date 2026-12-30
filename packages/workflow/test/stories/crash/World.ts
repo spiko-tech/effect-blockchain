@@ -102,6 +102,10 @@ export interface Session {
   // SIGSTOP and SIGCONT: the process stays, runs nothing, and keeps its connections until the other side closes them
   readonly freezeRunner: (runner: number) => Effect.Effect<void>
   readonly wakeRunner: (runner: number) => Effect.Effect<void>
+  // Releases the claims on the messages of the execution of `key` that no runner answered, as 10 minutes do: the
+  // runner that holds the execution reads them at its next poll (effect 4.2.0, `tenMinutesAgo` in
+  // `cluster/SqlMessageStorage.ts`)
+  readonly releaseClaims: (key: string) => Effect.Effect<void>
   // the runners alive, in the order they started
   readonly runners: () => ReadonlyArray<number>
   // what a runner printed

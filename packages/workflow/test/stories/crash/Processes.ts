@@ -178,6 +178,27 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
       }), { discard: true })
   )
 
+  // `WORKFLOW_RUNNER_LOGS`: what stops an execution, read while the runners are alive. A message that is not
+  // answered and whose claim (`last_read`) no runner holds any more is read again 10 minutes later, and a session
+  // that stays in a transaction keeps its row locks (effect 4.2.0, `cluster/SqlMessageStorage.ts`)
+  yield* Effect.addFinalizer((exit) =>
+    Effect.gen(function*() {
+      if (Exit.isSuccess(exit) || process.env.WORKFLOW_RUNNER_LOGS === undefined) return
+      const lines = (rows: ReadonlyArray<object>) => rows.map((row) => JSON.stringify(row)).join("\n")
+      const unanswered = yield* sql`
+        SELECT message_id, CAST(last_read AS TEXT) AS claimed_at FROM cluster_messages
+        WHERE processed = FALSE ORDER BY rowid
+      `
+      const sessions = yield* sql`
+        SELECT application_name, state, CAST(pg_blocking_pids(pid) AS TEXT) AS blocked_by,
+          CAST(xact_start AS TEXT) AS in_transaction_since, LEFT(query, 120) AS query
+        FROM pg_stat_activity
+        WHERE datname = current_database() AND pid <> pg_backend_pid() AND xact_start IS NOT NULL
+      `
+      console.log(`--- messages not answered\n${lines(unanswered)}\n--- sessions in a transaction\n${lines(sessions)}`)
+    }).pipe(Effect.ignoreCause)
+  )
+
   const startRunner: Shared["startRunner"] = Effect.fnUntraced(function*({ killAt } = {}) {
     const alone = [...runners.values()].every((runner) => gone(runner.process))
     if (port === undefined || !alone) port = yield* freePort
@@ -293,6 +314,12 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
         if (gone(runnerOf(pid).process)) return yield* Effect.die(new Error(`the runner ${pid} did not stop: it ended`))
         return written()!
       }),
+    releaseClaims: (key) =>
+      Effect.flatMap(idOf(key), (id) =>
+        Effect.orDie(sql`
+          UPDATE cluster_messages SET last_read = NULL
+          WHERE entity_id = ${id} AND processed = FALSE AND last_read IS NOT NULL
+        `)).pipe(Effect.asVoid),
     freezeRunner: (pid) => Effect.sync(() => void runnerOf(pid).process.kill("SIGSTOP")),
     wakeRunner: (pid) => Effect.sync(() => void runnerOf(pid).process.kill("SIGCONT")),
     runners: () => [...runners].flatMap(([pid, runner]) => gone(runner.process) ? [] : [pid]),

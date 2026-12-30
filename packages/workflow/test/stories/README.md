@@ -476,9 +476,17 @@ the handler of the hook the first runner stopped in delivered twice. On the `Lea
 execution from that activity on, and the handler of a later event runs once or twice: it ran twice for `Broadcast` in
 1 run of 18 on Stellar quickstart.
 
-After the first runner runs again, an execution sometimes stops moving, about 1 story in 50 on a busy machine: its
-story fails on "the end of the execution did not come within 30 seconds" with every transaction and event as
-expected. `docs/concepts.md`, "Stale runners", has the likely cause in effect 4.2.0.
+After the first runner runs again, an execution sometimes waits for a message that runner claimed and no runner runs,
+in 2 of 180 stories on a busy machine: `docs/concepts.md`, "Stale runners", has the cause in effect 4.2.0 and its 10
+minutes. In a story where a runner ran again, the wait for the end of an execution therefore releases the claims on
+the messages of that execution when the end did not come within 10 seconds, as the 10 minutes of effect do, and
+prints `the execution of <key> waits for a claimed message: its claims are released`. Every assertion on the
+transactions, the events and the deliveries stays as it is.
+
+The sessions of a runner have `idle_in_transaction_session_timeout` at 4 seconds (`crash/Wire.ts`), below
+`shardLockExpiration` minus `shardLockRefreshInterval`, as the same section asks of a deployment. Without it a runner
+stopped inside the transaction that stores a reply kept the second runner from the execution: 4 of 80 stories failed
+that way on a busy machine, and 0 of 180 with it.
 
 A pull request runs the `BeforeRecord` stories, the stories of `lease.ts` on that side, the restarts and the stories
 of `frozen.ts`. The night

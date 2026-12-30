@@ -23,7 +23,6 @@
  * @since 0.1.0
  */
 import type * as Submission from "@effect-blockchain/core/Submission"
-import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
@@ -32,7 +31,6 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
-import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
@@ -190,8 +188,8 @@ export class Sequencer extends Context.Service<Sequencer, {
   readonly prune: (options: { readonly endedBefore: number }) => Effect.Effect<number>
 }>()("@effect-blockchain/workflow/Sequencer") {}
 
-// Compares what the caller holds with what is stored, position by position, and answers the rows to store and the
-// transaction of `position`. Nothing is to store when an earlier position holds another transaction
+// Compares what the caller holds with what is stored, position by position, and answers the rows to store, in order,
+// and the transaction of `position`. Nothing is to store when an earlier position holds another transaction
 const settleRecord = (
   key: string,
   position: number,
@@ -436,8 +434,9 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  *   the same `key` reads the floor again when it allocates again.
  * - A waiting `allocate` reads a held `Lease` lane again every `pollInterval`, and at once when the holder releases
  *   the lane through the same layer.
- * - `record` locks the key with `pg_advisory_xact_lock`, for the transaction that reads the stored rows and inserts
- *   the missing ones. The primary key (`submission_key`, `position`) allows one row per position.
+ * - `record` takes no lock and opens no transaction: it reads the stored rows, then inserts each missing one with
+ *   `ON CONFLICT DO NOTHING` on the primary key (`submission_key`, `position`) and reads again. A process that stops
+ *   running inside `record` therefore blocks no other one.
  *
  * A statement that fails with a transient error is run again until it succeeds, the delay doubling from 100
  * milliseconds up to 30 seconds: a call waits for the database through an outage. Any other error is a defect. The
@@ -629,38 +628,34 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
         readonly position: number
       }
 
-      // The lock makes the comparison and the insert one step for the key: a caller whose earlier attempts are not
-      // the stored ones writes nothing, whatever another process records meanwhile
+      // No lock and no transaction: each statement commits by itself, so a runner that stops running without dying
+      // inside `record` holds nothing another runner waits for. A row is never changed, the positions of a key are
+      // stored in order, and a row is inserted once every earlier position was read and compared: a caller whose
+      // earlier attempts are not the stored ones writes nothing from the position that differs on, whatever another
+      // process records meanwhile. `ON CONFLICT DO NOTHING` leaves the row another caller inserted first
       const record: Sequencer["Service"]["record"] = Effect.fnUntraced(function*({ attempt, key, position, previous }) {
         const now = yield* Clock.currentTimeMillis
-        const settled = yield* run(sql.withTransaction(Effect.gen(function*() {
-          yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${names.attempts}:${key}`}, 0))`
-          const rows = yield* sql<AttemptRow>`
+        while (true) {
+          const rows = yield* run(sql<AttemptRow>`
             SELECT position, kind, hash, attempt FROM ${attempts}
             WHERE submission_key = ${key} AND position <= ${position}
-          `
+          `)
           const stored = new Map(rows.map((row) => [row.position, row]))
-          const result = yield* Effect.result(settleRecord(key, position, attempt, previous, (each) => {
+          const { at, missing } = yield* settleRecord(key, position, attempt, previous, (each) => {
             const row = stored.get(each)
             return row === undefined ? undefined : { kind: row.kind, hash: row.hash, attempt: row.attempt }
-          }))
-          if (Result.isSuccess(result) && Arr.isReadonlyArrayNonEmpty(result.success.missing)) {
-            yield* sql`
-              INSERT INTO ${attempts} ${
-              sql.insert(Arr.map(result.success.missing, ([each, mine]) => ({
-                submission_key: key,
-                position: each,
-                kind: mine.kind,
-                hash: mine.hash,
-                attempt: mine.attempt,
-                recorded_at: now
-              })))
-            }
-            `
-          }
-          return result
-        })))
-        return yield* Effect.map(Effect.fromResult(settled), ({ at }) => at)
+          })
+          const [next] = missing
+          if (next === undefined) return at
+          const [each, mine] = next
+          const inserted = yield* run(sql<{ readonly position: number }>`
+            INSERT INTO ${attempts} (submission_key, position, kind, hash, attempt, recorded_at)
+            VALUES (${key}, ${each}, ${mine.kind}, ${mine.hash}, ${mine.attempt}, ${now})
+            ON CONFLICT (submission_key, position) DO NOTHING
+            RETURNING position
+          `)
+          if (inserted.length > 0 && each === position) return attempt
+        }
       })
 
       return Sequencer.of({

@@ -21,7 +21,7 @@ const again = ({ activity }: World.KillAt) => activity.startsWith("hook:") ? [ac
 // The steps these stories add: they count every transaction signed for a key, the filler included
 const steps = Effect.fnUntraced(function*() {
   const story = yield* Story.make()
-  const { ended, need, session, step } = story.extension
+  const { ended, need, session, step, wake } = story.extension
   const attempts = Effect.fnUntraced(function*(key: string) {
     return (yield* session.signed(key)).filter((each) => !each.filler)
   })
@@ -50,7 +50,7 @@ const steps = Effect.fnUntraced(function*() {
         step(
           "when",
           "the first runner runs again",
-          Effect.suspend(() => frozen === undefined ? Effect.die("no runner is frozen") : session.wakeRunner(frozen))
+          Effect.suspend(() => frozen === undefined ? Effect.die("no runner is frozen") : wake(frozen))
         ),
       // a bump names the attempt it replaces: the last one signed
       theFeeIsBumpedAgain: (key: string) =>

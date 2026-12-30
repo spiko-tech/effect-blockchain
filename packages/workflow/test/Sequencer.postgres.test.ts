@@ -2,10 +2,12 @@ import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
 import { describe, expect, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as SqlClient from "effect/sql/SqlClient"
 import * as Postgres from "./utils/postgres.ts"
@@ -251,6 +253,35 @@ describe.skipIf(Postgres.url === "")("Sequencer.layerSql on PostgreSQL", () => {
           ...Array.from({ length: 1 + winner }, (_, at) => `${at}-by-${winner}`),
           `r-by-${winner}`
         ])
+      }).pipe(Effect.scoped),
+    60_000
+  )
+
+  // A process that receives SIGSTOP inside a transaction keeps the locks of that transaction until its connection
+  // ends. The session here holds what such a process could: an advisory lock on the key, and its rows
+  it.live(
+    "records a transaction while another session holds the key in a transaction it never ends",
+    () =>
+      Effect.gen(function*() {
+        const prefix = Postgres.prefix("held")
+        const [stopped, alive] = [yield* runner(prefix), yield* runner(prefix)]
+        const signed = (hash: string, kind: Sequencer.AttemptKind = "Sign") => ({ kind, hash, attempt: `"${hash}"` })
+        yield* alive.sequencer.record({ key: "a", position: 1, attempt: signed("h1"), previous: [] })
+        const holding = yield* Deferred.make<void>()
+        yield* stopped.sql.withTransaction(Effect.gen(function*() {
+          yield* stopped.sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${prefix}_attempts:a`}, 0))`
+          yield* stopped.sql`SELECT 1 FROM ${stopped.sql(`${prefix}_attempts`)} WHERE submission_key = 'a' FOR UPDATE`
+          yield* Deferred.succeed(holding, undefined)
+          return yield* Effect.never
+        })).pipe(Effect.forkScoped)
+        yield* Deferred.await(holding)
+        const recorded = yield* alive.sequencer.record({
+          key: "a",
+          position: 2,
+          attempt: signed("h2", "Replace"),
+          previous: [signed("h1")]
+        }).pipe(Effect.timeoutOption("5 seconds"))
+        expect(recorded).toStrictEqual(Option.some(signed("h2", "Replace")))
       }).pipe(Effect.scoped),
     60_000
   )
