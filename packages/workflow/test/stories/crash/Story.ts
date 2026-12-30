@@ -4,12 +4,15 @@
 // A story ends every execution it submitted and checks the invariants of `Invariants.ts`: its end check fails
 // otherwise.
 import { expect } from "@effect/vitest"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
+import * as Fs from "node:fs"
 import * as Core from "../core/Story.ts"
 import * as Invariants from "./Invariants.ts"
+import * as Processes from "./Processes.ts"
 import * as Wire from "./Wire.ts"
 import * as World from "./World.ts"
 
@@ -55,6 +58,18 @@ export const make = Effect.fnUntraced(function*() {
   let armed: { readonly runner: number; readonly at: World.KillAt } | undefined
   let frozen: number | undefined
   let checked = false
+  // the client process the submissions and the signals go through, and the test process when there is none
+  let via: number | undefined
+  const oldest = () => {
+    const [runner] = session.runners()
+    if (runner === undefined) throw new Error("no runner is alive")
+    return runner
+  }
+  const newest = () => {
+    const runner = session.runners().at(-1)
+    if (runner === undefined) throw new Error("no runner is alive")
+    return runner
+  }
   const asserted = new Set<string>()
 
   const ended = Effect.fnUntraced(function*(key: string) {
@@ -97,6 +112,47 @@ export const make = Effect.fnUntraced(function*() {
           armed = { runner: yield* session.startRunner({ killAt: at }), at }
         })
       ),
+    // each at its own address, started one after the other
+    runners: (count: number) =>
+      step(
+        "given",
+        `${count} runners on one storage, each at its own address`,
+        Effect.gen(function*() {
+          for (let index = 0; index < count; index++) yield* session.startRunner()
+        })
+      ),
+    // as the API process of an application: a member of the cluster that is assigned no shard
+    aClientProcess: () =>
+      step(
+        "given",
+        "a client process that runs no execution, which sends every submission and signal from here on",
+        Effect.gen(function*() {
+          via = yield* session.startClient
+        })
+      ),
+    // One execution in flight on each shard, over the accounts of `prefixes`: whichever shards a runner that joins
+    // takes, it takes executions. It answers their keys
+    executionsOnEveryShard: (prefixes: ReadonlyArray<string>) =>
+      step(
+        "given",
+        "an execution in flight on every shard",
+        Effect.gen(function*() {
+          const byShard = new Map<number, string>()
+          for (let index = 0; byShard.size < Processes.shardsPerGroup(); index++) {
+            const key = `${prefixes[index % prefixes.length]}spread-${index + 1}`
+            const shard = yield* session.shardOf(key)
+            if (!byShard.has(shard)) byShard.set(shard, key)
+          }
+          const keys = [...byShard.values()]
+          for (const key of keys) yield* session.submit(key, via)
+          // each one ran its first activity in a runner
+          yield* session.until(
+            "an activity of each execution",
+            Effect.map(Effect.forEach(keys, session.stored), (stored) => stored.every((each) => each.length > 0))
+          )
+          return keys
+        })
+      ),
     aTransactionSentToTheNode: (key: string) =>
       step(
         "given",
@@ -128,7 +184,78 @@ export const make = Effect.fnUntraced(function*() {
         )
       ),
     aTransactionIsSubmitted: (key: string) =>
-      step("when", `a transaction is submitted for ${key}`, session.submit(key)),
+      step("when", `a transaction is submitted for ${key}`, Effect.suspend(() => session.submit(key, via))),
+    // the client process calls `execute` and waits for the outcome, through whatever happens to the runners
+    theClientWaitsForTheOutcomeOf: (key: string) =>
+      step(
+        "when",
+        `the client process executes ${key} and waits for its outcome`,
+        Effect.suspend(() =>
+          via === undefined ? Effect.die(new Error("no client process")) : session.awaitOutcome(key, via)
+        )
+      ),
+    // a new client process starts and the first one receives SIGTERM, as the API pods of a deployment
+    theClientProcessIsReplaced: () =>
+      step(
+        "when",
+        "a new client process starts, and the first one receives SIGTERM",
+        Effect.gen(function*() {
+          const before = via
+          via = yield* session.startClient
+          if (before !== undefined) yield* session.stopRunner(before)
+        })
+      ),
+    aRunnerJoins: () =>
+      step(
+        "when",
+        "a runner joins at a new address",
+        Effect.gen(function*() {
+          const runner = yield* session.startRunner()
+          return { runner, address: session.addressOf(runner) }
+        })
+      ),
+    // a process that is started again where it was, as the container of a pod
+    aRunnerStartsAt: (address: number) =>
+      step("when", "a runner starts at the address of the one that died", session.startRunner({ address })),
+    // SIGTERM: the runner gives its shards to the others and ends by itself
+    theOldestRunnerStops: () =>
+      step("when", "the oldest runner receives SIGTERM and ends", Effect.suspend(() => session.stopRunner(oldest()))),
+    theNewestRunnerStops: () =>
+      step("when", "the newest runner receives SIGTERM and ends", Effect.suspend(() => session.stopRunner(newest()))),
+    theOldestRunnerIsKilled: () =>
+      step("when", "the oldest runner is killed", Effect.suspend(() => session.killRunner(oldest()))),
+    theNewestRunnerIsKilled: () =>
+      step("when", "the newest runner is killed", Effect.suspend(() => session.killRunner(newest()))),
+    everyRunnerIsKilledAtOnce: () =>
+      step(
+        "when",
+        "every runner is killed at once",
+        Effect.suspend(() => Effect.forEach(session.runners(), session.killRunner, { concurrency: "unbounded" }))
+      ),
+    runnersStartTogether: (count: number) =>
+      step(
+        "when",
+        `${count} runners start together`,
+        Effect.forEach(Array.from({ length: count }), () => session.startRunner(), {
+          concurrency: "unbounded",
+          discard: true
+        })
+      ),
+    someTimePasses: (millis: number) => step("when", `${millis} milliseconds pass`, Effect.sleep(millis)),
+    // a block every 100 milliseconds, as a chain that goes on
+    blocksAreProducedUntilEveryExecutionEnds: () =>
+      step(
+        "when",
+        "blocks are produced until every execution ended",
+        Effect.gen(function*() {
+          while (true) {
+            const outcomes = yield* Effect.forEach(session.keys(), session.outcome)
+            if (outcomes.every(Option.isSome)) return
+            yield* session.produceBlock
+            yield* Effect.sleep("100 millis")
+          }
+        }).pipe(Effect.timeoutOption(Duration.seconds(Processes.patienceSeconds() * 3)))
+      ),
     // the runner of `given.aRunnerThatIsKilled` reaches its kill point, where it kills itself with SIGKILL
     theRunnerIsKilled: (at: World.KillAt) =>
       step(
@@ -197,12 +324,13 @@ export const make = Effect.fnUntraced(function*() {
         })
       ),
     aBlockIsProduced: () => step("when", "a block is produced", session.produceBlock),
-    theExecutionIsCancelled: (key: string) => step("when", `the execution of ${key} is cancelled`, session.cancel(key)),
+    theExecutionIsCancelled: (key: string) =>
+      step("when", `the execution of ${key} is cancelled`, Effect.suspend(() => session.cancel(key, via))),
     theFeeIsBumped: (key: string) =>
       step(
         "when",
         `the fee of ${key} is bumped`,
-        Effect.flatMap(attempts(key), (signed) => session.bump(key, signed.length))
+        Effect.flatMap(attempts(key), (signed) => session.bump(key, signed.length, via))
       )
   }
 
@@ -216,6 +344,113 @@ export const make = Effect.fnUntraced(function*() {
           yield* need("ManualBlocks")
           yield* need("VisiblePool")
           yield* session.until(`the transaction of ${key} in the pool`, held(key))
+        })
+      ),
+    // Several executions of one account are in flight: the node holds what was last signed for each of them, an
+    // attempt, a replacement or a filler, and the runner of each read the node since
+    theNodeHoldsTheLastSignedOf: (keys: ReadonlyArray<string>, expected: "attempt" | "replacement" | "filler") =>
+      step(
+        "then",
+        `the node holds the ${expected} of ${keys.join(", ")}`,
+        Effect.gen(function*() {
+          yield* need("ManualBlocks")
+          yield* need("VisiblePool")
+          yield* session.until(
+            `the ${expected} of ${keys.join(", ")} in the pool`,
+            Effect.gen(function*() {
+              for (const key of keys) {
+                const signed = yield* session.signed(key)
+                const last = signed.at(-1)
+                const kind = last === undefined
+                  ? undefined
+                  : last.filler
+                  ? "filler"
+                  : signed.length === 1
+                  ? "attempt"
+                  : "replacement"
+                if (last === undefined || kind !== expected) return false
+                if (!(yield* session.pool(World.accountOf(key))).includes(last.hash)) return false
+                if (expected === "attempt" && !(yield* session.stored(key)).includes("observe/1")) return false
+              }
+              return true
+            })
+          )
+        })
+      ),
+    theClientReceivedTheOutcomeOf: (key: string) =>
+      step(
+        "then",
+        `the client process received the outcome of ${key}, the one the engine stores`,
+        Effect.gen(function*() {
+          const outcome = yield* ended(key)
+          expect(yield* session.awaited(key)).toBe(outcome._tag)
+        })
+      ),
+    runnersAreAlive: (count: number) =>
+      step("then", `${count} runners are alive`, Effect.sync(() => expect(session.runners()).toHaveLength(count))),
+    // the shards are assigned again when a runner joins: an execution in flight goes to it from a runner that stays
+    anExecutionMovedTo: (runner: number) =>
+      step(
+        "then",
+        "an execution in flight moved to the runner that joined, from a runner that is still alive",
+        session.until(
+          "an execution on the runner that joined",
+          Effect.map(
+            session.handovers,
+            (handovers) => handovers.some((each) => each.to === runner && each.how === "Rebalanced")
+          )
+        )
+      ),
+    // Each event committed once, in this order. How many times the handler ran is left to the invariants: a runner
+    // that leaves while a hook runs has it delivered again
+    theEventsCommitted: (key: string, expected: ReadonlyArray<World.Recorded["tag"]>) =>
+      step(
+        "then",
+        `the hooks were told ${expected.join(", ")} of ${key}, in this order`,
+        Effect.gen(function*() {
+          expect(yield* tags(key)).toStrictEqual(expected)
+        })
+      ),
+    // How long each execution that changed runner had none, by the reason it changed. `within` bounds a reason in
+    // milliseconds. The line is printed, and appended to the file `STORY_CRASH_HANDOVERS` names
+    theHandoversAreReported: (label: string, within: Partial<Record<World.Handover["how"], number>> = {}) =>
+      step(
+        "then",
+        `the time each execution spent without a runner is reported${
+          Object.entries(within).map(([how, millis]) => `, and stays under ${millis} ms when ${how}`).join("")
+        }`,
+        Effect.gen(function*() {
+          const handovers = yield* session.handovers
+          const lines: Array<string> = []
+          for (const how of ["Stopped", "Killed", "Rebalanced", "Frozen"] as const) {
+            const millis = handovers.filter((each) => each.how === how).map((each) => each.millis)
+              .sort((one, other) => one - other)
+            if (millis.length === 0) continue
+            const median = millis[Math.floor(millis.length / 2)]
+            lines.push(`${how}: ${millis.length} handovers, ${millis[0]} / ${median} / ${millis.at(-1)} ms`)
+            if (process.env.STORY_CRASH_HANDOVERS !== undefined) {
+              Fs.appendFileSync(
+                process.env.STORY_CRASH_HANDOVERS,
+                `${JSON.stringify({ world: world.name, label, how, millis })}\n`
+              )
+            }
+          }
+          const stops = [...session.stops()].sort((one, other) => one - other)
+          if (stops.length > 0) {
+            lines.push(
+              `SIGTERM to the end of the process: ${stops[0]} / ${stops[Math.floor(stops.length / 2)]} / ${
+                stops.at(-1)
+              } ms`
+            )
+          }
+          const line = `handovers of ${label} on ${world.name} (min / median / max): ${
+            lines.length === 0 ? "none" : lines.join("; ")
+          }`
+          console.log(line)
+          for (const [how, bound] of Object.entries(within)) {
+            const late = handovers.filter((each) => each.how === how && each.millis > bound)
+            expect(late, line).toStrictEqual([])
+          }
         })
       ),
     theReplacementIsSentToTheNode: (key: string) =>

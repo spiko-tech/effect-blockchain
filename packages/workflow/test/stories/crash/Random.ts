@@ -41,7 +41,7 @@ export const optionsFromEnvironment = (environment: Record<string, string | unde
 }
 
 // mulberry32: the same numbers for the same seed on every platform
-const generator = (seed: number) => {
+export const generator = (seed: number) => {
   let state = seed >>> 0
   return () => {
     state = (state + 0x6D2B79F5) >>> 0
