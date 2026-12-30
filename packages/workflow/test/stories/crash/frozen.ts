@@ -98,6 +98,34 @@ const steps = Effect.fnUntraced(function*() {
             expect(landed.map((each) => each.hash)).toStrictEqual([outcome.hash])
           })
         ),
+      // Both runners run the execution from the activity the first one stopped in. Each event is committed once, and
+      // a handler from that activity on runs once or twice with one idempotency key: the engine checks the owner of
+      // the execution before it stores a result, and the handler of a runner that lost it has already run by then.
+      // `twice` is the hook the first runner stopped in: its handler ran before the stop, and the second runner ran it
+      theHooksWereToldByOneOrBothRunners: (
+        key: string,
+        expected: ReadonlyArray<World.Recorded["tag"]>,
+        from: World.Recorded["tag"],
+        twice: boolean
+      ) =>
+        step(
+          "then",
+          `the hooks were told ${expected.join(", ")} of ${key}, each one committed once, and from ${from} on by one ` +
+            `runner or by both${twice ? `, ${from} by both` : ""}`,
+          Effect.gen(function*() {
+            const events = yield* session.events(key)
+            const deliveries = yield* session.deliveries(key)
+            expect(events.map((event) => event.tag)).toStrictEqual(expected)
+            expect(new Set(deliveries.map((each) => each.idempotencyKey)).size).toBe(expected.length)
+            const first = expected.indexOf(from)
+            const counts = events.map((event) =>
+              deliveries.filter((each) => each.idempotencyKey === event.idempotencyKey).length
+            )
+            expect(counts.slice(0, first)).toStrictEqual(counts.slice(0, first).map(() => 1))
+            expect(counts.slice(first).filter((count) => count < 1 || count > 2)).toStrictEqual([])
+            expect(counts[first]).toBe(twice ? 2 : counts[first])
+          })
+        ),
       // the filler replaced the replacement in the node, and the chain holds the filler at the sequence
       theFillerIsMinedInPlaceOfTheReplacement: (key: string) =>
         step(
@@ -256,7 +284,12 @@ export const onALeasedAccount: ReadonlyArray<Story.Story> = leased.map((activity
       yield* when.theRunnerStored(key, activity)
       yield* when.theFrozenRunnerRunsAgain()
       yield* then.theOriginalIsMinedOnce(key)
-      yield* then.theHooksWereTold(key, ["Prepared", "Signed", "Broadcast", "Confirmed"], again(at))
+      yield* then.theHooksWereToldByOneOrBothRunners(
+        key,
+        ["Prepared", "Signed", "Broadcast", "Confirmed"],
+        activity === "broadcast/1" ? "Broadcast" : "Signed",
+        activity.startsWith("hook:")
+      )
       yield* when.aTransactionIsSubmitted(second)
       yield* then.theOriginalIsMinedOnce(second)
       yield* then.theyUsedSequencesThatFollow(key, second)

@@ -472,7 +472,9 @@ the work of `sign/1`, of `hook:Signed/1` and of each activity of a bump (`replac
 `hook:Replaced/1`), while a `bump` and then a `cancel` reach the second runner, and twice in one execution. On a
 `Lease` lane it stops after the work of `sign/1`, `hook:Signed/1` and `broadcast/1`, and runs again as soon as the
 second runner stored that activity. Each story ends with one transaction per attempt, each event committed once, and
-the handler of the hook the first runner stopped in delivered twice.
+the handler of the hook the first runner stopped in delivered twice. On the `Lease` lane both runners run the
+execution from that activity on, and the handler of a later event runs once or twice: it ran twice for `Broadcast` in
+1 run of 18 on Stellar quickstart.
 
 After the first runner runs again, an execution sometimes stops moving, about 1 story in 50 on a busy machine: its
 story fails on "the end of the execution did not come within 30 seconds" with every transaction and event as
