@@ -91,9 +91,11 @@ const freePort = Effect.gen(function*() {
   return port
 })
 
-// The lines of a file the runners append to. A file that is just created is empty, and has no line
+// The lines of a file the runners append to. A file that is just created is empty, and has no line. A read can see
+// the start of a line a runner is appending (Linux grows the file page by page during one `write`): what follows the
+// last newline is not a line yet
 const linesOf = (file: string): ReadonlyArray<string> =>
-  Fs.existsSync(file) ? Fs.readFileSync(file, "utf8").split("\n").filter((line) => line !== "") : []
+  Fs.existsSync(file) ? Fs.readFileSync(file, "utf8").split("\n").slice(0, -1).filter((line) => line !== "") : []
 
 // How long a wait may last, in seconds: 30, and longer when the shard locks expire later than in `Wire.shardingConfig`,
 // as with `STORY_CRASH_SHARDING=defaults`, since the executions of a killed runner wait for that
