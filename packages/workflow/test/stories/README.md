@@ -399,6 +399,8 @@ ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmiss
 STORY_CRASH_ALL=1 GETH_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.crash.stories.test.ts
 # the Lease lane, on the local Stellar network of `packages/stellar/test/utils/quickstart.ts`
 QUICKSTART_RPC_URL=http://127.0.0.1:8000/rpc pnpm vitest run packages/stellar/test/StellarSubmission.crash.stories.test.ts
+# several runners that arrive and leave, and every story of them with `STORY_CRASH_ALL`
+ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.crash.runners.stories.test.ts --reporter=verbose
 # what the runners print
 WORKFLOW_RUNNER_LOGS=1 ANVIL_RPC_URL=http://127.0.0.1:8545 pnpm vitest run packages/evm/test/EvmSubmission.crash.stories.test.ts -t "broadcast/1 ran"
 ```
@@ -527,6 +529,54 @@ actions and the delays of a round, all drawn before the round runs. What the run
 kill from outside lands where the runner is after its delay, and an action on an execution that ended by then does
 nothing. A round replayed from its seed can therefore pass: the report of a failing round lists what happened in it,
 with the times.
+
+### Several runners
+
+`severalRunners.ts` has the stories of runners that arrive and leave on one storage while executions are in flight.
+Each runner has its own address, and a client process, which is `node <entry script>` with the `Client` role, sends
+every submission and signal: it is a member of the cluster that is assigned no shard (`clientOnly`), as the API
+process of an application.
+
+| story               | moves                                                                                   |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| rolling deployment  | a runner joins, then the oldest one leaves, until every runner is replaced              |
+| scale up and down   | a runner joins while an execution is in flight on every shard, then leaves with SIGTERM |
+| every runner killed | all die at once, signals are stored while none is alive, and as many start together     |
+| crash loop          | a runner joins and is killed 4 times at one address, next to healthy ones               |
+
+A rolling deployment is told twice: the old runners leave with SIGTERM, which `NodeRuntime.runMain` turns into the
+interruption of the layer of the runner, and with SIGKILL, as a pod that outlives its termination grace period. Its
+client process is replaced too, and the new one waits for the outcome of an `execute` to the end. Each story runs on
+one account and on two, with the traffic of its lane around each move:
+
+- on a `Counter` lane whose node holds its pool (Anvil, go-ethereum), an execution that waits for a block, one that
+  is bumped, one that is cancelled and one that is submitted, the last three as the runner leaves;
+- on a `Lease` lane (Stellar quickstart), three executions that wait for the account one behind the other, one that
+  is cancelled before it is submitted and one that is submitted as the runner leaves.
+
+A pull request runs five stories: the rolling deployment of 3 runners with SIGTERM on two accounts and with SIGKILL on
+one, the scaling of 2 runners on two accounts, 3 runners killed at once on one account, and the crash loop next to 2
+runners on two accounts. `STORY_CRASH_ALL` adds the others, with up to 4
+runners, 5 alive at once.
+
+A runner appends a line to a trace file when an activity starts in its process, when its body runs and ends, when
+its result is stored and when it is interrupted. `then.theHandoversAreReported` reads in it how long each execution that changed runner had none,
+from the signal its runner received or from the interruption of its activity to the first activity in the next
+runner, and prints the shortest, the median and the longest time for each reason: `Stopped` (SIGTERM), `Killed`,
+`Rebalanced` (the shards were assigned again while its runner stayed alive) and `Frozen`. A story fails when an
+execution waits longer than `shardLockExpiration` after a SIGTERM or a join: only a killed runner makes its executions
+wait for its shard locks. `STORY_CRASH_SHARDING=defaults` runs the sessions on the defaults of `ShardingConfig` in
+place of the short delays of `Wire.ts`, to measure what a deployment that sets nothing waits for.
+
+`RandomRunners.ts` is the randomized mode: rounds of 4 to 8 executions, started with 1 to `STORY_CRASH_RUNNERS`
+runners (3 by default), in which runners join, receive SIGTERM, are killed and stop running for less than a third
+of `shardLockExpiration`, while a client process submits, cancels and bumps. The runners left at the end of a round
+end every execution, and a runner that ended by itself breaks the round.
+
+```sh
+STORY_CRASH_SEED=1754820862 STORY_CRASH_EVENTS=200 STORY_CRASH_RUNNERS=4 ANVIL_RPC_URL=http://127.0.0.1:8545 \
+  pnpm vitest run packages/evm/test/EvmSubmission.crash.runners.random.test.ts --reporter=verbose
+```
 
 ### A runner for another chain
 

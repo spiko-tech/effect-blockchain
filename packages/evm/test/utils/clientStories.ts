@@ -1,14 +1,19 @@
 // The stories of what one EVM client does differently from the others, and of what the workflow does about it. They
 // run on the world of that client, after the stories every chain shares. `make` adds to the shared vocabulary the
-// steps that read what only an EVM session has: the fees of an attempt, the reason of a refusal and the fee market.
+// steps that read what only an EVM session has: the fees of an attempt, the reason of a refusal, the fee market and
+// the contract a creation deploys. The stories of a creation, `creations`, run on every client.
+import { createdAddress } from "@effect-blockchain/evm/EvmAddress"
+import type { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
+import { EvmTransactionHash } from "@effect-blockchain/evm/EvmTransactionHash"
 import * as Story from "@effect-blockchain/workflow/test/stories/Story"
 import type * as World from "@effect-blockchain/workflow/test/stories/World"
 import { expect } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Schedule from "effect/Schedule"
+import * as Contracts from "./contracts.ts"
 import * as Worlds from "./worlds.ts"
 
 const gwei = (value: number) => BigInt(Math.round(value * 1e9))
@@ -50,6 +55,29 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
         market = fees
       })
     )
+  // the hash of the creation that is no attempt, by the key whose sequence it used
+  const foreign = new Map<string, string>()
+  // the address the first attempt of the key deploys to: the one its sender and its nonce give
+  const contractOf = (key: string) => {
+    const { contractAddress, nonce } = session.raw(attempt(key, 1))
+    expect(contractAddress).toBe(createdAddress({ sender: session.signer.address, nonce }))
+    return contractAddress!
+  }
+  // the receipt of the transaction the execution of the key ended `Confirmed` with
+  const receiptOf = Effect.fnUntraced(function*(key: string) {
+    const outcome = yield* session.outcome(key)
+    if (outcome._tag !== "Confirmed") throw new Error(`${key} ended ${outcome._tag}`)
+    return yield* receiptAt(outcome.hash)
+  })
+  const receiptAt = Effect.fnUntraced(function*(hash: string) {
+    const receipt = yield* session.run(
+      Effect.flatMap(EvmRpc.EvmRpc, (rpc) => rpc.getTransactionReceipt({ hash: EvmTransactionHash.make(hash) }))
+    ).pipe(Effect.orDie)
+    if (receipt === null) throw new Error(`the node has no receipt for ${hash}`)
+    return receipt
+  })
+  const codeAt = (address: ReturnType<typeof contractOf>, blockNumber: bigint) =>
+    session.run(Effect.flatMap(EvmRpc.EvmRpc, (rpc) => rpc.getCode({ address, blockNumber }))).pipe(Effect.orDie)
   // the keys whose execution has not ended
   const unfinished = (keys: ReadonlyArray<string>) => {
     const ended = new Set(session.executions().flatMap(({ ended, key }) => ended ? [key] : []))
@@ -86,6 +114,45 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
           yield* status(observe(attempt(key, 1)), "Pending")
         })
       ),
+    aContractCreationPendingInThePool: (key: string) =>
+      step(
+        "given",
+        `the creation of a contract for ${key} pending in the pool`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          yield* need("ManualBlocks")
+          yield* session.creates(key, "Logger")
+          yield* session.start(key)
+          yield* told(key, "Broadcast")
+          yield* status(observe(attempt(key, 1)), "Pending")
+        })
+      ),
+    aContractCreationTheNodeHoldsBehindAGap: (key: string) =>
+      step(
+        "given",
+        `the creation of a contract for ${key} that the node holds behind an unused sequence`,
+        Effect.gen(function*() {
+          yield* need("VisiblePool")
+          yield* session.creates(key, "Logger")
+          yield* session.start(key)
+          yield* told(key, "Broadcast")
+          yield* status(observe(attempt(key, 1)), "Pending")
+        })
+      ),
+    // the workflow is told its broadcast succeeded, and the node never receives the creation
+    aContractCreationThatNeverReachesTheNode: (key: string) =>
+      step(
+        "given",
+        `the creation of a contract for ${key} whose broadcasts never reach the node`,
+        Effect.gen(function*() {
+          yield* need("WithholdBroadcast")
+          yield* session.creates(key, "Logger")
+          yield* session.withhold(key, 1)
+          yield* session.start(key)
+          yield* told(key, "Broadcast")
+          expect(yield* session.statusOf(observe(attempt(key, 1)))).toBe("NotFound")
+        })
+      ),
     // one after the other: each takes the sequence after the last one. The node answered a hash for each of them
     transactionsSentOneAfterTheOther: (keys: ReadonlyArray<string>) =>
       step(
@@ -104,6 +171,40 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
 
   const when = {
     ...shared.when,
+    aContractCreationIsSubmitted: (key: string) =>
+      step(
+        "when",
+        `the creation of a contract is submitted for ${key}`,
+        Effect.andThen(session.creates(key, "Logger"), session.start(key))
+      ),
+    aContractCreationThatCannotBePreparedIsSubmitted: (key: string, contract: "Reverts" | "Nothing") =>
+      step(
+        "when",
+        `the creation of a contract whose constructor ${
+          contract === "Reverts" ? "reverts" : "returns no code"
+        } is submitted for ${key}`,
+        Effect.gen(function*() {
+          yield* need("FailAtPrepare")
+          yield* session.creates(key, contract)
+          yield* session.start(key)
+        })
+      ),
+    // the address is known since the creation was signed
+    aCallOfTheContractIsSubmitted: (key: string, creation: string) =>
+      step(
+        "when",
+        `a call of the contract of ${creation} is submitted for ${key}`,
+        Effect.andThen(session.calls(key, creation), session.start(key))
+      ),
+    aCreationThatIsNoAttemptUsesTheSequenceOf: (key: string) =>
+      step(
+        "when",
+        `the account creates another contract, by a transaction that is no attempt, at the sequence of ${key}`,
+        Effect.gen(function*() {
+          yield* need("ForeignTransaction")
+          foreign.set(key, yield* session.deployAtSequenceOf(key, "Idle"))
+        })
+      ),
     theMarketPays: (fees: EvmRelayer.EvmFees) =>
       step("when", `the market moves: a transaction now pays ${feesOf(fees)}`, setMarket(fees)),
     // what `EvmRelayer.estimateFees` answers on a network whose minimum priority fee it knows, as Polygon
@@ -126,7 +227,11 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
         })
       ),
     // A transaction the workflow sends again enters a later block: a block is produced each time the node holds a
-    // transaction of an execution that has not ended, until they all ended
+    // transaction of an execution that has not ended and that a block can take, until they all ended. A transaction
+    // above a sequence the node holds nothing at is pending for the node and enters no block. go-ethereum 1.17.12
+    // holds one for up to `rebroadcastAfter` when it keeps a transaction the workflow sent again while the one
+    // before is still dropped: a block per read of that transaction used the 20 rounds in under a second. Each round
+    // now lands a transaction: 1 to 3 rounds for the 67 executions of `landsWhatTheQueueDropped`
     blocksAreProducedUntilTheyLand: (keys: ReadonlyArray<string>) =>
       step(
         "when",
@@ -135,11 +240,19 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
           yield* need("VisiblePool")
           yield* Effect.gen(function*() {
             yield* session.until(
-              "a transaction of these executions in the pool, or their end",
+              "a transaction of these executions that a block can take, or their end",
               Effect.gen(function*() {
-                // read one by one, up to the first one the node holds
-                for (const each of unfinished(keys).flatMap(sent)) {
-                  if ((yield* session.statusOf(each)) === "Pending") return true
+                const held = unfinished(keys).flatMap(sent).sort((a, b) =>
+                  Number((a.sequence ?? BigInt(0)) - (b.sequence ?? BigInt(0)))
+                )
+                // the lowest sequence at which the node holds no transaction of these executions
+                let gap: bigint | undefined
+                // read one by one in the order of the sequences, up to the first one a block can take
+                for (const each of held) {
+                  if (gap !== undefined && each.sequence !== undefined && each.sequence > gap) break
+                  const status = yield* session.statusOf(each)
+                  if (status === "Pending") return true
+                  if (status === "NotFound") gap = gap ?? each.sequence
                 }
                 return unfinished(keys).length === 0
               })
@@ -155,6 +268,79 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
 
   const then = {
     ...shared.then,
+    // read on the node, at the block of the receipt: the code, and the address the node gives the creation
+    theContractIsAtTheAddressItsAttemptNames: (key: string) =>
+      step(
+        "then",
+        `the code of the contract of ${key} is at the address its attempt names`,
+        Effect.gen(function*() {
+          const address = contractOf(key)
+          const receipt = yield* receiptOf(key)
+          expect(receipt).toMatchObject({ status: 1, to: null, contractAddress: address })
+          expect(yield* codeAt(address, receipt.blockNumber)).toBe(Contracts.LOGGER_CODE)
+        })
+      ),
+    everyAttemptDeploysToTheSameAddress: (key: string) =>
+      step(
+        "then",
+        `every attempt of ${key} deploys to the same address`,
+        Effect.sync(() => {
+          const addresses = session.attempts(key).map((each) => session.raw(each).contractAddress)
+          expect(addresses.length).toBeGreaterThan(1)
+          expect(addresses).toStrictEqual(addresses.map(() => contractOf(key)))
+        })
+      ),
+    // the error `prepare` ended on, which `EvmSubmission.isFinal` accepts at that step
+    prepareFailedFor: (key: string, reason: EvmRelayer.EvmSimulationError["reason"]["_tag"]) =>
+      step(
+        "then",
+        `the prepare of ${key} failed with ${reason}`,
+        Effect.sync(() =>
+          expect(session.activities.of(key).filter(({ name }) => name.startsWith("prepare"))).toMatchObject([{
+            ended: true,
+            result: { _tag: "StepFailed", error: { _tag: "EvmSimulationError", reason: { _tag: reason } } }
+          }])
+        )
+      ),
+    // the sequencer was not asked, and the account of the story sent nothing
+    noSequenceWasTakenFor: (key: string) =>
+      step(
+        "then",
+        `no sequence was allocated for ${key}, and the account has used none`,
+        Effect.gen(function*() {
+          yield* need("Sequences")
+          expect(session.allocations(key)).toStrictEqual([])
+          expect(yield* session.nextSequence).toBe(BigInt(0))
+        })
+      ),
+    // the contract emits one log when it is called: the node may add logs of its own, as Bor does for a transfer
+    theCallRanTheContractOf: (key: string, creation: string) =>
+      step(
+        "then",
+        `the call of ${key} ran the code of the contract of ${creation}`,
+        Effect.gen(function*() {
+          const address = contractOf(creation)
+          const receipt = yield* receiptOf(key)
+          expect(receipt).toMatchObject({ status: 1, to: address })
+          expect(receipt.logs.map((log) => log.address)).toContain(address)
+        })
+      ),
+    // The outcome names the creation that used the sequence. A creation deploys where its sender and its nonce say:
+    // the address the attempt names holds the contract of the other creation
+    itsSequenceWasTakenByTheOtherCreation: (key: string, code: EvmHexData) =>
+      step(
+        "then",
+        `the outcome of ${key} names the other creation, whose contract is at the address the attempt names`,
+        Effect.gen(function*() {
+          const hash = foreign.get(key)
+          if (hash === undefined) throw new Error(`no other creation used the sequence of ${key}`)
+          expect(yield* session.outcome(key)).toMatchObject({ _tag: "SequenceTaken", usedBy: hash })
+          const address = contractOf(key)
+          const receipt = yield* receiptAt(hash)
+          expect(receipt).toMatchObject({ status: 1, to: null, contractAddress: address })
+          expect(yield* codeAt(address, receipt.blockNumber)).toBe(code)
+        })
+      ),
     // The broadcast activity of the attempt ended without success, the retries included, and the node refuses the
     // same bytes for `reason`: it does not hold them
     theNodeRefusesTheAttempt: (key: string, number: number, reason: Worlds.Refusal) =>
@@ -534,33 +720,173 @@ const landsBeyondTheSenderLimitOfEtherlink = Story.story(
   })
 )
 
-export const anvil: ReadonlyArray<Story.Story> = [replacesATinyPriorityFee(BigInt(0)), countsNoTransactionBehindAGap]
+// A creation has no `to`: the node estimates its init code, and deploys the contract at the address the sender and
+// the nonce give, which the attempt names as soon as it is signed
+const landsAContractCreation = Story.story(
+  "lands the creation of a contract, whose code is at the address the attempt named when it was signed",
+  {},
+  Effect.gen(function*() {
+    const { then, when } = yield* make()
+    yield* when.aContractCreationIsSubmitted("deploy-1")
+    yield* then.itIsSentToTheNode("deploy-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("deploy-1")
+    yield* then.theContractIsAtTheAddressItsAttemptNames("deploy-1")
+    yield* then.theHooksWereToldBesideInclusions("deploy-1", ["Prepared", "Signed", "Broadcast", "Confirmed"])
+  })
+)
+
+// a replacement keeps the nonce, so it deploys to the same address
+const replacesAContractCreation = Story.story(
+  "replaces the creation of a contract by fee: the replacement deploys to the address the first attempt named",
+  { requires: ["ManualBlocks", "VisiblePool", "ReplaceByFee"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.aContractCreationPendingInThePool("deploy-1")
+    yield* when.theFeeIsBumped("deploy-1")
+    yield* then.aReplacementIsPendingInThePool("deploy-1")
+    yield* then.everyAttemptDeploysToTheSameAddress("deploy-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theReplacementIsMined("deploy-1")
+    yield* then.theOriginalIsNeverMined("deploy-1")
+    yield* then.theContractIsAtTheAddressItsAttemptNames("deploy-1")
+  })
+)
+
+// The same on a node that closes its blocks by itself: the creation waits behind an unused nonce, and is replaced
+// there
+const replacesAContractCreationBehindAGap = Story.story(
+  "replaces behind a nonce gap the creation of a contract: the replacement deploys to the address the first attempt" +
+    " named",
+  { requires: ["CounterLane", "VisiblePool", "ReplaceByFee"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.anExecutionHeldBeforeItsBroadcast("payment-1")
+    yield* given.aContractCreationTheNodeHoldsBehindAGap("deploy-2")
+    yield* when.theFeeIsBumped("deploy-2")
+    yield* then.aReplacementIsSent("deploy-2")
+    yield* then.everyAttemptDeploysToTheSameAddress("deploy-2")
+    yield* when.theHeldExecutionIsReleased("payment-1")
+    yield* then.itIsSentToTheNode("payment-1")
+    yield* when.blocksAreProducedUntilTheyLand(["payment-1", "deploy-2"])
+    yield* then.theOriginalIsMined("payment-1")
+    yield* then.theReplacementIsMined("deploy-2")
+    yield* then.theOriginalIsNeverMined("deploy-2")
+    yield* then.theContractIsAtTheAddressItsAttemptNames("deploy-2")
+  })
+)
+
+// `prepare` runs before the allocation: the node refuses to estimate a constructor that reverts, and `eth_call`
+// answers no code for one that returns none, which would land with status 1 and deploy nothing
+const rejectsACreationAtPrepare = (contract: "Reverts" | "Nothing") =>
+  Story.story(
+    `rejects at prepare the creation of a contract whose constructor ${
+      contract === "Reverts" ? "reverts" : "returns no code"
+    }, and takes no nonce for it`,
+    { requires: ["Sequences", "FailAtPrepare"] },
+    Effect.gen(function*() {
+      const { then, when } = yield* make()
+      yield* when.aContractCreationThatCannotBePreparedIsSubmitted("deploy-1", contract)
+      yield* then.itIsRejectedBeforeAnySignature("deploy-1")
+      yield* then.prepareFailedFor("deploy-1", contract === "Reverts" ? "SimulationFailed" : "NoCodeDeployed")
+      yield* then.noSequenceWasTakenFor("deploy-1")
+      // the next creation of the account takes its first nonce
+      yield* when.aContractCreationIsSubmitted("deploy-2")
+      yield* then.itIsSentToTheNode("deploy-2")
+      yield* when.aBlockIsProduced()
+      yield* then.theOriginalIsMined("deploy-2")
+      yield* then.theContractIsAtTheAddressItsAttemptNames("deploy-2")
+    })
+  )
+
+// `prepare` simulates on the state of the node: the call is submitted once the creation is confirmed, so that its gas
+// is estimated on the code of the contract. Its payload is built from the address the attempt of the creation names
+const callsTheContractItCreated = Story.story(
+  "lands the creation of a contract, then a call of that contract, as two executions of the account in order",
+  { requires: ["Sequences"] },
+  Effect.gen(function*() {
+    const { then, when } = yield* make()
+    yield* when.aContractCreationIsSubmitted("deploy-1")
+    yield* then.itIsSentToTheNode("deploy-1")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("deploy-1")
+    yield* then.theContractIsAtTheAddressItsAttemptNames("deploy-1")
+    yield* when.aCallOfTheContractIsSubmitted("call-2", "deploy-1")
+    yield* then.itIsSentToTheNode("call-2")
+    yield* when.aBlockIsProduced()
+    yield* then.theOriginalIsMined("call-2")
+    yield* then.theyUseConsecutiveSequences("deploy-1", "call-2")
+    yield* then.theCallRanTheContractOf("call-2", "deploy-1")
+  })
+)
+
+// A deployment the account sends by another way takes the nonce the sequencer allocated. The block names it by its
+// sender and its nonce: its `to` is null
+const endsWhenAnotherCreationTakesTheSequence = Story.story(
+  "ends with SequenceTaken, naming the transaction, when a creation that is no attempt uses the sequence of a creation",
+  { requires: ["Sequences", "ForeignTransaction", "WithholdBroadcast"] },
+  Effect.gen(function*() {
+    const { given, then, when } = yield* make()
+    yield* given.aContractCreationThatNeverReachesTheNode("deploy-1")
+    yield* when.aCreationThatIsNoAttemptUsesTheSequenceOf("deploy-1")
+    yield* then.itEndsWithItsSequenceTaken("deploy-1")
+    yield* then.itsSequenceWasTakenByTheOtherCreation("deploy-1", Contracts.IDLE_CODE)
+    yield* then.theOriginalIsNeverMined("deploy-1")
+    yield* then.theHooksWereTold("deploy-1", ["Prepared", "Signed", "Broadcast", "SequenceTaken"])
+  })
+)
+
+// The stories of a creation, for every client. A world skips, with the reason, the ones that require a capability
+// its node lacks
+export const creations: ReadonlyArray<Story.Story> = [
+  landsAContractCreation,
+  replacesAContractCreation,
+  rejectsACreationAtPrepare("Reverts"),
+  rejectsACreationAtPrepare("Nothing"),
+  callsTheContractItCreated,
+  endsWhenAnotherCreationTakesTheSequence
+]
+
+export const anvil: ReadonlyArray<Story.Story> = [
+  replacesATinyPriorityFee(BigInt(0)),
+  countsNoTransactionBehindAGap,
+  ...creations
+]
 
 // the block producer of `geth --dev` takes no priority fee under 1 wei
-export const geth: ReadonlyArray<Story.Story> = [replacesATinyPriorityFee(BigInt(1)), landsWhatTheQueueDropped]
+export const geth: ReadonlyArray<Story.Story> = [
+  replacesATinyPriorityFee(BigInt(1)),
+  landsWhatTheQueueDropped,
+  ...creations
+]
 
 export const reth: ReadonlyArray<Story.Story> = [
   replacesATinyPriorityFee(BigInt(0)),
   replacesATinyPriorityFee(BigInt(1)),
-  countsNoTransactionBehindAGap
+  countsNoTransactionBehindAGap,
+  ...creations
 ]
 
 export const bor: ReadonlyArray<Story.Story> = [
   replacesATinyPriorityFeeBehindAGap(BigInt(1)),
   replacesAnAttemptUnderTheMinimumOfBor,
-  landsWhatTheQueueDropped
+  landsWhatTheQueueDropped,
+  ...creations,
+  replacesAContractCreationBehindAGap
 ]
 
 export const nitro: ReadonlyArray<Story.Story> = [
   confirmsAtOnceOnNitro,
   landsBehindAGapOnNitro,
   replacesARefusedAttemptOnNitro,
-  cannotCancelASequencedAttemptOnNitro
+  cannotCancelASequencedAttemptOnNitro,
+  ...creations
 ]
 
 export const etherlink: ReadonlyArray<Story.Story> = [
   keepsTheFirstSubmittedOnEtherlink,
   cannotCancelAPendingAttemptOnEtherlink,
   landsBehindAGapOnEtherlink,
-  landsBeyondTheSenderLimitOfEtherlink
+  landsBeyondTheSenderLimitOfEtherlink,
+  ...creations
 ]

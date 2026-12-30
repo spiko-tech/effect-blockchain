@@ -42,13 +42,14 @@ jobs:
   # random while several executions run together. The seed is printed, and
   # `packages/workflow/test/stories/README.md` tells how to replay a round that breaks an invariant
   process-kills:
-    name: Process kills (${{ matrix.node }})
+    name: Process kills (${{ matrix.node }}, PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         node: [anvil, geth, stellar]
+        postgres: [17, 15]
         include:
           - node: anvil
             test: packages/evm/test/EvmSubmission.crash
@@ -56,6 +57,10 @@ jobs:
             test: packages/evm/test/EvmSubmission.crash
           - node: stellar
             test: packages/stellar/test/StellarSubmission.crash
+          - postgres: 17
+            image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 # postgres:17-alpine
+          - postgres: 15
+            image: postgres@sha256:6cf3558b7ebb0fbd4e497e84d7e11257c279f6191c774ebb70d34007992b59d8 # postgres:15-alpine
     env:
       WORKFLOW_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
@@ -65,7 +70,7 @@ jobs:
       - name: Start PostgreSQL
         run: |
           # each story creates its own database, and its runners hold a pool each
-          docker run --detach --name postgres --publish 5432:5432 --env POSTGRES_PASSWORD=postgres postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 -c max_connections=300 # postgres:17-alpine
+          docker run --detach --name postgres --publish 5432:5432 --env POSTGRES_PASSWORD=postgres ${{ matrix.image }} -c max_connections=300
           timeout 60 bash -c 'until docker exec postgres psql --username postgres --command "SELECT 1"; do sleep 1; done'
       - name: Install Foundry
         if: matrix.node == 'anvil'
@@ -103,11 +108,30 @@ jobs:
         if: always()
         run: |
           seed=$(( (RANDOM << 15) | RANDOM ))
-          echo "::notice title=Random kills (${{ matrix.node }})::STORY_CRASH_SEED=$seed STORY_CRASH_KILLS=$STORY_CRASH_KILLS"
+          echo "::notice title=Random kills (${{ matrix.node }}, PostgreSQL ${{ matrix.postgres }})::STORY_CRASH_SEED=$seed STORY_CRASH_KILLS=$STORY_CRASH_KILLS"
           STORY_CRASH_SEED=$seed pnpm vitest run ${{ matrix.test }}.random.test.ts --reporter=verbose
         env:
           # about 3 seconds per kill
           STORY_CRASH_KILLS: "400"
+      # Every story of several runners, with 3 and 4 of them, then runners that join, stop, are killed and stop
+      # running at random, with 3 runners and with 4
+      - name: Several runners
+        if: always()
+        run: pnpm vitest run ${{ matrix.test }}.runners.stories.test.ts --reporter=verbose
+        env:
+          STORY_CRASH_ALL: "1"
+      - name: Random moves of several runners
+        if: always()
+        run: |
+          for runners in 3 4; do
+            seed=$(( (RANDOM << 15) | RANDOM ))
+            echo "::notice title=Random moves (${{ matrix.node }}, PostgreSQL ${{ matrix.postgres }})::STORY_CRASH_SEED=$seed STORY_CRASH_EVENTS=$STORY_CRASH_EVENTS STORY_CRASH_RUNNERS=$runners"
+            STORY_CRASH_SEED=$seed STORY_CRASH_RUNNERS=$runners pnpm vitest run ${{ matrix.test }}.runners.random.test.ts --reporter=verbose || failed=1
+          done
+          exit "${failed:-0}"
+        env:
+          # about 3 seconds per event
+          STORY_CRASH_EVENTS: "200"
       - name: No runner is left alive
         if: always()
         run: |

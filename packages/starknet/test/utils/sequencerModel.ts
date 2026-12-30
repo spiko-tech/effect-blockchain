@@ -7,8 +7,10 @@
 //
 // - Gateway, https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_gateway/src/stateful_transaction_validator.rs
 //   a nonce is taken when `account nonce <= nonce <= account nonce + 200` (`max_allowed_nonce_gap`), and an L2 gas
-//   price when it is at least the price of the block (`min_gas_price_percentage` of 100). It then runs
-//   `__validate__` (`run_validate_entry_point`), whose failure is the gateway code `VALIDATE_FAILURE`.
+//   price when it is at least the price of the block (`min_gas_price_percentage` of 100). A `DEPLOY_ACCOUNT` is
+//   taken at the nonce 0 only, for an account whose nonce is 0. It then runs the validator of the blockifier
+//   (`run_validate_entry_point`), every failure of which is the gateway code `VALIDATE_FAILURE`: `__validate__`,
+//   and a balance below the resource bounds (`Options.balances`).
 // - Mempool, https://github.com/starkware-libs/sequencer/blob/8834bbc/crates/apollo_mempool/src/mempool.rs
 //   a transaction replaces the one of its nonce when both its tip and its L2 gas price are at least 10% above, each
 //   raise rounded up (`fee_escalation_percentage`), and a transaction leaves after 60 seconds (`transaction_ttl`).
@@ -20,7 +22,7 @@ import { StarknetAddress } from "@effect-blockchain/starknet/StarknetAddress"
 import * as StarknetNetwork from "@effect-blockchain/starknet/StarknetNetwork"
 import * as Effect from "effect/Effect"
 import * as http from "node:http"
-import { transactionHash } from "../../src/internal/transactionHash.ts"
+import { deployAddress, transactionHash } from "../../src/internal/transactionHash.ts"
 
 // the chain ID the model answers: no public network has it
 export const NETWORK: StarknetNetwork.StarknetNetwork = {
@@ -43,6 +45,7 @@ export const L2_GAS_PRICE = BigInt(1_000_000_000)
 const hex = (value: bigint) => `0x${value.toString(16)}`
 
 interface Pooled {
+  readonly type: "INVOKE" | "DEPLOY_ACCOUNT"
   readonly hash: string
   readonly address: bigint
   readonly nonce: bigint
@@ -67,9 +70,14 @@ const BLOCK_NOT_FOUND = { code: 24, message: "Block not found" }
 const VALIDATION_FAILURE = { code: 55, message: "Account validation failed" }
 
 interface WireTransaction {
-  readonly type: "INVOKE"
+  readonly type: "INVOKE" | "DEPLOY_ACCOUNT"
+  // of an `INVOKE`
   readonly sender_address: string
   readonly calldata: ReadonlyArray<string>
+  // of a `DEPLOY_ACCOUNT`
+  readonly class_hash: string
+  readonly contract_address_salt: string
+  readonly constructor_calldata: ReadonlyArray<string>
   readonly nonce: string
   readonly tip: string
   readonly signature: ReadonlyArray<string>
@@ -93,6 +101,8 @@ export interface Model {
   readonly expire: (hash: string) => void
   // the price of a unit of L2 gas, of the next blocks and of the estimates
   readonly setL2GasPrice: (price: bigint) => void
+  // gives `amount` FRI to `address`, for a model that checks the balances
+  readonly fund: (address: string, amount: bigint) => void
 }
 
 export interface Options {
@@ -101,9 +111,15 @@ export interface Options {
   readonly refusesNoCall?: boolean | undefined
   // a price under the one of the block is refused as Madara 0.11.0-alpha.9 words it, under the code 55
   readonly madaraWording?: boolean | undefined
+  // An address holds what `fund` gave it, and a transaction whose resource bounds are above the balance of its
+  // account is refused. Without it no balance is checked
+  readonly balances?: boolean | undefined
 }
 
-export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = false }: Options = {}): Model => {
+export const make = (
+  { balances = false, clock = Date.now, madaraWording = false, refusesNoCall = false }: Options = {}
+): Model => {
+  const funds = new Map<bigint, bigint>()
   let head = BigInt(0)
   let l2GasPrice = L2_GAS_PRICE
   // the next nonce of each account, after the last block
@@ -111,7 +127,7 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
   // the next nonce of each account after each block that moved it
   const history = new Map<bigint, Array<{ readonly block: bigint; readonly nonce: bigint }>>()
   const pool = new Map<string, Pooled>()
-  const landed = new Map<string, bigint>()
+  const landed = new Map<string, { readonly block: bigint; readonly transaction: Pooled }>()
   // the transactions of each block, in their order
   const blocks = new Map<bigint, Array<Pooled>>()
 
@@ -134,17 +150,26 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
       maxAmount: BigInt(wire.resource_bounds[name].max_amount),
       maxPricePerUnit: BigInt(wire.resource_bounds[name].max_price_per_unit)
     })
-    const senderAddress = StarknetAddress.make(`0x${BigInt(wire.sender_address).toString(16).padStart(64, "0")}`)
+    const common = {
+      chainId: NETWORK.chainId,
+      nonce: BigInt(wire.nonce),
+      resourceBounds: { l1Gas: bound("l1_gas"), l2Gas: bound("l2_gas"), l1DataGas: bound("l1_data_gas") },
+      tip: BigInt(wire.tip)
+    }
+    const deployment = {
+      classHash: wire.class_hash,
+      contractAddressSalt: wire.contract_address_salt,
+      constructorCalldata: wire.constructor_calldata
+    }
+    // the account of a `DEPLOY_ACCOUNT` is the one it deploys
+    const senderAddress = wire.type === "DEPLOY_ACCOUNT"
+      ? deployAddress(deployment)
+      : StarknetAddress.make(`0x${BigInt(wire.sender_address).toString(16).padStart(64, "0")}`)
     const incoming: Pooled = {
-      hash: transactionHash({
-        type: "INVOKE",
-        chainId: NETWORK.chainId,
-        senderAddress,
-        calldata: wire.calldata,
-        nonce: BigInt(wire.nonce),
-        resourceBounds: { l1Gas: bound("l1_gas"), l2Gas: bound("l2_gas"), l1DataGas: bound("l1_data_gas") },
-        tip: BigInt(wire.tip)
-      }),
+      type: wire.type,
+      hash: wire.type === "DEPLOY_ACCOUNT"
+        ? transactionHash({ ...common, ...deployment, type: "DEPLOY_ACCOUNT" })
+        : transactionHash({ ...common, type: "INVOKE", senderAddress, calldata: wire.calldata }),
       address: BigInt(senderAddress),
       nonce: BigInt(wire.nonce),
       tip: BigInt(wire.tip),
@@ -171,7 +196,24 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
     }
     // `validate_nonce`
     const accountNonce = nonceOf(incoming.address)
-    if (incoming.nonce < accountNonce || incoming.nonce > accountNonce + MAX_NONCE_GAP) {
+    if (incoming.type === "DEPLOY_ACCOUNT") {
+      if (accountNonce !== BigInt(0)) {
+        return {
+          error: {
+            ...INVALID_NONCE,
+            data: `Invalid deploy account transaction. Account is already deployed (nonce=${hex(accountNonce)}).`
+          }
+        }
+      }
+      if (incoming.nonce !== BigInt(0)) {
+        return {
+          error: {
+            ...INVALID_NONCE,
+            data: `Invalid transaction nonce. Expected: nonce = 0, got: ${hex(incoming.nonce)}.`
+          }
+        }
+      }
+    } else if (incoming.nonce < accountNonce || incoming.nonce > accountNonce + MAX_NONCE_GAP) {
       return {
         error: {
           ...INVALID_NONCE,
@@ -202,8 +244,24 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
     }
     // `run_validate_entry_point`, after the checks of the mempool. The message is the one a Braavos 1.2.0 account
     // gives on starknet-devnet 0.12.0
-    if (refusesNoCall && BigInt(wire.calldata[0] ?? "0x0") === BigInt(0)) {
+    if (refusesNoCall && incoming.type === "INVOKE" && BigInt(wire.calldata[0] ?? "0x0") === BigInt(0)) {
       return { error: { ...VALIDATION_FAILURE, data: "The `validate` entry point panicked with: Index out of bounds" } }
+    }
+    // `TransactionFeeError::ResourcesBoundsExceedBalance` of the blockifier, in the same validator
+    const balance = funds.get(incoming.address) ?? BigInt(0)
+    const { l1DataGas, l1Gas, l2Gas } = common.resourceBounds
+    const most = l1Gas.maxAmount * l1Gas.maxPricePerUnit + l1DataGas.maxAmount * l1DataGas.maxPricePerUnit +
+      l2Gas.maxAmount * (l2Gas.maxPricePerUnit + common.tip)
+    if (balances && most > balance) {
+      return {
+        error: {
+          ...VALIDATION_FAILURE,
+          data: `Resources bounds ({ l1_gas: { max_amount: ${l1Gas.maxAmount}, max_price_per_unit: ` +
+            `${l1Gas.maxPricePerUnit} }, l2_gas: { max_amount: ${l2Gas.maxAmount}, max_price_per_unit: ` +
+            `${l2Gas.maxPricePerUnit} }, l1_data_gas: { max_amount: ${l1DataGas.maxAmount}, max_price_per_unit: ` +
+            `${l1DataGas.maxPricePerUnit} } }) exceed balance (${balance}).`
+        }
+      }
     }
     if (existing !== undefined) pool.delete(existing.hash)
     pool.set(incoming.hash, incoming)
@@ -221,7 +279,7 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
       for (let next = pooledAt(address, nonce); next !== undefined; next = pooledAt(address, nonce)) {
         if (next.l2GasPrice < l2GasPrice) break
         pool.delete(next.hash)
-        landed.set(next.hash, head)
+        landed.set(next.hash, { block: head, transaction: next })
         block.push(next)
         nonce += BigInt(1)
       }
@@ -249,8 +307,9 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
     timestamp: 0
   })
 
-  const receiptOf = (hash: string) => ({
-    type: "INVOKE",
+  const receiptOf = ({ address, hash, type }: Pooled) => ({
+    type,
+    ...(type === "DEPLOY_ACCOUNT" ? { contract_address: hex(address) } : {}),
     transaction_hash: hash,
     actual_fee: { amount: "0x0", unit: "FRI" },
     finality_status: "ACCEPTED_ON_L2",
@@ -281,18 +340,19 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
             ...header(number),
             transactions: (blocks.get(number) ?? []).map((each) => ({
               transaction: {
-                type: "INVOKE",
+                type: each.type,
                 version: "0x3",
-                sender_address: hex(each.address),
+                // a `DEPLOY_ACCOUNT` has no `sender_address`
+                ...(each.type === "INVOKE" ? { sender_address: hex(each.address) } : {}),
                 nonce: hex(each.nonce),
                 tip: hex(each.tip)
               },
-              receipt: receiptOf(each.hash)
+              receipt: receiptOf(each)
             }))
           }
         }
       }
-      // the model runs nothing: an `INVOKE` uses the same gas whatever it calls
+      // the model runs nothing: a transaction uses the same gas whatever it does
       case "starknet_estimateFee":
         return {
           result: (params.request as ReadonlyArray<unknown>).map(() => ({
@@ -308,6 +368,21 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
         }
       case "starknet_addInvokeTransaction":
         return add(params.invoke_transaction)
+      case "starknet_addDeployAccountTransaction": {
+        const added = add(params.deploy_account_transaction)
+        if ("error" in added) return added
+        const { class_hash, constructor_calldata, contract_address_salt } = params.deploy_account_transaction
+        return {
+          result: {
+            ...(added.result as object),
+            contract_address: deployAddress({
+              classHash: class_hash,
+              contractAddressSalt: contract_address_salt,
+              constructorCalldata: constructor_calldata
+            })
+          }
+        }
+      }
       case "starknet_getTransactionStatus": {
         evict()
         const hash = String(params.transaction_hash)
@@ -316,9 +391,10 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
       }
       case "starknet_getTransactionReceipt": {
         const hash = String(params.transaction_hash)
-        const block = landed.get(hash)
-        if (block === undefined) return { error: TXN_HASH_NOT_FOUND }
-        return { result: { ...receiptOf(hash), block_number: Number(block), block_hash: hex(block) } }
+        const found = landed.get(hash)
+        if (found === undefined) return { error: TXN_HASH_NOT_FOUND }
+        const { block, transaction } = found
+        return { result: { ...receiptOf(transaction), block_number: Number(block), block_hash: hex(block) } }
       }
       default:
         return { error: { code: -32601, message: "Method not found" } }
@@ -335,6 +411,9 @@ export const make = ({ clock = Date.now, madaraWording = false, refusesNoCall = 
     },
     setL2GasPrice: (price) => {
       l2GasPrice = price
+    },
+    fund: (address, amount) => {
+      funds.set(BigInt(address), (funds.get(BigInt(address)) ?? BigInt(0)) + amount)
     }
   }
 }
@@ -368,6 +447,7 @@ export const start = (options?: Options) =>
       url: `http://127.0.0.1:${address.port}`,
       produceBlock: Effect.sync(model.produceBlock),
       expire: (hash: string) => Effect.sync(() => model.expire(hash)),
-      setL2GasPrice: (price: bigint) => Effect.sync(() => model.setL2GasPrice(price))
+      setL2GasPrice: (price: bigint) => Effect.sync(() => model.setL2GasPrice(price)),
+      fund: (address: string, amount: bigint) => Effect.sync(() => model.fund(address, amount))
     }
   }))
