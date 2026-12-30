@@ -1,5 +1,5 @@
 import * as Submission from "@effect-blockchain/core/Submission"
-import { NULL_ADDRESS } from "@effect-blockchain/evm/EvmAddress"
+import { createdAddress, NULL_ADDRESS } from "@effect-blockchain/evm/EvmAddress"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
@@ -18,6 +18,7 @@ import * as Schedule from "effect/Schedule"
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine"
 import { generatePrivateKey } from "viem/accounts"
 import { anvil, poll, REVERTING, TO, url } from "./utils/anvil.ts"
+import * as Contracts from "./utils/contracts.ts"
 
 const gwei = (value: number) => BigInt(value) * BigInt(1_000_000_000)
 
@@ -160,6 +161,110 @@ describe.skipIf(url === "")("EvmSubmission on Anvil, in a TransactionWorkflow", 
       expect(h.tags("payment-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Confirmed"])
       expect(yield* (yield* Sequencer.Sequencer).allocations(`evm:31337:${h.signer.address}`)).toStrictEqual([])
     }))
+
+  scenario(
+    "creates a contract with the bytes the signer produced, at the address its attempt names",
+    {},
+    (h) =>
+      Effect.gen(function*() {
+        const rpc = yield* EvmRpc.EvmRpc
+        const outcome = yield* h.finish(yield* h.start("deploy-1", { data: Contracts.LOGGER, value: BigInt(5) }))
+        const [attempt] = h.signed("deploy-1")
+        const address = createdAddress({ sender: h.signer.address, nonce: BigInt(0) })
+        expect(attempt).toMatchObject({ nonce: BigInt(0), contractAddress: address })
+        expect(outcome).toMatchObject({ _tag: "Confirmed", hash: attempt?.hash, attempts: [attempt] })
+        // the node decoded the transaction of the signer: an EIP-1559 creation, whose `to` is empty
+        expect(yield* rpc.getRawTransaction({ hash: attempt!.hash })).toBe(attempt?.signed)
+        expect(yield* rpc.getTransactionByHash({ hash: attempt!.hash })).toMatchObject({
+          from: h.signer.address,
+          to: null,
+          input: Contracts.LOGGER,
+          value: BigInt(5),
+          nonce: BigInt(0)
+        })
+        const receipt = yield* rpc.getTransactionReceipt({ hash: attempt!.hash })
+        expect(receipt).toMatchObject({ status: 1, to: null, contractAddress: address })
+        expect(yield* rpc.getCode({ address, blockNumber: receipt!.blockNumber })).toBe(Contracts.LOGGER_CODE)
+        expect(yield* rpc.getBalance({ address, blockNumber: receipt!.blockNumber })).toBe(BigInt(5))
+        // The estimate of the node covers the intrinsic gas of a creation, the 2 gas per word of EIP-3860 included: 53230
+        // for this init code. Anvil takes a creation signed with 1 gas less, and drops it at its next block
+        expect(Contracts.intrinsicGas(Contracts.LOGGER)).toBe(BigInt(53230))
+        expect(attempt!.gas).toBeGreaterThan(Contracts.intrinsicGas(Contracts.LOGGER))
+        expect(receipt!.gasUsed).toBeGreaterThan(Contracts.intrinsicGas(Contracts.LOGGER))
+        expect(h.tags("deploy-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Confirmed"])
+      })
+  )
+
+  scenario(
+    "rejects at prepare a creation the chain does not allow, and one without init code, and uses no nonce",
+    {},
+    (h) =>
+      Effect.gen(function*() {
+        const relayer = yield* EvmRelayer.EvmRelayer
+        const rejected = Effect.fnUntraced(function*(key: string, payload: EvmSubmission.EvmPayload) {
+          const outcome = yield* h.finish(yield* h.start(key, payload))
+          expect(h.tags(key)).toStrictEqual(["Rejected"])
+          return outcome._tag === "Rejected" && outcome.error._tag === "EvmSimulationError"
+            ? outcome.error.reason
+            : outcome
+        })
+        // EIP-3860: 49153 bytes of init code
+        expect(yield* rejected("deploy-1", { data: Contracts.INIT_CODE_OVER_EIP_3860 })).toMatchObject({
+          _tag: "SimulationFailed",
+          error: "max initcode size exceeded"
+        })
+        // EIP-170: 24577 bytes of code
+        expect(yield* rejected("deploy-2", { data: Contracts.CODE_OVER_EIP_170 })).toMatchObject({
+          _tag: "SimulationFailed",
+          error: "EVM error CreateContractSizeLimit"
+        })
+        expect(yield* rejected("deploy-3", { data: Contracts.REVERTS })).toMatchObject({ _tag: "SimulationFailed" })
+        // a constructor that returns nothing, and one that destroys its contract, which returns nothing either
+        expect(yield* rejected("deploy-4", { data: Contracts.DEPLOYS_NOTHING })).toMatchObject({
+          _tag: "NoCodeDeployed"
+        })
+        expect(yield* rejected("deploy-5", { data: Contracts.DESTROYER_CODE })).toMatchObject({
+          _tag: "NoCodeDeployed"
+        })
+        // Anvil would take this one, create an account without code and leave the value there
+        expect(yield* rejected("deploy-6", { value: BigInt(5) })).toMatchObject({ _tag: "MissingInitCode" })
+        expect(yield* (yield* Sequencer.Sequencer).allocations(`evm:31337:${h.signer.address}`)).toStrictEqual([])
+        expect(yield* relayer.fetchNonce({ address: h.signer.address })).toBe(BigInt(0))
+        // init code of 49152 bytes is at the limit: the node estimates it
+        const estimated = yield* relayer.estimateFees({
+          address: h.signer.address,
+          data: Contracts.INIT_CODE_OVER_EIP_3860.slice(0, -2) as typeof Contracts.INIT_CODE_OVER_EIP_3860
+        })
+        expect(estimated.gas).toBeGreaterThan(BigInt(0))
+      })
+  )
+
+  // What `Confirmed` does not tell. The library is run by a delegate call of the constructor, which then returns code:
+  // `eth_call` answers that code at `prepare`, and the contract is destroyed at the end of its transaction
+  scenario(
+    "confirms a creation whose constructor destroyed its contract: its receipt succeeds, and no code is left",
+    {},
+    (h) =>
+      Effect.gen(function*() {
+        const rpc = yield* EvmRpc.EvmRpc
+        expect(yield* h.finish(yield* h.start("library", { data: Contracts.DESTROYER }))).toMatchObject({
+          _tag: "Confirmed"
+        })
+        const [library] = h.signed("library")
+        const outcome = yield* h.finish(
+          yield* h.start("deploy-1", { data: Contracts.destroysItselfAndReturnsCode(library!.contractAddress!) })
+        )
+        const [attempt] = h.signed("deploy-1")
+        expect(outcome).toMatchObject({ _tag: "Confirmed", hash: attempt?.hash })
+        const receipt = yield* rpc.getTransactionReceipt({ hash: attempt!.hash })
+        expect(receipt).toMatchObject({ status: 1, contractAddress: attempt?.contractAddress })
+        expect(yield* rpc.getCode({ address: attempt!.contractAddress!, blockNumber: receipt!.blockNumber })).toBe("0x")
+        // the library is still there
+        expect(yield* rpc.getCode({ address: library!.contractAddress!, blockNumber: receipt!.blockNumber })).toBe(
+          Contracts.DESTROYER_CODE
+        )
+      })
+  )
 
   scenario("keeps two executions of one account in flight at consecutive nonces", {}, (h) =>
     Effect.gen(function*() {

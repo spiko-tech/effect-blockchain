@@ -53,7 +53,7 @@ import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
-import { EvmAddress, NULL_ADDRESS } from "./EvmAddress.ts"
+import { createdAddress, EvmAddress, NULL_ADDRESS } from "./EvmAddress.ts"
 import { EvmHexData } from "./EvmHexData.ts"
 import * as EvmNetwork from "./EvmNetwork.ts"
 import * as EvmRelayer from "./EvmRelayer.ts"
@@ -61,17 +61,36 @@ import * as EvmRpc from "./EvmRpc.ts"
 import type { EvmSigner } from "./EvmSigner.ts"
 import { EvmSignerError } from "./EvmSigner.ts"
 import { EvmTransactionHash } from "./EvmTransactionHash.ts"
+import { isCreationWithoutInitCode, isEmpty, MISSING_INIT_CODE } from "./internal/creation.ts"
 import * as RpcMethods from "./internal/rpcMethods.ts"
 
 /**
- * What to send: a call of `to` with `data` (default `0x`) and `value` in wei (default 0). The sender is the `signer`
- * of {@link make}.
+ * What to send: a call of `to` with `data` (default `0x`) and `value` in wei (default 0). Without `to` it is the
+ * creation of a contract, whose init code is `data` and which receives `value`. The sender is the `signer` of
+ * {@link make}. A payload without `to` and without `data` fails at `prepare`.
+ *
+ * @example
+ * ```ts
+ * import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+ * import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
+ * import type * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
+ *
+ * const call: EvmSubmission.EvmPayload = {
+ *   to: EvmAddress.make("0x70997970c51812dc3a010c7d01b50e0d17dc79c8"),
+ *   value: BigInt(1)
+ * }
+ *
+ * // init code that deploys the 6 bytes of code after its first 12 bytes
+ * const creation: EvmSubmission.EvmPayload = {
+ *   data: EvmHexData.make("0x6006600c60003960066000f360006000a000")
+ * }
+ * ```
  *
  * @since 0.15.0
  * @category schemas
  */
 export const EvmPayload = Schema.Struct({
-  to: EvmAddress,
+  to: Schema.optional(EvmAddress),
   data: Schema.optional(EvmHexData),
   value: Schema.optional(Schema.BigInt)
 })
@@ -100,7 +119,10 @@ export type EvmPrepared = typeof EvmPrepared.Type
 
 /**
  * One signed EIP-1559 transaction of a submission: an `EvmRelayer.EvmSignedTransaction` with the `gas` limit and the
- * `fees`, in wei per gas, it was signed with, which the next replacement is computed from.
+ * `fees`, in wei per gas, it was signed with, which the next replacement is computed from. `contractAddress` is set
+ * on the attempt of a creation: the address it deploys to, `createdAddress({ sender, nonce })`, which is the
+ * `contractAddress` of its receipt. Every attempt of a submission has the same one, as a replacement keeps the nonce.
+ * An attempt of a call and a filler have no such key.
  *
  * @since 0.14.0
  * @category schemas
@@ -110,7 +132,8 @@ export const EvmAttempt = Schema.Struct({
   signed: EvmHexData,
   nonce: Schema.BigInt,
   gas: Schema.BigInt,
-  fees: Fees
+  fees: Fees,
+  contractAddress: Schema.optionalKey(EvmAddress)
 })
 
 /**
@@ -245,17 +268,25 @@ const replacementFees = Effect.fnUntraced(function*<E, R>(
  * - `lane`: a `Counter` whose key is `evm:<chainId>:<address>` and whose floor is `EvmRelayer.fetchNonce`, the
  *   pending transaction count of the answering node.
  * - `prepare`: `EvmRelayer.estimateFees`. A call the node refuses to estimate, as one that reverts, fails with an
- *   `EvmSimulationError`.
+ *   `EvmSimulationError`. For a creation, which has no `to`, the node estimates the init code: one that reverts, is
+ *   larger than the chain allows or returns more code than the chain allows fails the same way. `prepare` then reads
+ *   the code the creation would deploy with `eth_call` at the `latest` block, and fails with the reason
+ *   `NoCodeDeployed` when there is none. A payload without `to` and without `data` fails with the reason
+ *   `MissingInitCode`, before any request. Both simulations run on the state of the answering node: a payload that
+ *   needs a contract an earlier submission creates is prepared once that submission is `Confirmed`.
  * - `sign`: signs at `sequence` with the `gas` and `fees` of `prepared`, and sends no request. Without a `sequence`
  *   it reads the pending transaction count. `previous` is not read: nothing expires on EVM, and signing the same
- *   values again gives the same transaction.
+ *   values again gives the same transaction. The attempt of a creation holds its `contractAddress`.
  * - `broadcast`: `EvmRelayer.broadcast`, which is idempotent.
  * - `observe`: reads `EvmRelayer.fetchConfirmedNonce`, then the status of every attempt, and folds them with
  *   `Submission.observationOf`. When the confirmed nonce is above the nonce of the attempts and none of them has a
  *   receipt, it looks for the transaction that used the nonce: it finds the block where the nonce of the account
  *   passed it with `Submission.sequenceBlock` over `eth_getTransactionCount`, reads that block, and looks in it for
  *   the transaction of the account at that nonce. An attempt found there is the observation, and any other
- *   transaction is `SequenceTaken`, with its hash as `usedBy`. A block that holds no such transaction, a block or a
+ *   transaction is `SequenceTaken`, with its hash as `usedBy`: a creation the account sent by another way is one. A
+ *   `Confirmed` creation succeeded in its block, and the observation does not read its code. A constructor that
+ *   destroys its contract through a delegate call and returns code leaves none (EIP-6780), and passes `prepare`.
+ *   A block that holds no such transaction, a block or a
  *   state no endpoint has, and 64 reads of the nonce without the block prove nothing: the observation stays as the
  *   statuses give it. This is the case when the nonce was used before the state history of every endpoint, 128
  *   blocks on a go-ethereum full node, until an endpoint that has that history is configured. It is also the case
@@ -264,8 +295,8 @@ const replacementFees = Effect.fnUntraced(function*<E, R>(
  *   observation given as `last`, it answers that the attempt left its block only when the block at that height no
  *   longer holds it. See
  *   [Load-balanced providers](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#load-balanced-providers).
- * - `replace`: signs the payload again at the same nonce and gas. Each fee is the fee of the last attempt times the
- *   higher of `policy.feeMultiplier` and 1.1, the least a node accepts, rounded up and at least 1 wei above, and at
+ * - `replace`: signs the payload again at the same nonce and gas, so a creation keeps its `contractAddress`. Each
+ *   fee is the fee of the last attempt times the higher of `policy.feeMultiplier` and 1.1, the least a node accepts, rounded up and at least 1 wei above, and at
  *   least the fee of a new `EvmRelayer.estimateFees` when that one is higher. `policy.feeCap` is in wei per gas and
  *   bounds `maxFeePerGas`: a multiplied fee above it fails with `FeeCapReached`, and the fee of the new estimate is
  *   lowered to it. It never fails with `NotReplaceableYet`.
@@ -297,7 +328,12 @@ export const make = (options: {
   ) {
     const relayer = yield* EvmRelayer.EvmRelayer
     const signed = yield* relayer.sign({ signer, ...call, nonce, gas, fees })
-    return { ...signed, gas, fees } satisfies EvmAttempt
+    return {
+      ...signed,
+      gas,
+      fees,
+      ...(call.to === undefined ? { contractAddress: createdAddress({ sender: address, nonce: signed.nonce }) } : {})
+    } satisfies EvmAttempt
   })
 
   // What the transaction that used the nonce of `attempts` proves, from the block that holds it: an attempt in a
@@ -373,7 +409,24 @@ export const make = (options: {
           new Error(`EvmSubmission: made for chain ${network.chainId}, provided chain ${rpc.network.chainId}`)
         )
       }
-      return yield* (yield* EvmRelayer.EvmRelayer).estimateFees({ address, ...payload })
+      if (isCreationWithoutInitCode(payload)) {
+        return yield* new EvmRelayer.EvmSimulationError({
+          reason: new EvmRelayer.MissingInitCode(),
+          cause: MISSING_INIT_CODE
+        })
+      }
+      const prepared = yield* (yield* EvmRelayer.EvmRelayer).estimateFees({ address, ...payload })
+      if (payload.to !== undefined) return prepared
+      // `eth_call` of a creation answers the code it deploys (`core/state_transition.go` of go-ethereum 1.17.12, and
+      // `Output::Create` of revm). A creation that leaves none still lands with status 1
+      const code = yield* rpc.call({ from: address, data: payload.data, value: payload.value, blockTag: "latest" })
+      if (isEmpty(code)) {
+        return yield* new EvmRelayer.EvmSimulationError({
+          reason: new EvmRelayer.NoCodeDeployed(),
+          cause: "the init code returns no code: the creation would succeed and deploy no contract"
+        })
+      }
+      return prepared
     }),
     sign: ({ payload, prepared, sequence }) => signAttempt(payload, sequence, prepared.gas, prepared.fees),
     broadcast: (attempt) =>
@@ -422,8 +475,9 @@ export const make = (options: {
 /**
  * Whether `error` proves that `step` can never succeed, for the `isFinal` option of `TransactionWorkflow.make`. Two
  * errors do: an `EvmSimulationError` at `prepare`, when the node refused to estimate the call, as for one that
- * reverts, and an `EvmBroadcastError` of reason `InvalidTransaction` at `broadcast`, when the signed bytes break a
- * rule of the chain, so that no node holds them.
+ * reverts or for init code the chain does not allow, or when the payload is a creation without init code or one that
+ * deploys no code, and an `EvmBroadcastError` of reason `InvalidTransaction` at `broadcast`, when the signed bytes
+ * break a rule of the chain, so that no node holds them.
  *
  * No other error is final. An `EvmRpcError` and an `EvmSignerError` can be fixed by a later call. Any other refused
  * broadcast does not prove that no node holds the transaction, or is lifted by time: `InvalidNonce` is also what a

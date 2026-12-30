@@ -133,6 +133,26 @@ const main = program.pipe(
 
 A replacement keeps the nonce and the gas and raises both fees by the higher of the policy's `feeMultiplier` and 10%, and `feeCap` bounds `maxFeePerGas` in wei per gas. A failed transaction carries no revert reason, and nothing expires: an attempt stays valid until its nonce is used.
 
+## Creating a contract
+
+A payload without `to` creates a contract from the init code in `data`. `prepare` fails for init code that reverts, that the chain does not allow or that deploys no code, and for a payload with neither `to` nor `data`. Each attempt holds the address of the contract as `contractAddress`, which `EvmAddress.createdAddress({ sender, nonce })` computes, and a replacement keeps it. [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#contract-creation-on-evm) has the rules and what each client answers.
+
+```ts
+import { EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
+import type * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
+
+const call: EvmSubmission.EvmPayload = {
+  to: EvmAddress.make("0x70997970c51812dc3a010c7d01b50e0d17dc79c8"),
+  value: BigInt(1)
+}
+
+// init code that deploys the 6 bytes of code after its first 12 bytes
+const creation: EvmSubmission.EvmPayload = {
+  data: EvmHexData.make("0x6006600c60003960066000f360006000a000")
+}
+```
+
 ## Calling a contract
 
 `EvmContract.make({ address, abi })` types the calls of a contract from an ABI declared `as const`: `read` decodes a `view` function through `eth_call`, `write` encodes a call for `EvmRelayer.sign`, and `simulate` runs a call with `eth_simulateV1` and decodes its revert.

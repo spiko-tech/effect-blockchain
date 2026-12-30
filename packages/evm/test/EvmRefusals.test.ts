@@ -77,6 +77,8 @@ const clients: ReadonlyArray<Client> = [
     trusted: [
       ["max priority fee per gas higher than max fee per gas", "InvalidTransaction"],
       ["transaction type not supported", "InvalidTransaction"],
+      // EIP-3860, `ErrMaxInitCodeSizeExceeded`: the dev chain runs a later fork, whose limit is 131072 bytes
+      ["max initcode size exceeded", "InvalidTransaction"],
       ["txpool is full", "PoolFull"],
       // a full pool, for a transaction cheaper than all it holds
       ["transaction underpriced", "FeeTooLow"]
@@ -116,6 +118,8 @@ const clients: ReadonlyArray<Client> = [
       ],
       ["intrinsic gas too low", "InvalidTransaction"],
       ["exceeds block gas limit", "InvalidTransaction"],
+      // EIP-3860: a creation whose init code is above 49152 bytes
+      ["max initcode size exceeded", "InvalidTransaction"],
       // EIP-7825: above 16777216 gas
       ["gas limit too high", "InvalidTransaction", -32003],
       ["invalid chain ID", "Unclassified"],
@@ -211,6 +215,8 @@ const clients: ReadonlyArray<Client> = [
       ["max fee per gas less than block base fee", "FeeTooLow", -32003],
       ["intrinsic gas too low", "InvalidTransaction"],
       ["intrinsic gas too high -- tx.gas_limit > env.block.gas_limit", "InvalidTransaction"],
+      // EIP-3860: a creation whose init code is above 49152 bytes
+      ["max initcode size exceeded", "InvalidTransaction", -32003],
       ["invalid chain id for signer", "Unclassified", -32003],
       ["Failed to decode transaction", "InvalidTransaction", -32602]
     ],
@@ -233,6 +239,8 @@ const clients: ReadonlyArray<Client> = [
       ],
       // the gas limit must also cover the fee of the data posted to the parent chain, which moves
       ["intrinsic gas too low", "InvalidTransaction"],
+      // EIP-3860
+      ["max initcode size exceeded: code size 49153 limit 49152", "InvalidTransaction"],
       ["tx fee (2.10 ether) exceeds the configured cap (1.00 ether)", "FeeTooHigh"],
       ["invalid chain id for signer: have 412347 want 412346", "Unclassified"],
       ["rlp: too few elements for types.DynamicFeeTx", "InvalidTransaction"]
@@ -255,6 +263,8 @@ const clients: ReadonlyArray<Client> = [
         -32603
       ],
       ["Error:\n  Invalid EIP-1559 transaction\n", "InvalidTransaction", -32603],
+      // EIP-3860, with a gas limit that covers the transaction
+      ["Contract initcode exceeded the allowed size of 49152 bytes.", "InvalidTransaction", -32003],
       ["Invalid chain id", "Unclassified", -32003]
     ],
     // `etherlink/bin_node/lib_dev/prevalidator.ml` of octez-evm-node 0.69: not provoked on the sandbox, which takes
