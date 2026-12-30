@@ -399,7 +399,8 @@ jobs:
         run: pnpm vitest run ${{ matrix.test }}.stories.test.ts --reporter=verbose
         env:
           WORKFLOW_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-      # several runners that arrive and leave: a rolling deployment, a scale up and down, every runner killed at once
+      # several runners that arrive and leave: a rolling deployment, a scale up and down, every runner killed at once,
+      # a crash loop
       - name: Several runners
         if: always()
         run: pnpm vitest run ${{ matrix.test }}.runners.stories.test.ts --reporter=verbose

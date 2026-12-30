@@ -274,11 +274,14 @@ export const stoppedBeyondTheLock = (runners: number): Story.Story =>
 export const timeout = Processes.patienceSeconds() * 6000
 
 // The stories of a pull request, with the number of runners of a deployment of 2 to 3 replicas: a rolling deployment
-// that passes through 4 runners, a scale up and down, and every runner killed at once
+// that passes through 4 runners with SIGTERM and with SIGKILL, a scale up and down, every runner killed at once, and a
+// crash loop
 export const selected: ReadonlyArray<Story.Story> = [
   ...rollingDeployment(3, "SIGTERM").filter((_, index) => index >= 2),
+  ...rollingDeployment(3, "SIGKILL").filter((_, index) => index < 2),
   ...scaling(2).filter((_, index) => index >= 2),
-  ...everyRunnerKilled(3).filter((_, index) => index < 2)
+  ...everyRunnerKilled(3).filter((_, index) => index < 2),
+  ...crashLoop(2).filter((_, index) => index >= 2)
 ]
 
 // every story, with 3 and 4 runners
