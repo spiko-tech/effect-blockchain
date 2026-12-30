@@ -243,16 +243,42 @@ export const crashLoop = (runners: number): ReadonlyArray<Story.Story> =>
 
 const joinAt = ({ when }: Story.Steps, address: number) => Effect.as(when.aRunnerStartsAt(address), address)
 
+// One of `runners` runners stops running for longer than `shardLockExpiration` and runs again once another one took
+// its execution, as `twoRunnersAlive` of `restarts.ts` with the other runners already alive. It needs
+// `FencedRunners`, which no engine has: `STORY_CRASH_UNFENCED=1` runs it
+export const stoppedBeyondTheLock = (runners: number): Story.Story =>
+  Story.story(
+    `sends one replacement when one of ${runners} runners stops running for longer than the shard lock expiration ` +
+      "and then runs again",
+    { requires: ["ManualBlocks", "VisiblePool", "ReplaceByFee", "FencedRunners"] },
+    Effect.gen(function*() {
+      const { given, then, when } = yield* Story.make()
+      const key = "payment-1"
+      yield* given.runners(runners)
+      yield* given.aClientProcess()
+      yield* given.aTransactionSentToTheNode(key)
+      yield* when.theRunnerOfStopsRunning(key)
+      yield* when.anotherRunnerTakes(key)
+      yield* when.theFeeIsBumped(key)
+      yield* then.theReplacementIsSentToTheNode(key)
+      yield* when.theFrozenRunnerRunsAgain()
+      yield* then.theNodeStillHoldsOnlyTheReplacement(key)
+      yield* when.aBlockIsProduced()
+      yield* then.theReplacementIsMinedOnce(key)
+      yield* then.theEventsCommitted(key, ["Prepared", "Signed", "Broadcast", "Signed", "Replaced", "Confirmed"])
+      yield* then.nothingIsLeftBehind()
+    })
+  )
+
 // the timeout of one story in milliseconds: 3 minutes, and longer when the shard locks expire later
 export const timeout = Processes.patienceSeconds() * 6000
 
-// the stories of a pull request: one of each kind, with the number of runners of a deployment of 2 to 3 replicas
+// The stories of a pull request, with the number of runners of a deployment of 2 to 3 replicas: a rolling deployment
+// that passes through 4 runners, a scale up and down, and every runner killed at once
 export const selected: ReadonlyArray<Story.Story> = [
   ...rollingDeployment(3, "SIGTERM").filter((_, index) => index >= 2),
-  ...rollingDeployment(2, "SIGKILL").filter((_, index) => index < 2),
   ...scaling(2).filter((_, index) => index >= 2),
-  ...everyRunnerKilled(3).filter((_, index) => index < 2),
-  ...crashLoop(2).filter((_, index) => index >= 2)
+  ...everyRunnerKilled(3).filter((_, index) => index < 2)
 ]
 
 // every story, with 3 and 4 runners
@@ -266,5 +292,7 @@ export const stories: ReadonlyArray<Story.Story> = [
   ...everyRunnerKilled(3),
   ...everyRunnerKilled(4),
   ...crashLoop(2),
-  ...crashLoop(3)
+  ...crashLoop(3),
+  stoppedBeyondTheLock(3),
+  stoppedBeyondTheLock(4)
 ]

@@ -687,8 +687,8 @@ that time. Then, when the engine answers that an execution is complete, it delet
   seconds.
 
 The production wiring (the engine and its storage, `Sequencer.layerSql`, `Retention.layer` and a transactional hook
-on one `SqlClient`) is the example of the [`Retention`][retention] module. It was run on PostgreSQL 17 with one runner
-(`SingleRunner`) stopped as SIGTERM stops it, and with two runner processes (`NodeClusterSocket` of
+on one `SqlClient`) is the example of the [`Retention`][retention] module. It was run on PostgreSQL 17 and 15 with one
+runner (`SingleRunner`) stopped as SIGTERM stops it, and with two runner processes (`NodeClusterSocket` of
 `@effect/platform-node` 4.2.0, SQL runner storage) of which one is stopped by `kill -9`: while it signs, around the
 `Signed` hook, during `broadcast` and `replace`, while it observes, while it waits for a `Lease` lane or for a durable
 clock, and between the claim of a `Lease` lane and its `floor`. In each case the other runner, or a runner started
@@ -701,10 +701,48 @@ afterwards, ends the execution, and these hold:
 - no sequence is given to two submissions;
 - a transactional hook writes its row once per event.
 
-A killed runner is replaced after `shardLockExpiration` of `ShardingConfig`, 35 seconds by default: its executions
-neither observe nor replace during that time, and a `cancel` or a `bump` waits. Signals were sent from a process that
-runs no execution. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL
-dialects were not run.
+### Several runners
+
+The runners of an application are the members of one cluster: each process builds `ClusterWorkflowEngine` over
+`NodeClusterSocket.layer({ storage: "sql" })` on the same PostgreSQL database, with its own `runnerAddress` in
+`shardingConfig`, the host and the port the other runners reach it at. In Kubernetes that is the IP of the pod. A
+process that only calls `execute`, `cancel` and `bump` passes `clientOnly: true`: it is assigned no shard, runs no
+execution, and what it sends is stored in PostgreSQL whether a runner is alive or not. The example is the one of
+[`TransactionWorkflow.cancel`][transaction-workflow].
+
+An execution belongs to a shard, and each shard to one runner, which holds its PostgreSQL advisory lock. The shards
+are assigned again each time a runner joins or leaves, and an execution in flight then continues on its new runner
+from its journal. This was run with 2 to 5 runner processes on one host, on a `Counter` lane (Anvil 1.9.0,
+go-ethereum) and on a `Lease` lane (Stellar quickstart), with executions on one account and on two that wait for a
+block, are bumped, are cancelled and are submitted during each move: a rolling deployment where each runner leaves on
+SIGTERM, the same with `kill -9`, a runner that joins and leaves between two others, every runner killed at once and
+as many started together, a runner that dies 4 times next to healthy ones, and random sequences of these moves. Each
+time every execution ends and the four points above hold.
+
+The time an execution spends without a runner depends on how its runner left. It was measured with the defaults of
+`ShardingConfig` (effect 4.2.0) and with 3 and 4 runners:
+
+| its runner                       | time without a runner         | set by                                 |
+| -------------------------------- | ----------------------------- | -------------------------------------- |
+| receives SIGTERM                 | 3 to 18 seconds, 16 typically | `entityTerminationTimeout`, 15 seconds |
+| stays alive while a runner joins | 0.3 to 2 seconds              | `refreshAssignmentsInterval`, 3 seconds |
+| is killed                        | up to 37 seconds              | `shardLockExpiration`, 35 seconds      |
+
+The executions of a killed runner neither observe nor replace during that time, and a `cancel` or a `bump` waits.
+When every runner is killed and others start, most executions resume within 3 seconds, because the PostgreSQL
+sessions of the dead processes close with them and release their locks. A shard whose lock outlives its runner
+waits for `shardLockExpiration`.
+
+A runner ends on SIGTERM when its layer is interrupted, which `NodeRuntime.runMain(Layer.launch(layer))` does. It
+waits up to `entityTerminationTimeout` for the executions it runs, interrupts the ones that are left, releases its
+shards and exits. An execution that observes a transaction until it lands does not end by itself, so the stop lasts
+the whole time, 15 to 16 seconds with the defaults. A rolling deployment therefore sets the termination grace period
+of a pod above `entityTerminationTimeout` plus the time of the other finalizers of the application: a pod killed at
+the end of its grace period is a killed runner. An activity interrupted by the stop runs again on the next runner, as
+after a kill.
+
+More than 5 runners, runners on several hosts, a network partition between a live runner and PostgreSQL, and other
+SQL dialects were not run.
 
 A runner that stops running for longer than `shardLockExpiration` without dying, as a process that receives SIGSTOP
 or a virtual machine that is paused, loses its executions to another runner. `ClusterWorkflowEngine` of effect 4.2.0

@@ -103,6 +103,9 @@ export interface Handover {
   readonly to: number
   readonly how: "Killed" | "Stopped" | "Frozen" | "Rebalanced"
   readonly millis: number
+  // the last line of the trace of the first runner, as `Interrupt of observe/1`, and the time the second one started
+  readonly after: string
+  readonly at: number
 }
 
 export interface Session {
@@ -124,6 +127,8 @@ export interface Session {
   readonly clients: () => ReadonlyArray<number>
   // the number of executions whose last activity ran in each runner
   readonly hosts: () => ReadonlyMap<number, number>
+  // the runner in which the last activity of the execution of `key` ran, none before its first activity
+  readonly hostOf: (key: string) => Effect.Effect<number | undefined>
   readonly handovers: Effect.Effect<ReadonlyArray<Handover>>
   // the milliseconds each runner that received SIGTERM took to end
   readonly stops: () => ReadonlyArray<number>
@@ -149,6 +154,9 @@ export interface Session {
   readonly runners: () => ReadonlyArray<number>
   // what a runner printed
   readonly output: (runner: number) => string
+  // what the engine stores of the session, for the report of a story that fails: the runners, the shard locks, the
+  // messages that are not processed and the trace
+  readonly diagnostics: Effect.Effect<string>
 
   // Stores the request of the execution of `key`, and returns without waiting for a runner
   // `from` is a client process, and the client of the test process when absent

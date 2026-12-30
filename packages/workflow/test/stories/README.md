@@ -533,7 +533,8 @@ one account and on two, with the traffic of its lane around each move:
 - on a `Lease` lane (Stellar quickstart), three executions that wait for the account one behind the other, one that
   is cancelled before it is submitted and one that is submitted as the runner leaves.
 
-A pull request runs one story of each kind, with 2 and 3 runners. `STORY_CRASH_ALL` adds the others, with up to 4
+A pull request runs three stories: the rolling deployment of 3 runners with SIGTERM on two accounts, the scaling of 2
+runners on two accounts, and 3 runners killed at once on one account. `STORY_CRASH_ALL` adds the others, with up to 4
 runners, 5 alive at once.
 
 A runner appends a line to a trace file when an activity starts in its process, when its result is stored and when

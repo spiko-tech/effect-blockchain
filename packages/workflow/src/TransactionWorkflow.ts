@@ -327,7 +327,7 @@ const signal = (
  *   Layer.provideMerge(
  *     NodeClusterSocket.layer({
  *       storage: "sql",
- *       shardingConfig: { runnerAddress: Option.some(RunnerAddress.make({ host: podIp, port: 34431 })) }
+ *       shardingConfig: { runnerAddress: Option.some(RunnerAddress.make(podIp, 34431)) }
  *     })
  *   ),
  *   Layer.provideMerge(SqlLive),

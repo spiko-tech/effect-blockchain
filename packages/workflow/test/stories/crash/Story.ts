@@ -51,6 +51,7 @@ export const make = Effect.fnUntraced(function*() {
         )
       }
       for (const runner of session.runners()) console.log(`--- runner ${runner}\n${session.output(runner)}`)
+      console.log(yield* session.diagnostics)
     }).pipe(Effect.ignoreCause)
   )
 
@@ -131,14 +132,15 @@ export const make = Effect.fnUntraced(function*() {
         })
       ),
     // One execution in flight on each shard, over the accounts of `prefixes`: whichever shards a runner that joins
-    // takes, it takes executions. It answers their keys
+    // takes, it takes executions. With the 300 shards of the defaults, 24 executions on 24 shards: a runner that
+    // takes a third of the shards takes none of them once in 17000 runs. It answers their keys
     executionsOnEveryShard: (prefixes: ReadonlyArray<string>) =>
       step(
         "given",
         "an execution in flight on every shard",
         Effect.gen(function*() {
           const byShard = new Map<number, string>()
-          for (let index = 0; byShard.size < Processes.shardsPerGroup(); index++) {
+          for (let index = 0; byShard.size < Math.min(Processes.shardsPerGroup(), 24); index++) {
             const key = `${prefixes[index % prefixes.length]}spread-${index + 1}`
             const shard = yield* session.shardOf(key)
             if (!byShard.has(shard)) byShard.set(shard, key)
@@ -290,6 +292,27 @@ export const make = Effect.fnUntraced(function*() {
           return session.freezeRunner(frozen)
         })
       ),
+    // among several runners, the one that runs the execution of `key`
+    theRunnerOfStopsRunning: (key: string) =>
+      step(
+        "when",
+        `the runner of ${key} stops running without dying`,
+        Effect.gen(function*() {
+          frozen = yield* session.hostOf(key)
+          if (frozen === undefined) return yield* Effect.die(new Error(`no runner ran ${key}`))
+          yield* session.freezeRunner(frozen)
+        })
+      ),
+    // the shard locks of the runner that stopped expired, and a runner that was already alive took the execution
+    anotherRunnerTakes: (key: string) =>
+      step(
+        "when",
+        `another runner takes the execution of ${key}`,
+        session.until(
+          `the execution of ${key} in another runner`,
+          Effect.map(session.hostOf(key), (host) => host !== undefined && host !== frozen)
+        )
+      ),
     // the runner of `given.aRunnerThatIsKilled` with a `stop` point reaches it and stops there, alive
     theRunnerStops: (at: World.KillAt) =>
       step(
@@ -355,6 +378,12 @@ export const make = Effect.fnUntraced(function*() {
         Effect.gen(function*() {
           yield* need("ManualBlocks")
           yield* need("VisiblePool")
+          // what the last look lacked, for the report of a wait that ends without it
+          let lacking = ""
+          const lacks = (what: string) => {
+            lacking = what
+            return false
+          }
           yield* session.until(
             `the ${expected} of ${keys.join(", ")} in the pool`,
             Effect.gen(function*() {
@@ -368,13 +397,21 @@ export const make = Effect.fnUntraced(function*() {
                   : signed.length === 1
                   ? "attempt"
                   : "replacement"
-                if (last === undefined || kind !== expected) return false
-                if (!(yield* session.pool(World.accountOf(key))).includes(last.hash)) return false
-                if (expected === "attempt" && !(yield* session.stored(key)).includes("observe/1")) return false
+                if (last === undefined || kind !== expected) {
+                  return lacks(`${key} has ${signed.length} signed transactions, the last one a ${kind}`)
+                }
+                if (!(yield* session.pool(World.accountOf(key))).includes(last.hash)) {
+                  return lacks(`the pool does not hold ${last.hash} of ${key}`)
+                }
+                if (expected === "attempt" && !(yield* session.stored(key)).includes("observe/1")) {
+                  return lacks(`${key} was not observed yet`)
+                }
               }
               return true
             })
-          )
+          ).pipe(Effect.onExit((exit) =>
+            Effect.sync(() => Exit.isSuccess(exit) ? undefined : console.log(`last look: ${lacking}`))
+          ))
         })
       ),
     theClientReceivedTheOutcomeOf: (key: string) =>
@@ -431,7 +468,15 @@ export const make = Effect.fnUntraced(function*() {
             if (process.env.STORY_CRASH_HANDOVERS !== undefined) {
               Fs.appendFileSync(
                 process.env.STORY_CRASH_HANDOVERS,
-                `${JSON.stringify({ world: world.name, label, how, millis })}\n`
+                `${
+                  JSON.stringify({
+                    world: world.name,
+                    label,
+                    how,
+                    millis,
+                    handovers: handovers.filter((each) => each.how === how)
+                  })
+                }\n`
               )
             }
           }

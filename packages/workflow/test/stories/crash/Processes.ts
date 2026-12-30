@@ -399,7 +399,9 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
         from: before.runner,
         to: line.runner,
         how,
-        millis: Math.max(0, line.at - since)
+        millis: Math.max(0, line.at - since),
+        after: `${before.what} of ${before.activity}`,
+        at: line.at
       })
     }
     return found
@@ -434,6 +436,12 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
       for (const line of last.values()) hosted.set(line.runner, (hosted.get(line.runner) ?? 0) + 1)
       return hosted
     },
+    hostOf: (key) =>
+      Effect.map(idOf(key), (id) => {
+        let host: number | undefined
+        for (const line of traces()) if (line.execution === id) host = line.runner
+        return host
+      }),
     handovers,
     stops: () => [...stops],
     awaitOutcome: (key, from) =>
@@ -522,6 +530,35 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
       }),
     runners: () => alive("Runner"),
     output: (pid) => runnerOf(pid).output.join(""),
+    diagnostics: Effect.gen(function*() {
+      const table = (title: string, rows: ReadonlyArray<object>) =>
+        [`--- ${title}`, ...rows.map((row) => Wire.encode(row))].join("\n")
+      return [
+        `--- members: ${
+          [...runners].map(([pid, each]) =>
+            `${pid} ${each.role} :${each.port} ${
+              gone(each.process) ? `gone (${each.left?.how ?? "by itself"})` : "alive"
+            }`
+          ).join(", ")
+        }`,
+        table("cluster_runners", yield* sql`SELECT *, NOW() AS now FROM cluster_runners`),
+        table(
+          "shard locks by session",
+          yield* sql`
+            SELECT l.pid, a.client_port, COUNT(*) AS locks FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+            WHERE l.locktype = 'advisory' AND a.datname = current_database() GROUP BY l.pid, a.client_port
+          `
+        ),
+        table(
+          "cluster_messages that are not processed",
+          yield* sql`
+            SELECT shard_id, entity_type, entity_id, tag, kind, last_read, deliver_at FROM cluster_messages
+            WHERE processed = FALSE ORDER BY rowid
+          `
+        ),
+        table("trace", traces())
+      ].join("\n")
+    }).pipe(Effect.catchCause((cause) => Effect.succeed(`no diagnostics: ${String(cause)}`))),
     submit: (key, from) =>
       Effect.suspend(() => {
         const { payloadOf, transactions } = workflowOf(key)
