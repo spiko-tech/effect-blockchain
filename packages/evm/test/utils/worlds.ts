@@ -38,6 +38,7 @@ import * as Schema from "effect/Schema"
 import { createDecipheriv, scryptSync } from "node:crypto"
 import { generatePrivateKey } from "viem/accounts"
 import { TO } from "./anvil.ts"
+import * as Contracts from "./contracts.ts"
 
 const gwei = (value: number) => BigInt(value) * BigInt(1_000_000_000)
 
@@ -117,7 +118,8 @@ export interface Node {
 // What no EVM world has, for the chain and for `EvmSubmission`
 const absent = {
   Expiry: "an EVM transaction carries no expiry: it is valid until its nonce is used",
-  FailInBlock: "a transfer between two accounts cannot fail in its block: this world deploys no contract",
+  FailInBlock: "a transfer between two accounts cannot fail in its block, and the stories every chain shares send " +
+    "transfers",
   ...World.withoutProvider
 }
 
@@ -518,9 +520,29 @@ const answerOf = (error: EvmSubmission.EvmSubmissionError): Exclude<World.Answer
 // what a broadcast answers, with the reason of the relayer for a refusal
 export type Refusal = "Accepted" | "EvmRpcError" | EvmRelayer.EvmBroadcastReason["_tag"]
 
+// What the creation of a key deploys. `Logger` and `Idle` are two contracts, `Reverts` has a constructor that
+// reverts, and `Nothing` one that returns no code
+export type Contract = "Logger" | "Idle" | "Reverts" | "Nothing"
+
+const initCodes: Record<Contract, EvmSubmission.EvmPayload["data"]> = {
+  Logger: Contracts.LOGGER,
+  Idle: Contracts.IDLE,
+  Reverts: Contracts.REVERTS,
+  Nothing: Contracts.DEPLOYS_NOTHING
+}
+
 // what the stories of one client read beside the session every chain has
 export interface Session extends World.Session {
   readonly signer: EvmSigner.EvmSigner
+  // The transaction of the key is the creation of `contract`, in place of a transfer. It is called before the key is
+  // started
+  readonly creates: (key: string, contract: Contract) => Effect.Effect<void>
+  // The transaction of the key is a call of the contract the first attempt of `creation` deploys, in place of a
+  // transfer. It is called before the key is started, and the attempt of `creation` is signed by then
+  readonly calls: (key: string, creation: string) => Effect.Effect<void>
+  // `ForeignTransaction`: a creation of `contract` by the account, which is no attempt, lands in a confirmed block
+  // at the sequence of the first attempt of the key. The story withheld that attempt. It answers the hash
+  readonly deployAtSequenceOf: (key: string, contract: Contract) => Effect.Effect<string>
   readonly raw: (attempt: World.Attempt) => EvmSubmission.EvmAttempt
   // sends the attempt again with the `broadcast` of the adapter, and answers the reason of the relayer
   readonly refusal: (attempt: World.Attempt) => Effect.Effect<Refusal>
@@ -565,17 +587,35 @@ const open = (node: Node) =>
       amounts.set(key, amount)
       return amount
     }
-    // another process signs with the same key at `nonce`, for another amount
+    // the keys whose transaction is no transfer: a creation, or a call of a contract a story created
+    const chosen = new Map<string, () => EvmSubmission.EvmPayload>()
+    // another process signs with the same key at `nonce`, for another amount: a transfer, or the creation of
+    // `contract` with the gas the node estimates for it
     const rival = Effect.fnUntraced(
-      function*(name: string, nonce: bigint, gas: bigint, fees: EvmRelayer.EvmFees) {
+      function*(name: string, nonce: bigint, gas: bigint, fees: EvmRelayer.EvmFees, contract?: Contract) {
         const relayer = yield* EvmRelayer.EvmRelayer
         const rpc = yield* EvmRpc.EvmRpc
-        const signed = yield* relayer.sign({ signer, to: TO, value: amountOf(name), nonce, gas, fees })
+        const value = amountOf(name)
+        const signed = yield* contract === undefined
+          ? relayer.sign({ signer, to: TO, value, nonce, gas, fees })
+          : relayer.sign({ signer, data: initCodes[contract], value, nonce, fees })
         return yield* rpc.sendRawTransaction({ signed: signed.signed })
       },
       Effect.orDie,
       Effect.provide(chain)
     )
+    // blocks pass until a transaction of the account used `nonce`
+    const untilUsed = (nonce: bigint) =>
+      Effect.repeat(
+        Effect.andThen(
+          node.produceBlock,
+          Effect.map(
+            call<string>("eth_getTransactionCount", [signer.address, "latest"]),
+            (count) => BigInt(count) > nonce
+          )
+        ),
+        { until: (landed) => landed, schedule: Schedule.recurs(10) }
+      )
     const submission = EvmSubmission.make({ signer, network: node.network })
     const executions = yield* Executions.make({
       name: "EvmTransfers",
@@ -590,10 +630,11 @@ const open = (node: Node) =>
       retry: Schedule.spaced("50 millis"),
       isFinal: EvmSubmission.isFinal,
       // a transfer of ten times the balance of the account is one the node refuses to estimate
-      payloadOf: (key, payload): EvmSubmission.EvmPayload => ({
-        to: TO,
-        value: payload === "FailsAtPrepare" ? balance * BigInt(10) : amountOf(key)
-      }),
+      payloadOf: (key, payload): EvmSubmission.EvmPayload =>
+        chosen.get(key)?.() ?? {
+          to: TO,
+          value: payload === "FailsAtPrepare" ? balance * BigInt(10) : amountOf(key)
+        },
       attemptOf: ({ fees, hash, nonce }) => ({ hash, sequence: nonce, fee: fees.maxFeePerGas }),
       answerOf,
       refusals: {
@@ -629,6 +670,28 @@ const open = (node: Node) =>
         }),
       run: (effect) => Effect.provide(effect, chain),
       call,
+      // each key pays its own amount to its contract, as a transfer does
+      creates: (key, contract) =>
+        Effect.sync(() => void chosen.set(key, () => ({ data: initCodes[contract], value: amountOf(key) }))),
+      calls: (key, creation) =>
+        Effect.sync(() =>
+          void chosen.set(key, () => {
+            const [first] = executions.attempts(creation)
+            const to = first === undefined ? undefined : executions.raw(first).contractAddress
+            if (to === undefined) throw new Error(`no creation was signed for ${creation}`)
+            return { to, value: amountOf(key) }
+          })
+        ),
+      deployAtSequenceOf: (key, contract) =>
+        Effect.suspend(() => {
+          const [first] = executions.attempts(key)
+          if (first === undefined) return Effect.die(new Error(`no attempt was signed for ${key}`))
+          const { gas, nonce } = executions.raw(first)
+          return Effect.tap(
+            rival(`foreign creation at the nonce of ${key}`, nonce, gas, market.current, contract),
+            () => untilUsed(nonce)
+          )
+        }),
       produceBlock: node.produceBlock,
       dropFromPool: (attempt) => Effect.suspend(() => node.dropFromPool(executions.raw(attempt))),
       raiseMinimumFee: (percent) =>
@@ -655,15 +718,8 @@ const open = (node: Node) =>
           const [first] = executions.attempts(key)
           if (first === undefined) return Effect.die(new Error(`no attempt was signed for ${key}`))
           const { gas, nonce } = executions.raw(first)
-          const used = Effect.map(
-            call<string>("eth_getTransactionCount", [signer.address, "latest"]),
-            (count) => BigInt(count) > nonce
-          )
           return rival(`foreign at the nonce of ${key}`, nonce, gas, market.current).pipe(
-            Effect.andThen(Effect.repeat(Effect.andThen(node.produceBlock, used), {
-              until: (landed) => landed,
-              schedule: Schedule.recurs(10)
-            })),
+            Effect.andThen(untilUsed(nonce)),
             Effect.asVoid
           )
         })
