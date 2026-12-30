@@ -193,7 +193,13 @@ const round = Effect.fnUntraced(function*(
     expected.push(runner)
     tell(`runner ${runner} joins: ${expected.length} alive`)
   })
-  const leave = (position: number) => expected.splice(position % expected.length, 1)[0] as number
+  // a runner that a move takes away must be alive until then: a kill of a process that ended succeeds as well
+  const ended: Array<number> = []
+  const leave = (position: number) => {
+    const runner = expected.splice(position % expected.length, 1)[0] as number
+    if (!session.runners().includes(runner)) ended.push(runner)
+    return runner
+  }
 
   let events = 0
   const play = Effect.fnUntraced(function*(move: Move) {
@@ -216,11 +222,13 @@ const round = Effect.fnUntraced(function*(
         const runner = expected[move.runner % expected.length] as number
         tell(`runner ${runner} stops running for ${move.millis} ms`)
         yield* session.freezeRunner(runner)
-        yield* Effect.sleep(Duration.millis(move.millis / 2))
-        // the client of a frozen runner must not wait for it
-        yield* act(move.during)
-        yield* Effect.sleep(Duration.millis(move.millis / 2))
-        yield* session.wakeRunner(runner)
+        // The runner runs again `millis` after it stopped, however long the action lasts and however it ends: an
+        // action can wait for a ledger or for a client, past the expiration of the shard locks
+        yield* Effect.all([
+          Effect.andThen(Effect.sleep(Duration.millis(move.millis)), session.wakeRunner(runner)),
+          // the client of a frozen runner must not wait for it
+          Effect.andThen(Effect.sleep(Duration.millis(move.millis / 2)), act(move.during))
+        ], { concurrency: 2, discard: true }).pipe(Effect.onError(() => session.wakeRunner(runner)))
         return tell(`runner ${runner} runs again`)
       }
     }
@@ -245,7 +253,7 @@ const round = Effect.fnUntraced(function*(
     }
   }).pipe(Effect.timeoutOption(Duration.seconds(Processes.patienceSeconds() * 3)))
   tell("end")
-  const gone = expected.filter((runner) => !session.runners().includes(runner))
+  const gone = [...ended, ...expected.filter((runner) => !session.runners().includes(runner))]
   const problems = [
     ...gone.map((runner) => `the runner ${runner} ended by itself:\n${session.output(runner)}`),
     ...(session.clients().includes(client) ? [] : [`the client ${client} ended by itself:\n${session.output(client)}`]),
