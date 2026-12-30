@@ -754,8 +754,8 @@ These stay open:
   and the same content. `TransactionHooks.layerTransactional` commits one of the two.
 - An execution can stop moving after the paused runner runs again: the request of the next activity, stored by the
   runner that holds the execution at that moment, is run by no runner, and both runners stay idle. It was seen in
-  about 1 story in 50 on a busy machine, with every transaction and event as expected, and it signs nothing. The
-  likely cause is in effect 4.2.0: the storage read loop of `cluster/Sharding.ts` claims the messages of the shards a
+  about 1 story in 50 on a busy machine, with every transaction and event as expected, and it signs nothing. 0.2.0
+  has it too. The likely cause is in effect 4.2.0: the storage read loop of `cluster/Sharding.ts` claims the messages of the shards a
   runner believes it holds, skips a message whose shard it lost meanwhile and keeps the claim, and
   `SqlMessageStorage` delivers a claimed message again 10 minutes later. The claim itself was not read in the table,
   and the end of the wait was not observed. A `cancel` or a `bump` sent meanwhile waits with the execution.
