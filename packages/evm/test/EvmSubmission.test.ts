@@ -1,13 +1,14 @@
 import * as JsonRpc from "@effect-blockchain/core/JsonRpc"
 import * as Submission from "@effect-blockchain/core/Submission"
-import { EvmAddress, NULL_ADDRESS } from "@effect-blockchain/evm/EvmAddress"
+import { createdAddress, EvmAddress, NULL_ADDRESS } from "@effect-blockchain/evm/EvmAddress"
+import { EvmBlockWithTransactions } from "@effect-blockchain/evm/EvmBlock"
 import { EvmHexData } from "@effect-blockchain/evm/EvmHexData"
 import * as EvmNetwork from "@effect-blockchain/evm/EvmNetwork"
 import * as EvmRelayer from "@effect-blockchain/evm/EvmRelayer"
 import * as EvmRpc from "@effect-blockchain/evm/EvmRpc"
 import * as EvmSigner from "@effect-blockchain/evm/EvmSigner"
 import * as EvmSubmission from "@effect-blockchain/evm/EvmSubmission"
-import { EvmTransactionReceipt } from "@effect-blockchain/evm/EvmTransaction"
+import { EvmTransaction, EvmTransactionReceipt } from "@effect-blockchain/evm/EvmTransaction"
 import { EvmTransactionHash } from "@effect-blockchain/evm/EvmTransactionHash"
 import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
 import { describe, expect, it } from "@effect/vitest"
@@ -16,6 +17,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
+import { readFileSync } from "node:fs"
 
 const ADDRESS = Schema.decodeSync(EvmAddress)("0x" + "11".repeat(20))
 const TO = Schema.decodeSync(EvmAddress)("0x" + "22".repeat(20))
@@ -29,6 +31,13 @@ const submission = EvmSubmission.make({ signer, network: "Ethereum" })
 const fill = submission.fill
 
 const payload: EvmSubmission.EvmPayload = { to: TO, data: DATA, value: BigInt(7) }
+
+// init code that deploys the 6 bytes of `CODE`, which follow its first 12 bytes
+const CODE = EvmHexData.make("0x60006000a000")
+const INIT_CODE = EvmHexData.make(`0x6006600c60003960066000f3${CODE.slice(2)}`)
+const creation: EvmSubmission.EvmPayload = { data: INIT_CODE, value: BigInt(7) }
+// what the account deploys at the nonce of the attempts
+const CREATED = createdAddress({ sender: ADDRESS, nonce: BigInt(5) })
 
 const gwei = (value: number) => BigInt(value) * BigInt(1_000_000_000)
 
@@ -101,6 +110,8 @@ interface Node {
   readonly receipts?: Record<string, EvmTransactionReceipt>
   readonly broadcast?: Effect.Effect<EvmTransactionHash, EvmRelayer.EvmBroadcastError | EvmRpc.EvmRpcError>
   readonly network?: EvmNetwork.EvmNetworkName
+  // what `eth_call` answers for a creation: the code it deploys
+  readonly code?: Effect.Effect<EvmHexData, EvmRpc.EvmRpcError>
 }
 
 // a fake relayer and rpc answering from `node`, recording each call by member name in order
@@ -134,9 +145,10 @@ const setup = (node: Node = {}) => {
       record("fetchTransactionStatus", options, node.statuses?.[options.hash] ?? { _tag: "NotFound" as const }),
     awaitConfirmation: () => Effect.die("unused")
   })
-  // the submission only reads `network`, `request` and `getTransactionReceipt`
+  // the submission only reads `network`, `call`, `request` and `getTransactionReceipt`
   const rpc = {
     network: EvmNetwork.make(node.network ?? "Ethereum"),
+    call: (options: unknown) => Effect.andThen(record("call", options, undefined), node.code ?? Effect.succeed(CODE)),
     request: (method: JsonRpc.Method<unknown, unknown>, params: readonly [unknown, unknown]) =>
       Effect.flatMap(
         record(`request:${method.name}`, params, undefined),
@@ -222,6 +234,64 @@ describe("EvmSubmission", () => {
       expect(yield* Effect.flip(run(submission.prepare(payload)))).toBe(simulationError)
     }))
 
+  it.effect("prepares a creation with an estimate without `to`, then reads the code it would deploy", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup()
+      expect(yield* run(submission.prepare(creation))).toStrictEqual(prepared)
+      expect(calls).toStrictEqual([
+        ["estimateFees", { address: ADDRESS, ...creation }],
+        // with the gas and the fees the attempt is signed with: a node runs a call without fees at a gas price of 0
+        ["call", {
+          from: ADDRESS,
+          data: INIT_CODE,
+          value: BigInt(7),
+          gas: prepared.gas,
+          maxFeePerGas: prepared.fees.maxFeePerGas,
+          maxPriorityFeePerGas: prepared.fees.maxPriorityFeePerGas,
+          blockTag: "latest"
+        }]
+      ])
+    }))
+
+  it.effect("fails prepare for a creation that would deploy no code, with a final error", () =>
+    Effect.gen(function*() {
+      const { run } = setup({ code: Effect.succeed(EvmHexData.make("0x")) })
+      const error = yield* Effect.flip(run(submission.prepare(creation)))
+      expect(error).toMatchObject({ _tag: "EvmSimulationError", reason: { _tag: "NoCodeDeployed" } })
+      expect(EvmSubmission.isFinal(error, "prepare")).toBe(true)
+    }))
+
+  it.effect("fails prepare for a payload without `to` and without `data`, before any request", () =>
+    Effect.gen(function*() {
+      for (const empty of [{}, { value: BigInt(7) }, { data: EvmHexData.make("0x"), value: BigInt(7) }]) {
+        const { names, run } = setup()
+        const error = yield* Effect.flip(run(submission.prepare(empty)))
+        expect(error).toMatchObject({
+          _tag: "EvmSimulationError",
+          reason: { _tag: "MissingInitCode" },
+          cause: "a transaction without `to` creates a contract, and needs its init code in `data`"
+        })
+        expect(EvmSubmission.isFinal(error, "prepare")).toBe(true)
+        expect(names()).toStrictEqual([])
+      }
+    }))
+
+  it.effect("fails prepare for a creation the node refuses to estimate, and reads no code", () =>
+    Effect.gen(function*() {
+      const { names, run } = setup({ estimate: Effect.fail(simulationError) })
+      expect(yield* Effect.flip(run(submission.prepare(creation)))).toBe(simulationError)
+      expect(names()).toStrictEqual(["estimateFees"])
+    }))
+
+  it.effect("keeps the error of the read of the code, which is not final", () =>
+    Effect.gen(function*() {
+      const down = rpcError(new JsonRpc.Unavailable())
+      const { run } = setup({ code: Effect.fail(down) })
+      const error = yield* Effect.flip(run(submission.prepare(creation)))
+      expect(error).toBe(down)
+      expect(EvmSubmission.isFinal(error, "prepare")).toBe(false)
+    }))
+
   it.effect("dies at prepare when the rpc serves another network than the lane names", () =>
     Effect.gen(function*() {
       const { names, run } = setup({ network: "Polygon" })
@@ -250,6 +320,29 @@ describe("EvmSubmission", () => {
       const signed = yield* run(submission.sign({ payload, prepared, sequence: undefined, previous: [] }))
       expect(calls).toStrictEqual([["sign", { signer, ...payload, nonce: undefined, ...prepared }]])
       expect(signed.nonce).toBe(BigInt(3))
+    }))
+
+  it.effect("signs a creation without `to`, and names the address it deploys to on the attempt", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ pendingNonce: BigInt(3) })
+      const signed = yield* run(submission.sign({ payload: creation, prepared, sequence: BigInt(5), previous: [] }))
+      expect(calls).toStrictEqual([["sign", { signer, ...creation, nonce: BigInt(5), ...prepared }]])
+      expect(signed).toStrictEqual({
+        hash: hashOf(100),
+        signed: "0x02ab",
+        nonce: BigInt(5),
+        gas: prepared.gas,
+        fees: prepared.fees,
+        contractAddress: CREATED
+      })
+      // without a sequence the address follows the nonce the relayer read
+      const unsequenced = yield* run(
+        submission.sign({ payload: creation, prepared, sequence: undefined, previous: [] })
+      )
+      expect(unsequenced.contractAddress).toBe(createdAddress({ sender: ADDRESS, nonce: BigInt(3) }))
+      // a call deploys nothing: its attempt has no such key
+      const call = yield* run(submission.sign({ payload, prepared, sequence: BigInt(5), previous: [] }))
+      expect("contractAddress" in call).toBe(false)
     }))
 
   it.effect("broadcasts the signed bytes, and fails with the node's refusal", () =>
@@ -649,6 +742,100 @@ describe("EvmSubmission", () => {
       }))
   })
 
+  it.effect("replaces a creation at the same nonce: every attempt deploys to the same address", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup({ estimate: Effect.succeed({ gas: BigInt(1), fees: fees(gwei(1), gwei(1)) }) })
+      const policy = yield* Submission.makePolicy({})
+      const first = { ...attempt(1), contractAddress: CREATED }
+      const second = yield* run(submission.replace({ payload: creation, prepared, attempts: [first], policy }))
+      const third = yield* run(submission.replace({ payload: creation, prepared, attempts: [first, second], policy }))
+      expect([second.nonce, third.nonce]).toStrictEqual([first.nonce, first.nonce])
+      expect([second.contractAddress, third.contractAddress]).toStrictEqual([CREATED, CREATED])
+      expect(third.fees.maxFeePerGas).toBeGreaterThan(second.fees.maxFeePerGas)
+      expect(calls.filter(([name]) => name === "sign").map(([, options]) => options)).toMatchObject([
+        { ...creation, nonce: BigInt(5), gas: prepared.gas },
+        { ...creation, nonce: BigInt(5), gas: prepared.gas }
+      ])
+      // the estimate of the market is asked for the creation, and no code is read
+      expect(calls.map(([name]) => name)).toStrictEqual(["estimateFees", "sign", "estimateFees", "sign"])
+    }))
+
+  it.effect("fills the nonce of an abandoned creation with a transfer, which deploys nothing", () =>
+    Effect.gen(function*() {
+      const { calls, run } = setup()
+      const policy = yield* Submission.makePolicy({})
+      const first = { ...attempt(1), contractAddress: CREATED }
+      const filler = yield* run(
+        fill({ payload: creation, prepared, sequence: BigInt(5), attempts: [first], policy })
+      )
+      expect("contractAddress" in filler).toBe(false)
+      expect(calls.find(([name]) => name === "sign")?.[1]).toMatchObject({
+        to: NULL_ADDRESS,
+        value: BigInt(0),
+        nonce: BigInt(5)
+      })
+    }))
+
+  // What each client answers for a block that holds a creation, its receipt and its transaction, captured on a node
+  // of that version: `to` is `null` in the three of them, and the receipt holds the address
+  describe.each(["anvil", "geth", "reth", "bor", "nitro", "etherlink"])("a creation as %s answers it", (client) => {
+    const fixture = Schema.decodeUnknownSync(
+      Schema.fromJsonString(Schema.Struct({
+        client: Schema.String,
+        block: EvmBlockWithTransactions,
+        receipt: EvmTransactionReceipt,
+        transaction: EvmTransaction
+      }))
+    )(readFileSync(new URL(`fixtures/creation/${client}.json`, import.meta.url), "utf8"))
+    const { block, receipt, transaction } = fixture
+    const account = EvmSubmission.make({
+      signer: { address: transaction.from, signTransaction: () => Effect.die("unused") },
+      network: "Ethereum"
+    })
+    const nonce = transaction.nonce
+    const number = Number(block.number)
+    const signed = (hash: EvmTransactionHash): EvmSubmission.EvmAttempt => ({
+      ...attempt(1),
+      hash,
+      nonce,
+      contractAddress: createdAddress({ sender: transaction.from, nonce })
+    })
+    // the nonce passed the one of the attempts in the block of the fixture, and no status tells where they are
+    const node: Node = {
+      confirmed: { nonce: nonce + BigInt(1), block: block.number + BigInt(2) },
+      nonceAt: (at) => at >= block.number ? nonce + BigInt(1) : nonce,
+      blocks: { [number]: block.transactions },
+      receipts: { [transaction.hash]: receipt }
+    }
+    const observed = (attempts: Arr.NonEmptyReadonlyArray<EvmSubmission.EvmAttempt>) =>
+      setup(node).run(account.observe({ payload: creation, attempts, sequence: nonce }))
+
+    it("decodes with a `to` of null, and its receipt names the address the sender and the nonce give", () => {
+      expect(transaction.to).toBeNull()
+      expect(block.transactions.find(({ hash }) => hash === transaction.hash)?.to).toBeNull()
+      expect(receipt).toMatchObject({ to: null, status: 1 })
+      expect(receipt.contractAddress).toBe(createdAddress({ sender: transaction.from, nonce }))
+    })
+
+    it.effect("is Confirmed when the creation in the block is an attempt", () =>
+      Effect.gen(function*() {
+        expect(yield* observed([signed(hashOf(9)), signed(transaction.hash)])).toStrictEqual({
+          _tag: "Confirmed",
+          hash: transaction.hash,
+          block: block.number
+        })
+      }))
+
+    it.effect("is SequenceTaken by the creation in the block when it is no attempt", () =>
+      Effect.gen(function*() {
+        expect(yield* observed([signed(hashOf(9))])).toStrictEqual({
+          _tag: "SequenceTaken",
+          block: block.number + BigInt(2),
+          usedBy: transaction.hash
+        })
+      }))
+  })
+
   describe("fill", () => {
     it.effect("signs a transfer of 0 to the zero address at the sequence, with estimated gas and fees", () =>
       Effect.gen(function*() {
@@ -721,6 +908,65 @@ describe("EvmSubmission", () => {
       ])
     )
     expect(final).toStrictEqual([["prepare", "EvmSimulationError"], ["broadcast", "InvalidTransaction"]])
+    // the reasons the adapter gives a creation by itself are final at `prepare` alone
+    for (const reason of [new EvmRelayer.MissingInitCode(), new EvmRelayer.NoCodeDeployed()]) {
+      const error = new EvmRelayer.EvmSimulationError({ reason, cause: "a creation" })
+      expect(steps.filter((step) => EvmSubmission.isFinal(error, step))).toStrictEqual(["prepare"])
+    }
+  })
+
+  // What `@effect-blockchain/evm` 0.15.0 and `@effect-blockchain/workflow` 0.2.0 encode, read from the published
+  // packages with `Schema.encodeSync(Schema.toCodecJson(schema))`: a journal written before the creations
+  describe("a journal of evm 0.15.0 and workflow 0.2.0", () => {
+    const { schemas } = submission
+    const decode = <A>(schema: Schema.Codec<A, unknown>, stored: string): A =>
+      Schema.decodeUnknownSync(Schema.toCodecJson(schema))(JSON.parse(stored))
+    const encode = <A>(schema: Schema.Codec<A, unknown>, value: A): string =>
+      JSON.stringify(Schema.encodeSync(Schema.toCodecJson(schema))(value))
+    const HASH = `0x${"01".repeat(32)}`
+    const STORED_FEES = "{\"maxFeePerGas\":\"20000000000\",\"maxPriorityFeePerGas\":\"2000000000\"}"
+    const STORED = {
+      payload: "{\"to\":\"0x2222222222222222222222222222222222222222\",\"data\":\"0xa9059cbb\",\"value\":\"7\"}",
+      transfer: "{\"to\":\"0x2222222222222222222222222222222222222222\"}",
+      prepared: `{"gas":"60000","fees":${STORED_FEES}}`,
+      attempt: `{"hash":"${HASH}","signed":"0x0201","nonce":"5","gas":"60000","fees":${STORED_FEES}}`
+    }
+    const outcome = `{"_tag":"Confirmed","hash":"${HASH}","block":"12","attempts":[${STORED.attempt}]}`
+
+    it("decodes to the values of a call, whose attempt has no contract address", () => {
+      expect(decode(schemas.payload, STORED.payload)).toStrictEqual(payload)
+      expect(decode(schemas.payload, STORED.transfer)).toStrictEqual({ to: TO })
+      expect(decode(schemas.prepared, STORED.prepared)).toStrictEqual(prepared)
+      expect(decode(schemas.attempt, STORED.attempt)).toStrictEqual(attempt(1))
+      expect(decode(TransactionWorkflow.Outcome(schemas), outcome)).toStrictEqual({
+        _tag: "Confirmed",
+        hash: hashOf(1),
+        block: BigInt(12),
+        attempts: [attempt(1)]
+      })
+    })
+
+    it("is what this version stores for the same call: a replay reads what the first run stored", () => {
+      expect(encode(schemas.payload, payload)).toBe(STORED.payload)
+      expect(encode(schemas.payload, { to: TO })).toBe(STORED.transfer)
+      expect(encode(schemas.prepared, prepared)).toBe(STORED.prepared)
+      expect(encode(schemas.attempt, attempt(1))).toBe(STORED.attempt)
+      expect(
+        encode(TransactionWorkflow.Outcome(schemas), {
+          _tag: "Confirmed",
+          hash: hashOf(1),
+          block: BigInt(12),
+          attempts: [attempt(1)]
+        })
+      ).toBe(outcome)
+    })
+
+    it("stores a creation as a payload without `to`, and its address as one more key of the attempt", () => {
+      expect(encode(schemas.payload, creation)).toBe(`{"data":"${INIT_CODE}","value":"7"}`)
+      expect(encode(schemas.attempt, { ...attempt(1), contractAddress: CREATED })).toBe(
+        `${STORED.attempt.slice(0, -1)},"contractAddress":"${CREATED}"}`
+      )
+    })
   })
 
   it("its schemas encode what a workflow stores to JSON and back", () => {
@@ -729,6 +975,9 @@ describe("EvmSubmission", () => {
     expect(roundTrip(schemas.payload, { to: TO })).toStrictEqual({ to: TO })
     expect(roundTrip(schemas.prepared, prepared)).toStrictEqual(prepared)
     expect(roundTrip(schemas.attempt, attempt(1))).toStrictEqual(attempt(1))
+    expect(roundTrip(schemas.payload, creation)).toStrictEqual(creation)
+    const deploying = { ...attempt(1), contractAddress: CREATED }
+    expect(roundTrip(schemas.attempt, deploying)).toStrictEqual(deploying)
     expect(roundTrip(schemas.hash, hashOf(1))).toBe(hashOf(1))
     expect(roundTrip(schemas.reason, undefined)).toBeUndefined()
     const observations: ReadonlyArray<EvmSubmission.EvmObservation> = [

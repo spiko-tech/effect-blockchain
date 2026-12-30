@@ -294,11 +294,21 @@ A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks
 
 On Starknet the pre-confirmed block does not count the transactions waiting in the mempool. On Stellar the account
 of the lane is the one whose sequence number the transactions use: the `channel` when given, the `signer` otherwise.
+A `feePayer` is part of the submission and of no lane: it signs and pays a fee bump around every attempt, the first
+one included, and a validator reads no sequence number of it. One fee payer therefore serves the submissions of
+several accounts at once.
+
+On Starknet, `StarknetSubmission.makeDeployAccount` builds the adapter of the `DEPLOY_ACCOUNT` of an account, on the
+lane of that account: the deployment takes the nonce 0, and the `INVOKE`s of the account, sent through
+`StarknetSubmission.make`, take the next ones.
 
 `prepare` fails for a payload that can never be sent:
 
-- On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts.
-- On Starknet, `prepare` fails when the calls revert in the fee estimation.
+- On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts. A creation has more
+  ways to fail: see [Contract creation on EVM](#contract-creation-on-evm).
+- On Starknet, `prepare` fails when the calls revert in the fee estimation. The `prepare` of a deployment fails when
+  the payload does not deploy at the address of the signer, when the account is already deployed, and when the node
+  cannot estimate the deployment, as for a class that is not declared.
 - On Solana, `prepare` fails when the instructions fail their simulation, or mark as signer an account that is neither
   the signer nor a cosigner.
 - On Stellar, `prepare` fails when a Soroban invocation fails its simulation, or for more than 100 operations. Classic
@@ -324,7 +334,8 @@ statuses of the attempts give it until then:
 - On Stellar, `Expired` and `SequenceTaken` need a node at that ledger or later to which every attempt is unknown, and
   `Expired` also needs the sequence number of the account to be below the one of the attempts.
 
-On Starknet a reverted attempt is `Failed` and has used its nonce. On Stellar a `maxLedger` is an exclusive bound: an
+On Starknet a reverted attempt is `Failed` and has used its nonce. A `DEPLOY_ACCOUNT` is never reverted: when another
+transaction deployed the account, the observation is `SequenceTaken` with that transaction as `usedBy`. On Stellar a `maxLedger` is an exclusive bound: an
 attempt signed with `validity` N, an integer of at least 2, can enter the N - 1 ledgers after the latest one.
 
 After `Expired`, `sign` signs a new attempt that can land only when none of the `previous` ones does:
@@ -349,12 +360,16 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
   [EVM clients](#evm-clients).
 - On Starknet, a replacement keeps the nonce and the other bounds. The minimum is the `fee_escalation_percentage` of
   the sequencer's mempool. A node refuses a replacement it does not take with `InvalidNonce`, as it does a used nonce,
-  so that error never ends a submission.
+  so that error never ends a submission. A `DEPLOY_ACCOUNT` is replaced under the same rule.
 - On Solana, there is no replacement by fee: `replace` signs with a new blockhash once every attempt is `Expired`, and
   fails with `NotReplaceableYet` before.
 - On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
-  sequence number. The minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource
-  fee. `replace` multiplies the last attempt that no node refused, and offers the `feeCharged` of a
+  sequence number. The `feePayer` of the submission signs and pays it, and its `signer` without one. With a
+  `feePayer` the first attempt is a fee bump as well, around a transaction that offers no inclusion fee: `hash` is
+  then the hash of the fee bump and `inner` the one of the transaction. `feeCap` bounds the replacements, and the
+  first attempt offers the fee of the estimate whatever the cap. The minimum is `canReplaceByFee` of stellar-core, and
+  the total fee includes the Soroban resource fee. `replace` multiplies the last attempt that no node refused, and
+  offers the `feeCharged` of a
   `txInsufficientFee` refusal when it is higher: the fee that replaces what the validator queues. The answers of the
   node are kept in memory by the `StellarSubmission` value, so a process that did not send the broadcasts multiplies
   the last attempt. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next
@@ -365,7 +380,66 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 - On EVM, `fill` signs a transfer of 0 to the zero address, which runs no code.
 - On Starknet, `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run. A
   Braavos account refuses it at its validation: the broadcast fails with `ValidationFailure`, and the sequence of a
-  submission that ends without a transaction is a `Gap`.
+  submission that ends without a transaction is a `Gap`. A deployment has no `fill`: only the `DEPLOY_ACCOUNT` of an
+  address uses its nonce 0.
+
+#### Contract creation on EVM
+
+An `EvmPayload` without `to` creates a contract: `data` is its init code, and `value` is sent to the new contract.
+The transaction is the EIP-1559 one of a call with an empty `to` ([EIP-1559][eip-1559]), and every signer of
+`EvmSigner` signs it.
+
+- **Address.** The contract is created at the last 20 bytes of `keccak256(rlp([sender, nonce]))`, which
+  `EvmAddress.createdAddress` computes. Each attempt of a creation holds it as `contractAddress`, and it is the
+  `contractAddress` of the receipt. A replacement keeps the nonce, so it keeps the address. A filler is a transfer
+  of 0 wei to the account itself: when it lands, nothing is created.
+- **`prepare`.** The node estimates the init code, and `prepare` fails with an `EvmSimulationError` of reason
+  `SimulationFailed` when it refuses: the constructor reverts, the init code is larger than the chain allows
+  (49152 bytes, [EIP-3860][eip-3860]) or the code it returns is (24576 bytes, [EIP-170][eip-170]). The limits are
+  those of the chain, which the node knows: the adapter holds no copy of them. The estimate covers the intrinsic gas
+  of a creation, 32000 gas and 2 gas per 32 bytes of init code above the one of a call. `prepare` then asks the node,
+  with `eth_call` at the `latest` block, for the code the creation deploys, and fails with the reason
+  `NoCodeDeployed` when there is none: such a transaction succeeds and creates an account without code. A payload
+  with neither `to` nor `data` fails with the reason `MissingInitCode` before any request, and so do `sign` and
+  `estimateFees` of the relayer and every signer. The three reasons are final for `EvmSubmission.isFinal`, and no
+  nonce is taken.
+- **`broadcast`.** Init code above the limit that reaches a node is refused with `InvalidTransaction`. Code above
+  the limit of EIP-170 is accepted by every client, and the transaction fails in its block.
+- **`Confirmed`.** The creation succeeded in its block. The observation does not read the code at the address: a
+  constructor that destroys its contract through a delegate call and returns code passes `prepare`, succeeds, and
+  leaves no code ([EIP-6780][eip-6780]). Read `eth_getCode` at the block of the outcome where that matters.
+- **Order.** `prepare` simulates on the state of the answering node. A payload that calls a contract created by
+  another submission is prepared once that submission is `Confirmed`: before, the estimate runs against an address
+  without code.
+- **`SequenceTaken`.** A creation in a block has `to: null`. It is read as any transaction of the account, as the
+  attempt or as the transaction named by `usedBy`.
+
+On ZKsync Era and the chains built on it, a contract is created by a call of a system contract with an EIP-712
+transaction, at another address. This is out of scope: `EvmSubmission` creates no contract there.
+
+The clients were measured with init code of 49153 bytes, with code of 24577 bytes, and with a gas limit 1 under the
+intrinsic gas:
+
+| client                | init code over 49152 bytes                         | code over 24576 bytes, at the estimate    | gas under the intrinsic gas       |
+| --------------------- | -------------------------------------------------- | ----------------------------------------- | --------------------------------- |
+| Anvil 1.9.0           | refused, `max initcode size exceeded`              | `EVM error CreateContractSizeLimit`       | accepted, dropped at the next block |
+| reth 2.12.1           | refused, `max initcode size exceeded`              | `EVM error: CreateContractSizeLimit`      | refused, `intrinsic gas too low`  |
+| go-ethereum 1.17.12   | accepted up to 131072 bytes on a dev chain         | `contract creation code storage out of gas` | mined, failed, on a dev chain   |
+| Bor 2.13.2            | accepted on a dev chain, which has no limit        | `max code size exceeded`                  | mined, failed, on a dev chain     |
+| Nitro 3.13.0          | refused, `max initcode size exceeded`              | `max code size exceeded`                  | refused, `intrinsic gas too low`  |
+| octez-evm-node 0.69   | refused, `initcode exceeded the allowed size`      | `transaction failed: Halt`                | refused, gas limit too low        |
+
+The dev chains of go-ethereum and Bor run a fork or a configuration with other limits, which is why the adapter
+leaves them to the node. Every client answers a reverting constructor at the estimate, has `to: null` in the block,
+in the transaction and in the receipt of a creation, and creates the contract at the computed address.
+
+[eip-1559]: https://eips.ethereum.org/EIPS/eip-1559
+
+[eip-3860]: https://eips.ethereum.org/EIPS/eip-3860
+
+[eip-170]: https://eips.ethereum.org/EIPS/eip-170
+
+[eip-6780]: https://eips.ethereum.org/EIPS/eip-6780
 
 #### EVM clients
 
@@ -389,8 +463,8 @@ as one of the answers below, and `EvmSubmission.isFinal` ends a first broadcast 
 A final error makes the workflow give the nonce back or fill it, so it must prove that no node holds the attempt.
 
 - `InvalidTransaction` proves it: a gas limit under the intrinsic gas or above the limit of a transaction or of a
-  block, a priority fee above `maxFeePerGas`, a transaction type the chain does not have, and bytes that do not decode
-  are refused by every node of the chain. On Arbitrum and Etherlink the gas limit must also cover the fee of the data
+  block, a priority fee above `maxFeePerGas`, a transaction type the chain does not have, init code above the size
+  the chain allows, and bytes that do not decode are refused by every node of the chain. On Arbitrum and Etherlink the gas limit must also cover the fee of the data
   posted to the parent chain, which moves: the sequencer that refuses the attempt does not hold it either.
 - `InvalidNonce` is also the answer of a node behind another one for an attempt that is in a block.
 - `NonceTooHigh` and `PoolFull` end when earlier transactions land, and `InsufficientFunds` when the account is funded.
@@ -438,8 +512,8 @@ The clients also differ in what their pool does, and the adapter and the workflo
   it at the next block. In both cases the workflow sends the attempt again every `rebroadcastAfter`. The sandbox
   also takes a transaction of an account without funds, or under the base fee, and drops it at the next block. The
   node refuses the `safe` block tag. It refuses an estimate with the code -32005, which `EvmRpc` reads as
-  `Unavailable`: the relayer reads `execution reverted` and `transaction validation error` in its message as a
-  failed simulation, after the retries of the endpoint.
+  `Unavailable`: the relayer reads `execution reverted`, `transaction validation error` and
+  `transaction failed: Halt` in its message as a failed simulation, after the retries of the endpoint.
 
 The relayer and the adapter count `confirmations` under the head and read no `safe` or `finalized` block, so a node
 without these tags is served as the others.
@@ -640,8 +714,8 @@ Each chain adapter exports the `isFinal` of its errors for the `isFinal` option,
 
 | chain    | `isFinal`                    | final errors                                                                         |
 | -------- | ---------------------------- | ------------------------------------------------------------------------------------ |
-| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`. `broadcast`: `InvalidTransaction`                   |
-| Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`                |
+| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`, whatever its reason. `broadcast`: `InvalidTransaction` |
+| Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`, `CLASS_HASH_NOT_FOUND` (code 28). Any step: `StarknetDeployAccountError` |
 | Solana   | `SolanaSubmission.isFinal`   | `prepare`: `SolanaSimulationError`, `SolanaSignerError`. `sign`: `SolanaAttemptNotExpired` of a finalized attempt |
 | Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation`, or with `txFailed` and the code of an operation the envelope alone decides |
 
@@ -655,6 +729,12 @@ that reads the ledger, the protocol version or the Soroban settings of the netwo
 `opNoAccount`, `opNotSupported`, `setOptionsUnknownFlag` or `invokeHostFunctionMalformed`: a later ledger or an
 upgrade lets a validator take the same envelope. `StellarSubmission.isFinal` lists each code with the lines of
 [stellar-core v30.0.0](https://github.com/stellar/stellar-core/tree/v30.0.0/src/transactions) that give it.
+
+A validator refuses a fee bump for its fee source with a code of the envelope: `txInsufficientBalance`, read as
+`InsufficientFunds`, `txNoAccount` or `txBadAuth`. None is final, as a ledger funds the fee source, creates it or
+changes its signers, and the workflow sends the attempt again every `rebroadcastAfter`. The refusal of the
+transaction a fee bump wraps comes as `txFeeBumpInnerFailed`: `Refused` then carries the code of that transaction
+with `inner: true`, and is final as that code is.
 
 `TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
 `idempotencyKey`. A hook that fails or dies is delivered again on the `hookRetry` schedule and the step it guards waits: the

@@ -153,7 +153,11 @@ export interface StarknetSignedTransaction {
 export class InvalidNonce extends Schema.TaggedError<InvalidNonce>()("InvalidNonce", {}) {}
 
 /**
- * The account's STRK balance does not cover the resource bounds (`INSUFFICIENT_ACCOUNT_BALANCE`).
+ * The account's STRK balance does not cover the resource bounds (`INSUFFICIENT_ACCOUNT_BALANCE`). The gateway of the
+ * Starknet sequencer gives its code `VALIDATE_FAILURE` to every error of its validator
+ * ([`run_validate_entry_point`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_gateway/src/stateful_transaction_validator.rs#L303-L356)),
+ * which a node answers under the code 55 (`VALIDATION_FAILURE`), as Madara 0.11.0-alpha.9 does: this refusal is then
+ * told by the text of the error's `data`.
  *
  * @since 0.3.0
  * @category reasons
@@ -461,6 +465,12 @@ const HELD_NONCE = /DuplicateNonce|nonce already exists in the transaction pool/
 // 0.11.0-alpha.9 (code 55)
 const PRICE_TOO_LOW = /gas price \d+ is below the required threshold|price \(\d+\) is lower than the actual gas price/
 
+// The balance does not cover the bounds: "Resources bounds (..) exceed balance (0)." of the validator of the sequencer
+// (`TransactionFeeError`,
+// https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/blockifier/src/transaction/errors.rs#L51-L64),
+// which Madara 0.11.0-alpha.9 answers under the code 55
+const BALANCE_TOO_LOW = /\) exceeds? balance \(/
+
 // the `data` of the JSON-RPC errors of each endpoint that is text
 const detailsOf = (error: StarknetRpc.StarknetRpcError): ReadonlyArray<string> =>
   JsonRpc.errorDataOf(error).filter(Predicate.isString)
@@ -469,6 +479,7 @@ const refusalOf = (cause: StarknetRpc.StarknetRpcError): StarknetBroadcastReason
   const codes = codesOf(cause)
   const details = detailsOf(cause)
   if (details.some((detail) => PRICE_TOO_LOW.test(detail))) return new InsufficientResources()
+  if (details.some((detail) => BALANCE_TOO_LOW.test(detail))) return new InsufficientFunds()
   if (codes.includes(INVALID_TRANSACTION_NONCE) && details.some((detail) => HELD_NONCE.test(detail))) {
     return new ReplacementUnderpriced()
   }

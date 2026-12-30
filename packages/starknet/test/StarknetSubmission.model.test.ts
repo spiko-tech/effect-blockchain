@@ -13,6 +13,8 @@ import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
+import * as Schema from "effect/Schema"
+import { hash } from "starknet"
 import * as SequencerModel from "./utils/sequencerModel.ts"
 
 const ADDRESS = StarknetAddress.make(`0x${"0".repeat(62)}a1`)
@@ -189,6 +191,124 @@ describe("StarknetSubmission on the sequencer model", () => {
       expect(refused).toMatchObject({ _tag: "StarknetBroadcastError", reason: { _tag: "ValidationFailure" } })
       expect(StarknetSubmission.isFinal(refused, "broadcast")).toBe(true)
     }).pipe(Effect.scoped))
+
+  describe("DEPLOY_ACCOUNT", () => {
+    const KEY = Redacted.make("0x71d7bb07b9a64f6f78ac4c816aff4da9")
+    const PUBLIC_KEY = "0x39d9e6ce352ad4530a0ef5d5a18fd3303c3606a7fa6ac5b620020ad681cc33b"
+    const deployment = {
+      classHash: "0x05b4b537eaa2399e3aa99c4e2e0208ebd6c71bc1467938cd52c798c601e43564",
+      salt: PUBLIC_KEY,
+      constructorCalldata: [PUBLIC_KEY]
+    }
+    const DEPLOYED = Schema.decodeSync(StarknetAddress)(
+      hash.calculateContractAddressFromHash(PUBLIC_KEY, deployment.classHash, [PUBLIC_KEY], 0)
+    )
+    // the model, the relayer over it, and the deployment submission of an address without a contract
+    const deploying = Effect.fnUntraced(function*(options?: SequencerModel.Options) {
+      const { answer, chain, model, relayer, statusOf } = yield* setupWith(options)
+      const signer = yield* StarknetSigner.fromPrivateKey({ address: DEPLOYED, key: KEY })
+      const submission = StarknetSubmission.makeDeployAccount({ signer, network: SequencerModel.NETWORK })
+      const sign = (fees: StarknetRelayer.StarknetFees) => relayer.signDeployAccount({ signer, ...deployment, fees })
+      const invoke = (nonce: bigint) =>
+        relayer.sign({ signer, calls: payload.calls, nonce, fees: feesOf(PRICE, BigInt(0)) })
+      return { answer, chain, model, relayer, statusOf, signer, submission, sign, invoke }
+    })
+
+    it.live("lands at the nonce 0 of the address it deploys, and the block names the account in its receipt", () =>
+      Effect.gen(function*() {
+        const { chain, model, relayer, submission } = yield* deploying()
+        const prepared = { ...feesOf(PRICE, BigInt(0)), overallFee: BigInt(0) }
+        const attempt = yield* submission.sign({ payload: deployment, prepared, sequence: BigInt(0), previous: [] })
+          .pipe(Effect.provide(chain))
+        yield* Effect.provide(submission.broadcast(attempt), chain)
+        const observe = Effect.provide(
+          submission.observe({ payload: deployment, attempts: [attempt], sequence: BigInt(0) }),
+          chain
+        )
+        expect(yield* observe).toStrictEqual({ _tag: "Pending" })
+        expect(yield* relayer.fetchNonce({ address: DEPLOYED })).toBe(BigInt(0))
+        yield* model.produceBlock
+        expect(yield* observe).toStrictEqual({ _tag: "Confirmed", hash: attempt.hash, block: expect.any(BigInt) })
+        expect(yield* relayer.fetchNonce({ address: DEPLOYED })).toBe(BigInt(1))
+      }).pipe(Effect.scoped))
+
+    it.live("another deployment of a deployed account is an InvalidNonce, the same one again a success", () =>
+      Effect.gen(function*() {
+        const { answer, model, relayer, sign } = yield* deploying()
+        const first = yield* sign(feesOf(PRICE, BigInt(0)))
+        expect(yield* answer(first)).toBe("Accepted")
+        yield* model.produceBlock
+        const error = yield* Effect.flip(relayer.broadcast(yield* sign(feesOf(PRICE, BigInt(1)))))
+        expect(error).toMatchObject({ _tag: "StarknetBroadcastError", reason: { _tag: "InvalidNonce" } })
+        // `validate_nonce` of the gateway
+        expect(JsonRpc.errorDataOf(error.cause)).toStrictEqual([
+          "Invalid deploy account transaction. Account is already deployed (nonce=0x1)."
+        ])
+        expect(StarknetSubmission.isFinal(error, "broadcast")).toBe(false)
+        expect(yield* answer(first)).toBe("Accepted")
+      }).pipe(Effect.scoped))
+
+    it.live("a deployment that pays more replaces the one that waits, under the rule of an INVOKE", () =>
+      Effect.gen(function*() {
+        const { answer, chain, model, sign, statusOf, submission } = yield* deploying()
+        const policy = yield* Submission.makePolicy({ feeMultiplier: 1 })
+        const prepared = { ...feesOf(PRICE, BigInt(5)), overallFee: BigInt(0) }
+        const original = yield* submission.sign({ payload: deployment, prepared, sequence: BigInt(0), previous: [] })
+          .pipe(Effect.provide(chain))
+        yield* Effect.provide(submission.broadcast(original), chain)
+        const replacement = yield* Effect.provide(
+          submission.replace({ attempts: [original], payload: deployment, prepared, policy }),
+          chain
+        )
+        const { l2Gas } = replacement.signed.resourceBounds
+        // one FRI less on either field is under the rule
+        expect(yield* answer(yield* sign(feesOf(l2Gas.maxPricePerUnit - BigInt(1), replacement.signed.tip))))
+          .toBe("ReplacementUnderpriced")
+        expect(yield* answer(yield* sign(feesOf(l2Gas.maxPricePerUnit, replacement.signed.tip - BigInt(1)))))
+          .toBe("ReplacementUnderpriced")
+        yield* Effect.provide(submission.broadcast(replacement), chain)
+        expect(yield* statusOf(original.hash)).toBe("NotFound")
+        yield* model.produceBlock
+        expect(yield* statusOf(replacement.hash)).toBe("Confirmed")
+      }).pipe(Effect.scoped))
+
+    it.live("the first INVOKE of the account waits behind its deployment in the mempool, and lands after it", () =>
+      Effect.gen(function*() {
+        const { answer, invoke, model, relayer, sign, statusOf } = yield* deploying()
+        const deployed = yield* sign(feesOf(PRICE, BigInt(0)))
+        expect(yield* answer(deployed)).toBe("Accepted")
+        const first = yield* invoke(BigInt(1))
+        expect(yield* answer(first)).toBe("Accepted")
+        yield* model.produceBlock
+        expect(yield* statusOf(deployed.hash)).toBe("Confirmed")
+        expect(yield* statusOf(first.hash)).toBe("Confirmed")
+        expect(yield* relayer.fetchNonce({ address: DEPLOYED })).toBe(BigInt(2))
+      }).pipe(Effect.scoped))
+
+    it.live("a balance under the resource bounds, answered as a validation failure, is an InsufficientFunds", () =>
+      Effect.gen(function*() {
+        const { answer, model, relayer, sign, statusOf } = yield* deploying({ balances: true })
+        const signed = yield* sign(feesOf(PRICE, BigInt(0)))
+        const error = yield* Effect.flip(relayer.broadcast(signed))
+        expect(error).toMatchObject({ _tag: "StarknetBroadcastError", reason: { _tag: "InsufficientFunds" } })
+        // the validator of the blockifier, which the gateway answers under the code of a validation failure
+        const cause = error.cause as StarknetRpc.StarknetRpcError
+        expect(cause.code).toBe(55)
+        expect(JsonRpc.errorDataOf(cause)).toStrictEqual([
+          expect.stringMatching(/^Resources bounds \(.*\) exceed balance \(0\)\.$/)
+        ])
+        // not final: the same transaction lands once the address holds its bounds
+        expect(StarknetSubmission.isFinal(error, "broadcast")).toBe(false)
+        const { l1DataGas, l2Gas } = signed.signed.resourceBounds
+        const bounds = l1DataGas.maxAmount * l1DataGas.maxPricePerUnit + l2Gas.maxAmount * l2Gas.maxPricePerUnit
+        yield* model.fund(DEPLOYED, bounds - BigInt(1))
+        expect(yield* answer(signed)).toBe("InsufficientFunds")
+        yield* model.fund(DEPLOYED, BigInt(1))
+        expect(yield* answer(signed)).toBe("Accepted")
+        yield* model.produceBlock
+        expect(yield* statusOf(signed.hash)).toBe("Confirmed")
+      }).pipe(Effect.scoped))
+  })
 
   it.live("the mempool forgets a transaction after its time to live, and takes it again", () =>
     Effect.gen(function*() {

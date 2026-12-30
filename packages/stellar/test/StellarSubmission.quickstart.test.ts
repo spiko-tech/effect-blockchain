@@ -8,7 +8,16 @@ import * as Sequencer from "@effect-blockchain/workflow/Sequencer"
 import * as TransactionHooks from "@effect-blockchain/workflow/TransactionHooks"
 import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
 import { describe, expect, it } from "@effect/vitest"
-import { Address, Asset, Keypair, nativeToScVal, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk"
+import {
+  Address,
+  Asset,
+  FeeBumpTransaction,
+  Keypair,
+  nativeToScVal,
+  Networks,
+  Operation,
+  TransactionBuilder
+} from "@stellar/stellar-sdk"
 import type * as Arr from "effect/Array"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -201,6 +210,58 @@ describe.skipIf(url === "")("StellarSubmission on quickstart", { concurrent: fal
           sequence: attempt?.sequence
         })
         expect((yield* relayer.fetchSequence({ address: signer.address })).sequence).toBe(untouched.sequence)
+      }).pipe(Effect.provide(h.layer))
+    }))
+
+  // The transaction a fee bump wraps offers its resource fee alone, which is no inclusion fee: a validator takes a fee
+  // bump whose transaction bids nothing for its inclusion
+  // (https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/FeeBumpTransactionFrame.cpp#L409-L437)
+  it.live("confirms a Soroban invocation through a channel in a fee bump that a fee payer pays", () =>
+    Effect.gen(function*() {
+      const [signer, channel, owner, to] = yield* Effect.all([funded, funded, funded, funded], { concurrency: 2 })
+      const feePayer = yield* funded
+      const h = yield* workflowOver({ signer, channel, cosigners: [owner], feePayer, fee: BigInt(100) })
+      yield* Effect.gen(function*() {
+        const relayer = yield* StellarRelayer.StellarRelayer
+        yield* nativeContract
+        const before = yield* Effect.all({
+          channel: relayer.fetchSequence({ address: channel.address }),
+          signer: relayer.fetchSequence({ address: signer.address }),
+          feePayer: relayer.fetchSequence({ address: feePayer.address })
+        })
+        const outcome = yield* h.execute("transfer-1", transfer("transfer", owner.address, to.address))
+        if (outcome._tag !== "Confirmed") return expect(outcome).toMatchObject({ _tag: "Confirmed" })
+        const [attempt] = outcome.attempts
+        expect(outcome.attempts).toHaveLength(1)
+        expect(h.lane).toBe(`stellar:StellarStandalone:${channel.address}`)
+        expect(attempt?.sequence).toBe((before.channel.sequence ?? BigInt(0)) + BigInt(1))
+        const envelope = TransactionBuilder.fromXdr(attempt?.signed ?? "", Networks.STANDALONE)
+        if (!(envelope instanceof FeeBumpTransaction)) return expect(envelope).toBeInstanceOf(FeeBumpTransaction)
+        expect(envelope.feeSource).toBe(feePayer.address)
+        expect(envelope.innerTransaction.source).toBe(channel.address)
+        expect(BigInt(envelope.fee)).toBe(attempt?.fee)
+        // the fee bump offers 100 stroops for the invocation and for itself, and the resource fee of the simulation
+        const resourceFee = BigInt(envelope.innerTransaction.fee)
+        expect(resourceFee).toBeGreaterThan(BigInt(0))
+        expect(attempt?.fee).toBe(BigInt(200) + resourceFee)
+        expect(h.tags("transfer-1")).toStrictEqual(["Prepared", "Signed", "Broadcast", "Confirmed"])
+        // the node stores one transaction, under the hash of the fee bump and under the one of the invocation
+        expect(attempt?.hash).toBe(outcome.hash)
+        expect(attempt?.inner).not.toBe(outcome.hash)
+        expect(
+          yield* Effect.forEach(
+            [outcome.hash, attempt?.inner ?? outcome.hash],
+            (hash) => relayer.fetchTransactionStatus({ hash })
+          )
+        ).toStrictEqual([
+          { _tag: "Confirmed", block: outcome.block },
+          { _tag: "Confirmed", block: outcome.block }
+        ])
+        expect(yield* relayer.fetchSequence({ address: channel.address })).toMatchObject({
+          sequence: attempt?.sequence
+        })
+        expect((yield* relayer.fetchSequence({ address: signer.address })).sequence).toBe(before.signer.sequence)
+        expect((yield* relayer.fetchSequence({ address: feePayer.address })).sequence).toBe(before.feePayer.sequence)
       }).pipe(Effect.provide(h.layer))
     }))
 

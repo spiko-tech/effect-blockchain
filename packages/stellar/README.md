@@ -90,7 +90,7 @@ const main = program.pipe(
 
 ## Submitting through a workflow
 
-`StellarSubmission.make({ network, signer })` adapts one signing account to the `Submission` of `@effect-blockchain/core`, which the `TransactionWorkflow` of `@effect-blockchain/workflow` runs as one durable execution: it signs, stores each hash before its broadcast, replaces an attempt that stays out of the ledgers with a fee bump, and signs again at the same sequence number once an attempt expired. The submissions of one account run one at a time, on the `Lease` lane of the account whose sequence number is used: give each submission a `channel` account to send several at once.
+`StellarSubmission.make({ network, signer })` adapts one signing account to the `Submission` of `@effect-blockchain/core`, which the `TransactionWorkflow` of `@effect-blockchain/workflow` runs as one durable execution: it signs, stores each hash before its broadcast, replaces an attempt that stays out of the ledgers with a fee bump, and signs again at the same sequence number once an attempt expired. The submissions of one account run one at a time, on the `Lease` lane of the account whose sequence number is used: give each submission a `channel` account to send several at once. With `StellarSubmission.make({ network, signer, feePayer })`, the `feePayer` account signs and pays a fee bump around every attempt, the first one included: the account whose sequence number is used needs no XLM above its minimum balance, and one fee payer serves several submissions at once.
 
 ```ts
 import * as Submission from "@effect-blockchain/core/Submission"
