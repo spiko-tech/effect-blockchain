@@ -227,7 +227,11 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
         })
       ),
     // A transaction the workflow sends again enters a later block: a block is produced each time the node holds a
-    // transaction of an execution that has not ended, until they all ended
+    // transaction of an execution that has not ended and that a block can take, until they all ended. A transaction
+    // above a sequence the node holds nothing at is pending for the node and enters no block. go-ethereum 1.17.12
+    // holds one for up to `rebroadcastAfter` when it keeps a transaction the workflow sent again while the one
+    // before is still dropped: a block per read of that transaction used the 20 rounds in under a second. Each round
+    // now lands a transaction: 1 to 3 rounds for the 67 executions of `landsWhatTheQueueDropped`
     blocksAreProducedUntilTheyLand: (keys: ReadonlyArray<string>) =>
       step(
         "when",
@@ -236,11 +240,19 @@ const make = Effect.fnUntraced(function*(options?: World.Options) {
           yield* need("VisiblePool")
           yield* Effect.gen(function*() {
             yield* session.until(
-              "a transaction of these executions in the pool, or their end",
+              "a transaction of these executions that a block can take, or their end",
               Effect.gen(function*() {
-                // read one by one, up to the first one the node holds
-                for (const each of unfinished(keys).flatMap(sent)) {
-                  if ((yield* session.statusOf(each)) === "Pending") return true
+                const held = unfinished(keys).flatMap(sent).sort((a, b) =>
+                  Number((a.sequence ?? BigInt(0)) - (b.sequence ?? BigInt(0)))
+                )
+                // the lowest sequence at which the node holds no transaction of these executions
+                let gap: bigint | undefined
+                // read one by one in the order of the sequences, up to the first one a block can take
+                for (const each of held) {
+                  if (gap !== undefined && each.sequence !== undefined && each.sequence > gap) break
+                  const status = yield* session.statusOf(each)
+                  if (status === "Pending") return true
+                  if (status === "NotFound") gap = gap ?? each.sequence
                 }
                 return unfinished(keys).length === 0
               })
