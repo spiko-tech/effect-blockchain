@@ -145,6 +145,37 @@ const main = program.pipe(
 )
 ```
 
+### Deploying an account
+
+`StarknetSubmission.makeDeployAccount({ network, signer })` builds the `Submission` of the `DEPLOY_ACCOUNT` of the account at `signer.address`, for the same workflow. Its payload is `{ classHash, salt, constructorCalldata }`, and its lane is the one `make` gives for that account: with one sequencer, the deployment takes the nonce 0 and the first transactions of the account take the next ones.
+`prepare` rejects a payload that deploys at another address than the signer's and an account that is already deployed, and estimates the deployment: OpenZeppelin and Argent accounts (0.4.0, 0.5.0) are estimated, the base class of a Braavos account is not. The address must hold STRK for the fee: a broadcast refused for the balance is sent again after `rebroadcastAfter`. An account that another transaction deploys ends the execution with `SequenceTaken`.
+
+```ts
+import * as Submission from "@effect-blockchain/core/Submission"
+import type { StarknetSigner } from "@effect-blockchain/starknet/StarknetSigner"
+import * as StarknetSubmission from "@effect-blockchain/starknet/StarknetSubmission"
+import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+import * as Effect from "effect/Effect"
+
+// the signer of the account to deploy, its class and its public key
+declare const signer: StarknetSigner
+declare const classHash: string
+declare const publicKey: string
+
+const program = Effect.gen(function*() {
+  const deployments = TransactionWorkflow.make({
+    name: "StarknetDeployments",
+    submission: StarknetSubmission.makeDeployAccount({ network: "Starknet", signer }),
+    policy: yield* Submission.makePolicy(),
+    isFinal: StarknetSubmission.isFinal
+  })
+  // an Argent account owned by one Stark key, without a guardian, deployed with its public key as salt
+  const payload = { classHash, salt: publicKey, constructorCalldata: ["0x0", publicKey, "0x1"] }
+  // `Confirmed` once the account is deployed: provide the layers as in the module's example
+  return yield* deployments.workflow.execute({ key: "deploy-wallet-42", payload })
+})
+```
+
 Endpoint fallback, the error reasons, the transaction statuses and confirmations are described in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md).
 
 ## Local suites
@@ -159,7 +190,7 @@ Endpoint fallback, the error reasons, the transaction statuses and confirmations
 
 The rules of the model are read in the source of the sequencer and of Juno, at the defaults of the code: a nonce window of 200, a raise of 10% of both the tip and the L2 gas price to replace a transaction, a time to live of 60 seconds, and the error codes and messages. No local node reproduces them, and only the testnet suite below confirms them on a network. `test/StarknetSubmission.model.test.ts` checks `replace` and the reasons of `broadcast` against the model.
 
-The worlds of starknet-devnet and Madara run once per account contract: OpenZeppelin, Argent 0.4.0, Argent 0.5.0 and Braavos 1.2.0. The classes are the ones the wallets deploy, read once on Starknet Sepolia and committed under `test/fixtures/accounts` (1.7 MB, gzip). `STARKNET_SEPOLIA_RPC_URL=<url> pnpm --filter @effect-blockchain/starknet fetch-account-classes` reads them again. `test/StarknetSubmission.fillers.devnet.test.ts` sends the filler of `fill` from each of them.
+The worlds of starknet-devnet and Madara run once per account contract: OpenZeppelin, Argent 0.4.0, Argent 0.5.0 and Braavos 1.2.0. The classes are the ones the wallets deploy, read once on Starknet Sepolia and committed under `test/fixtures/accounts` (1.7 MB, gzip). `STARKNET_SEPOLIA_RPC_URL=<url> pnpm --filter @effect-blockchain/starknet fetch-account-classes` reads them again. `test/StarknetSubmission.fillers.devnet.test.ts` sends the filler of `fill` from each of them. `test/StarknetSubmission.deployAccount.stories.test.ts` runs the stories of `makeDeployAccount` (`test/utils/deploymentStories.ts`) on the model and, with the OpenZeppelin and the two Argent classes, on both nodes: each story starts from an address that has no contract.
 
 ```sh
 image=starknetfoundation/starknet-devnet-rs:0.12.0-seed0

@@ -77,8 +77,11 @@ interface Node {
   // An account the node predeploys with STRK: it declares the classes, and holds the allowance of a `FailsInBlock`
   // payload. `undefined` on a node that runs no contract
   readonly funder: { readonly address: StarknetAddress; readonly key: string } | undefined
-  // gives `BALANCE` to `address`, in the block being built
-  readonly fund: (address: StarknetAddress) => Effect.Effect<void, unknown, StarknetRelayer.StarknetRelayer>
+  // gives `amount` to `address`, `BALANCE` by default, in the block being built
+  readonly fund: (
+    address: StarknetAddress,
+    amount?: bigint
+  ) => Effect.Effect<void, unknown, StarknetRelayer.StarknetRelayer>
   // Closes one block. `pending` are the transactions of the session a block may take: a node that executes what it
   // receives in the background is waited for first
   readonly produceBlock: (pending: Effect.Effect<ReadonlyArray<Sent>>) => Effect.Effect<void>
@@ -101,7 +104,9 @@ const transfer = (to: StarknetAddress, amount: bigint): StarknetRelayer.Starknet
   calldata: [to, hex(amount), "0x0"]
 })
 
-const answerOf = (error: StarknetSubmission.StarknetSubmissionError): Exclude<World.Answer, "Accepted"> => {
+const answerOf = (
+  error: StarknetSubmission.StarknetDeployAccountSubmissionError
+): Exclude<World.Answer, "Accepted"> => {
   if (error._tag !== "StarknetBroadcastError") return "Refused"
   switch (error.reason._tag) {
     case "ReplacementUnderpriced":
@@ -127,7 +132,7 @@ export interface Options {
 }
 
 // what the node of the last session answered to the broadcasts it refused, for a story that names the refusal
-const refused: Array<StarknetSubmission.StarknetSubmissionError> = []
+const refused: Array<StarknetSubmission.StarknetDeployAccountSubmissionError> = []
 
 export const refusals = (): ReadonlyArray<string> =>
   refused.map((error) => error._tag === "StarknetBroadcastError" ? error.reason._tag : error._tag)
@@ -137,9 +142,12 @@ export const refusals = (): ReadonlyArray<string> =>
 export const transferOfNothing: NonNullable<Options["fillerCalls"]> = (address) => [transfer(address, BigInt(0))]
 
 // An account of `kind` on `node`, funded and deployed, with the layer of its relayer. Without a `kind` the node runs
-// no contract and the address holds nothing
+// no contract and the address holds nothing. With `deployed: false` the address is neither funded nor deployed
 const account = Effect.fnUntraced(function*(
-  { confirmations, kind, node }: Pick<Options, "kind" | "node"> & { readonly confirmations: number }
+  { confirmations, deployed = true, kind, node }: Pick<Options, "kind" | "node"> & {
+    readonly confirmations: number
+    readonly deployed?: boolean
+  }
 ) {
   const network = StarknetNetwork.make(node.network)
   const chainOf = (provider?: Provider.Provider) =>
@@ -206,7 +214,7 @@ const account = Effect.fnUntraced(function*(
     }
   }, Effect.orDie)
 
-  if (kind !== undefined) {
+  if (kind !== undefined && deployed) {
     yield* Effect.orDie(Effect.provide(node.fund(address), chain))
     const deployment = yield* Effect.orDie(
       relayer.signDeployAccount({
@@ -221,7 +229,18 @@ const account = Effect.fnUntraced(function*(
     yield* executed(deployment.hash)
     yield* node.produceBlock(Effect.succeed([]))
   }
-  return { network, chain, provided, relayer, address, signer, funder, to, executed }
+  return {
+    network,
+    chain,
+    provided,
+    relayer,
+    address,
+    signer,
+    funder,
+    to,
+    executed,
+    deployment: { classHash, salt: publicKey, constructorCalldata }
+  }
 })
 
 // What the node answers to the filler of `StarknetSubmission.fill`, signed at the nonce of a new account of `kind`:
@@ -553,7 +572,7 @@ const devnet = (url: string): Node => {
     // the default chain ID of devnet is the one of Sepolia
     network: "StarknetSepolia",
     funder: DEVNET_FUNDER,
-    fund: (address) => call("devnet_mint", { address, amount: Number(BALANCE), unit: "FRI" }),
+    fund: (address, amount = BALANCE) => call("devnet_mint", { address, amount: Number(amount), unit: "FRI" }),
     produceBlock: () => call("devnet_createBlock", {}),
     dropFromPool: never("DropFromPool"),
     raiseMinimumFee: never("RaiseMinimumFee"),
@@ -621,7 +640,6 @@ const MADARA_FUNDER = {
 
 // Madara 0.11.0-alpha.9. `madara_closeBlock` is a method of its admin RPC
 const madara = (url: string, adminUrl: string): Node => {
-  const call = callOf(url)
   const admin = callOf(adminUrl)
   // `undefined` for a transaction the node does not know
   const finalityOf = (hash: string) =>
@@ -639,6 +657,22 @@ const madara = (url: string, adminUrl: string): Node => {
       const body = await response.json() as { readonly result?: { readonly finality_status: string } }
       return body.result?.finality_status
     })
+  // the nonce at the block being built: 0 for an address without a contract, which the node answers an error for
+  const nonceOf = (address: string) =>
+    Effect.promise(async () => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "starknet_getNonce",
+          params: { block_id: "pre_confirmed", contract_address: address }
+        })
+      })
+      const body = await response.json() as { readonly result?: string }
+      return BigInt(body.result ?? 0)
+    })
   // when each received transaction was first seen out of the mempool
   const left = new Map<string, number>()
   // Madara executes a transfer in under 60 milliseconds
@@ -654,19 +688,15 @@ const madara = (url: string, adminUrl: string): Node => {
       feeTokenAddress: StarknetNetwork.STRK_TOKEN_ADDRESS
     },
     funder,
-    fund: Effect.fnUntraced(function*(address) {
+    fund: Effect.fnUntraced(function*(address, amount = BALANCE) {
       const relayer = yield* StarknetRelayer.StarknetRelayer
       const signer = yield* StarknetSigner.fromPrivateKey({ address: funder.address, key: Redacted.make(funder.key) })
-      const funding = yield* relayer.sign({ signer, calls: [transfer(address, BALANCE)] })
+      const funding = yield* relayer.sign({ signer, calls: [transfer(address, amount)] })
       yield* relayer.broadcast(funding)
       yield* until()(
         `the funding of ${address}`,
-        Effect.map(
-          call<{ readonly finality_status: string }>("starknet_getTransactionStatus", {
-            transaction_hash: funding.hash
-          }),
-          (status) => status.finality_status !== "RECEIVED"
-        )
+        // the node may answer that it does not know the hash yet, right after it took the transaction
+        Effect.map(finalityOf(funding.hash), (status) => status !== undefined && status !== "RECEIVED")
       )
     }),
     // Madara executes its mempool into the block being built in the background. A transaction it received and has
@@ -684,11 +714,7 @@ const madara = (url: string, adminUrl: string): Node => {
             )
             const pool = new Set(held.map(({ transaction_hash }) => BigInt(transaction_hash)))
             for (const { hash, nonce, sender } of yield* pending) {
-              const next = yield* call<string>("starknet_getNonce", {
-                block_id: "pre_confirmed",
-                contract_address: sender
-              })
-              if (BigInt(next) !== nonce) continue
+              if ((yield* nonceOf(sender)) !== nonce) continue
               if ((yield* finalityOf(hash)) !== "RECEIVED") continue
               if (pool.has(BigInt(hash))) {
                 left.delete(hash)
@@ -753,6 +779,332 @@ export const madaraWorld = (kind: Accounts.AccountKind, fillerCalls?: Options["f
     })
   })
 }
+
+// 10 STRK, which pays for a deployment and for the first transactions of the account. The account `madara --devnet`
+// predeploys holds 10,000 STRK for every session of a run
+const DEPLOYMENT_BALANCE = BigInt(10) * BigInt(10) ** BigInt(18)
+
+// What the last session of a deployment world gives to the steps of `deploymentStories.ts` alone
+let deploymentSession: {
+  readonly address: StarknetAddress
+  // gives the address what pays for its deployment and its first transactions
+  readonly fund: Effect.Effect<void>
+  // signs the first attempt of the key again, from the same payload and fees, and answers its hash
+  readonly signAgain: (key: string) => Effect.Effect<string>
+} | undefined
+
+export const deployment = () => {
+  if (deploymentSession === undefined) throw new Error("no session of a deployment world is open")
+  return deploymentSession
+}
+
+type DeploymentPayload =
+  | StarknetSubmission.StarknetSubmissionPayload
+  | StarknetSubmission.StarknetDeployAccountSubmissionPayload
+type DeploymentAttempt =
+  | StarknetSubmission.StarknetSubmissionAttempt
+  | StarknetSubmission.StarknetDeployAccountSubmissionAttempt
+
+const deploys = (
+  payload: DeploymentPayload
+): payload is StarknetSubmission.StarknetDeployAccountSubmissionPayload => "classHash" in payload
+
+// The session of a deployment world: an address that holds nothing and has no contract. A key that starts with
+// `deployment` sends the `DEPLOY_ACCOUNT` of the account, through `StarknetSubmission.makeDeployAccount`, and any
+// other key a transfer of the same account, through `StarknetSubmission.make`. One workflow runs both, as the stories
+// have one per session: its submission gives each payload to its adapter. The two adapters answer the same lane, so
+// the sequencer of the session orders the deployment and the transfers as it does for two workflows that share it
+const openDeployment = ({ kind, node }: Pick<Options, "kind" | "node">) =>
+  Effect.fnUntraced(function*(options: World.Options = {}) {
+    refused.length = 0
+    const { address, chain, deployment, network, provided, relayer, signer, to } = yield* account({
+      node,
+      kind,
+      confirmations: options.confirmations ?? 0,
+      deployed: false
+    })
+
+    const others: Array<Sent> = []
+    let executions: Effect.Success<ReturnType<typeof makeExecutions>> | undefined
+    const pending = Effect.sync((): ReadonlyArray<Sent> => [
+      ...others,
+      ...(executions?.executions() ?? []).flatMap(({ key }) =>
+        executions!.attempts(key).flatMap((attempt) =>
+          executions!.isWithheld(attempt) ? [] : [{ hash: attempt.hash, sender: address, nonce: attempt.sequence! }]
+        )
+      )
+    ])
+    const produceBlock = node.produceBlock(pending)
+
+    const amounts = new Map<string, bigint>()
+    const amountOf = (key: string) => {
+      const amount = amounts.get(key) ?? BigInt(amounts.size + 1)
+      amounts.set(key, amount)
+      return amount
+    }
+    // another process signs the deployment of the same account, with other fees
+    const rival = Effect.fnUntraced(function*(fees: StarknetRelayer.StarknetFees) {
+      const signed = yield* relayer.signDeployAccount({ signer, ...deployment, fees })
+      others.push({ hash: signed.hash, sender: address, nonce: BigInt(0) })
+      return yield* relayer.broadcast(signed)
+    }, Effect.orDie)
+
+    const invokes = StarknetSubmission.make({ signer, network })
+    const deployments = StarknetSubmission.makeDeployAccount({ signer, network })
+    const submission: Submission.Submission<
+      DeploymentPayload,
+      StarknetSubmission.StarknetSubmissionPrepared,
+      DeploymentAttempt,
+      StarknetSubmission.StarknetSubmissionAttempt["hash"],
+      StarknetSubmission.StarknetSubmissionFailure,
+      StarknetSubmission.StarknetDeployAccountSubmissionError,
+      StarknetRelayer.StarknetRelayer | StarknetRpc.StarknetRpc
+    > = {
+      schemas: {
+        ...deployments.schemas,
+        payload: Schema.Union([invokes.schemas.payload, deployments.schemas.payload]),
+        attempt: Schema.Union([invokes.schemas.attempt, deployments.schemas.attempt])
+      },
+      prepare: (payload) => deploys(payload) ? deployments.prepare(payload) : invokes.prepare(payload),
+      lane: (payload) => deploys(payload) ? deployments.lane(payload) : invokes.lane(payload),
+      sign: ({ payload, previous, ...rest }) =>
+        deploys(payload)
+          ? deployments.sign({ ...rest, payload, previous: previous as never })
+          : invokes.sign({ ...rest, payload, previous: previous as never }),
+      broadcast: (attempt) =>
+        Effect.tapError(deployments.broadcast(attempt as never), (error) => Effect.sync(() => refused.push(error))),
+      observe: ({ attempts, payload, ...rest }) =>
+        deploys(payload)
+          ? deployments.observe({ ...rest, payload, attempts: attempts as never })
+          : invokes.observe({ ...rest, payload, attempts: attempts as never }),
+      replace: ({ attempts, payload, ...rest }) =>
+        deploys(payload)
+          ? deployments.replace({ ...rest, payload, attempts: attempts as never })
+          : invokes.replace({ ...rest, payload, attempts: attempts as never })
+    }
+    const feeOf = (fees: StarknetRelayer.StarknetFees) => fees.resourceBounds.l2Gas.maxPricePerUnit + fees.tip
+    const { feeCapPercent: _feeCapPercent, ...policy } = options.policy ?? {}
+    const makeExecutions = () =>
+      Executions.make({
+        name: "StarknetDeployments",
+        submission,
+        policy: Effect.runSync(
+          Submission.makePolicy({ rebroadcastAfter: "1 hour", replaceAfter: "1 hour", ...policy })
+        ),
+        pollInterval: "50 millis",
+        retry: Schedule.spaced("50 millis"),
+        isFinal: StarknetSubmission.isFinal,
+        // a payload that fails at `prepare` names a class that deploys at another address than the signer's
+        payloadOf: (key, payload): DeploymentPayload =>
+          payload === "FailsAtPrepare"
+            ? { ...deployment, classHash: "0x1" }
+            : key.startsWith("deployment")
+            ? deployment
+            : { calls: [transfer(to, amountOf(key))] },
+        attemptOf: ({ hash, nonce, signed }) => ({ hash, sequence: nonce, fee: feeOf(signed) }),
+        answerOf,
+        refusals: {
+          retryable: new StarknetRpc.StarknetRpcError({
+            reason: new JsonRpc.Unavailable({}),
+            method: "starknet_addDeployAccountTransaction",
+            endpoint: node.name,
+            cause: "a broadcast the story makes fail"
+          }),
+          final: new StarknetRelayer.StarknetBroadcastError({
+            reason: new StarknetRelayer.ValidationFailure(),
+            cause: "a broadcast the story makes fail for good"
+          })
+        },
+        layer: Layer.succeedContext(provided),
+        direct: Layer.succeedContext(chain),
+        until
+      })
+    const made = yield* makeExecutions()
+    executions = made
+
+    const firstOf = (key: string) => {
+      const [first] = made.attempts(key)
+      if (first === undefined) throw new Error(`no attempt was signed for ${key}`)
+      return made.raw(first)
+    }
+    deploymentSession = {
+      address,
+      fund: Effect.orDie(Effect.provide(node.fund(address, DEPLOYMENT_BALANCE), chain)),
+      signAgain: (key) =>
+        Effect.suspend(() => {
+          const { signed: { resourceBounds, tip } } = firstOf(key)
+          return Effect.orDie(relayer.signDeployAccount({ signer, ...deployment, fees: { resourceBounds, tip } }))
+        }).pipe(Effect.map(({ hash }) => hash))
+    }
+    return {
+      ...made,
+      produceBlock,
+      dropFromPool: (attempt) => node.dropFromPool(attempt.hash),
+      raiseMinimumFee: never("RaiseMinimumFee"),
+      reorganise: node.reorganise,
+      outbid: (key, percent) =>
+        Effect.suspend(() => {
+          const { signed } = firstOf(key)
+          const { l2Gas } = signed.resourceBounds
+          return rival({
+            resourceBounds: {
+              ...signed.resourceBounds,
+              l2Gas: { ...l2Gas, maxPricePerUnit: percentOf(l2Gas.maxPricePerUnit, percent) }
+            },
+            tip: percentOf(signed.tip, percent)
+          })
+        }),
+      passValidity: never("Expiry"),
+      // the attempts of the key are withheld: another `DEPLOY_ACCOUNT` of the account, which offers one FRI more as
+      // its tip, lands
+      useSequence: (key) =>
+        Effect.suspend(() => {
+          const { signed } = firstOf(key)
+          return rival({ resourceBounds: signed.resourceBounds, tip: signed.tip + BigInt(1) }).pipe(
+            Effect.andThen(Effect.repeat(produceBlock, { times: options.confirmations ?? 0 }))
+          )
+        })
+    } satisfies World.Session
+  })
+
+// what a deployment world lacks, whatever its node
+const DEPLOYMENT = {
+  ...STARKNET,
+  FillSequence: "only the DEPLOY_ACCOUNT of an address uses its nonce 0, so the adapter of a deployment has no fill",
+  RaiseMinimumFee: "the session of a deployment leaves the L2 gas price of its node as it is",
+  FailInBlock: "a sequencer never reverts a DEPLOY_ACCOUNT: one that fails is left out of its block"
+} as const
+
+const deploymentDefinitionOf = (
+  options: Pick<Options, "kind" | "node"> & {
+    readonly name: string
+    readonly declaration: ReturnType<typeof World.declare>
+    readonly disabled: string | undefined
+    readonly prepare?: Effect.Effect<void> | undefined
+  }
+): World.Definition => ({
+  name: options.name,
+  ...options.declaration,
+  live: true,
+  disabled: options.disabled,
+  layer: Layer.effect(
+    World.World,
+    Effect.as(
+      options.disabled === undefined ? options.prepare ?? Effect.void : Effect.void,
+      World.World.of({ name: options.name, ...options.declaration, open: openDeployment(options) })
+    )
+  )
+})
+
+export const devnetDeploymentWorld = (kind: Accounts.AccountKind): World.Definition => {
+  const node = devnet(devnetUrl)
+  return deploymentDefinitionOf({
+    name: `starknet-devnet 0.12.0 deploying ${kind.name} accounts`,
+    node,
+    kind,
+    disabled: devnetUrl === "" ? "STARKNET_DEVNET_DEMAND_RPC_URL is not set" : undefined,
+    prepare: declared(node, kind),
+    declaration: World.declare({
+      lane: "Counter",
+      present: [
+        "ManualBlocks",
+        "VisiblePool",
+        "Reorganise",
+        "WithholdBroadcast",
+        "RefuseBroadcast",
+        "RefuseBroadcastForGood",
+        "ForeignTransaction",
+        "FailAtPrepare"
+      ],
+      absent: {
+        ...DEPLOYMENT,
+        ReplaceByFee: `${NO_MEMPOOL}, so a second transaction at its nonce is refused as a used nonce`,
+        DropFromPool: `${NO_MEMPOOL}, and has no method that removes it from that block`
+      }
+    })
+  })
+}
+
+export const madaraDeploymentWorld = (kind: Accounts.AccountKind): World.Definition => {
+  const node = madara(madaraUrl, madaraAdminUrl)
+  return deploymentDefinitionOf({
+    name: `Madara 0.11.0-alpha.9 deploying ${kind.name} accounts`,
+    node,
+    kind,
+    disabled: madaraUrl === "" || madaraAdminUrl === ""
+      ? "MADARA_RPC_URL and MADARA_ADMIN_RPC_URL are not both set"
+      : undefined,
+    prepare: declared(node, kind),
+    declaration: World.declare({
+      lane: "Counter",
+      present: [
+        "ManualBlocks",
+        "VisiblePool",
+        "WithholdBroadcast",
+        "RefuseBroadcast",
+        "RefuseBroadcastForGood",
+        "ForeignTransaction",
+        "FailAtPrepare"
+      ],
+      absent: {
+        ...DEPLOYMENT,
+        ReplaceByFee: "the mempool of Madara refuses every second transaction at a nonce it holds, whatever it pays",
+        DropFromPool: "Madara has no method that removes a transaction from its mempool, and its `mempool_ttl`" +
+          " evicted nothing in 0.11.0-alpha.9",
+        Reorganise: "Madara has no method that removes a block it closed"
+      }
+    })
+  })
+}
+
+// The sequencer model with balances: an address pays for its `DEPLOY_ACCOUNT` with what the story gives it
+export const modelDeploymentWorld: World.Definition = (() => {
+  const model = SequencerModel.start({ balances: true })
+  const declaration = World.declare({
+    lane: "Counter",
+    present: [
+      "ManualBlocks",
+      "VisiblePool",
+      "ReplaceByFee",
+      "DropFromPool",
+      "WithholdBroadcast",
+      "RefuseBroadcast",
+      "RefuseBroadcastForGood",
+      "ForeignTransaction",
+      "FailAtPrepare"
+    ],
+    absent: { ...DEPLOYMENT, Reorganise: "the model keeps every block it closes, as a Starknet sequencer does" }
+  })
+  const name = "a model of the Starknet sequencer (Apollo rules read in its source) deploying accounts"
+  return {
+    name,
+    ...declaration,
+    live: true,
+    disabled: undefined,
+    layer: Layer.effect(
+      World.World,
+      Effect.map(model, (server) =>
+        World.World.of({
+          name,
+          ...declaration,
+          open: openDeployment({
+            kind: undefined,
+            node: {
+              name: "sequencer model",
+              url: server.url,
+              network: SequencerModel.NETWORK,
+              funder: undefined,
+              fund: (address, amount = BALANCE) => server.fund(address, amount),
+              produceBlock: () => server.produceBlock,
+              dropFromPool: server.expire,
+              raiseMinimumFee: never("RaiseMinimumFee"),
+              reorganise: World.lacking("Reorganise")
+            }
+          })
+        }))
+    )
+  }
+})()
 
 // The sequencer model, one per world: see `sequencerModel.ts` for what it reproduces and where each rule comes from
 const modelWorldOf = (refusesNoCall: boolean): World.Definition => {

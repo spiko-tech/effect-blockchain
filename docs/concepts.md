@@ -298,11 +298,17 @@ A `feePayer` is part of the submission and of no lane: it signs and pays a fee b
 one included, and a validator reads no sequence number of it. One fee payer therefore serves the submissions of
 several accounts at once.
 
+On Starknet, `StarknetSubmission.makeDeployAccount` builds the adapter of the `DEPLOY_ACCOUNT` of an account, on the
+lane of that account: the deployment takes the nonce 0, and the `INVOKE`s of the account, sent through
+`StarknetSubmission.make`, take the next ones.
+
 `prepare` fails for a payload that can never be sent:
 
 - On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts. A creation has more
   ways to fail: see [Contract creation on EVM](#contract-creation-on-evm).
-- On Starknet, `prepare` fails when the calls revert in the fee estimation.
+- On Starknet, `prepare` fails when the calls revert in the fee estimation. The `prepare` of a deployment fails when
+  the payload does not deploy at the address of the signer, when the account is already deployed, and when the node
+  cannot estimate the deployment, as for a class that is not declared.
 - On Solana, `prepare` fails when the instructions fail their simulation, or mark as signer an account that is neither
   the signer nor a cosigner.
 - On Stellar, `prepare` fails when a Soroban invocation fails its simulation, or for more than 100 operations. Classic
@@ -328,7 +334,8 @@ statuses of the attempts give it until then:
 - On Stellar, `Expired` and `SequenceTaken` need a node at that ledger or later to which every attempt is unknown, and
   `Expired` also needs the sequence number of the account to be below the one of the attempts.
 
-On Starknet a reverted attempt is `Failed` and has used its nonce. On Stellar a `maxLedger` is an exclusive bound: an
+On Starknet a reverted attempt is `Failed` and has used its nonce. A `DEPLOY_ACCOUNT` is never reverted: when another
+transaction deployed the account, the observation is `SequenceTaken` with that transaction as `usedBy`. On Stellar a `maxLedger` is an exclusive bound: an
 attempt signed with `validity` N, an integer of at least 2, can enter the N - 1 ledgers after the latest one.
 
 After `Expired`, `sign` signs a new attempt that can land only when none of the `previous` ones does:
@@ -353,7 +360,7 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
   [EVM clients](#evm-clients).
 - On Starknet, a replacement keeps the nonce and the other bounds. The minimum is the `fee_escalation_percentage` of
   the sequencer's mempool. A node refuses a replacement it does not take with `InvalidNonce`, as it does a used nonce,
-  so that error never ends a submission.
+  so that error never ends a submission. A `DEPLOY_ACCOUNT` is replaced under the same rule.
 - On Solana, there is no replacement by fee: `replace` signs with a new blockhash once every attempt is `Expired`, and
   fails with `NotReplaceableYet` before.
 - On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
@@ -373,7 +380,8 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 - On EVM, `fill` signs a transfer of 0 to the zero address, which runs no code.
 - On Starknet, `fill` signs an `INVOKE` with an empty call list, which OpenZeppelin and Argent accounts run. A
   Braavos account refuses it at its validation: the broadcast fails with `ValidationFailure`, and the sequence of a
-  submission that ends without a transaction is a `Gap`.
+  submission that ends without a transaction is a `Gap`. A deployment has no `fill`: only the `DEPLOY_ACCOUNT` of an
+  address uses its nonce 0.
 
 #### Contract creation on EVM
 
@@ -707,7 +715,7 @@ Each chain adapter exports the `isFinal` of its errors for the `isFinal` option,
 | chain    | `isFinal`                    | final errors                                                                         |
 | -------- | ---------------------------- | ------------------------------------------------------------------------------------ |
 | EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`, whatever its reason. `broadcast`: `InvalidTransaction` |
-| Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`                |
+| Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`, `CLASS_HASH_NOT_FOUND` (code 28). Any step: `StarknetDeployAccountError` |
 | Solana   | `SolanaSubmission.isFinal`   | `prepare`: `SolanaSimulationError`, `SolanaSignerError`. `sign`: `SolanaAttemptNotExpired` of a finalized attempt |
 | Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation`, or with `txFailed` and the code of an operation the envelope alone decides |
 
