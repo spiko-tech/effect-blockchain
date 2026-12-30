@@ -31,10 +31,14 @@ export const make = Effect.fnUntraced(function*() {
   const session = yield* world.open()
   const { atTheEnd, need, step } = yield* Core.make(world)
 
-  // `WORKFLOW_RUNNER_LOGS`: what the storage holds of each key when the story fails, before its database is dropped
+  // When the story fails, before its database is dropped: the members of the cluster, their shard locks and the
+  // messages no runner processed. `WORKFLOW_RUNNER_LOGS` adds what the storage holds of each key, the output of the
+  // runners and the trace
   yield* Effect.addFinalizer((exit) =>
     Effect.gen(function*() {
-      if (Exit.isSuccess(exit) || process.env.WORKFLOW_RUNNER_LOGS === undefined) return
+      if (Exit.isSuccess(exit)) return
+      console.log(yield* session.diagnostics)
+      if (process.env.WORKFLOW_RUNNER_LOGS === undefined) return
       for (const key of session.keys()) {
         const rows = (recorded: ReadonlyArray<World.Recorded>) =>
           recorded.map((each) => `${each.tag} ${each.idempotencyKey} ${each.hash ?? ""} by ${each.runner}`)
@@ -51,7 +55,6 @@ export const make = Effect.fnUntraced(function*() {
         )
       }
       for (const runner of session.runners()) console.log(`--- runner ${runner}\n${session.output(runner)}`)
-      console.log(yield* session.diagnostics)
     }).pipe(Effect.ignoreCause)
   )
 

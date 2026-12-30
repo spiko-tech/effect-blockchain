@@ -571,7 +571,7 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
             WHERE processed = FALSE ORDER BY rowid
           `
         ),
-        table("trace", traces())
+        ...(process.env.WORKFLOW_RUNNER_LOGS === undefined ? [] : [table("trace", traces())])
       ].join("\n")
     }).pipe(Effect.catchCause((cause) => Effect.succeed(`no diagnostics: ${String(cause)}`))),
     submit: (key, from) =>
