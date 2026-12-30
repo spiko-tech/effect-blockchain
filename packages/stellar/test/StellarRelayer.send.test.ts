@@ -76,6 +76,9 @@ const resultXdr = (code: number, feeCharged = BigInt(100)) => {
 const TX_BAD_SEQ = -5
 const TX_INSUFFICIENT_BALANCE = -7
 const TX_INSUFFICIENT_FEE = -9
+const TX_BAD_AUTH = -6
+const TX_NO_ACCOUNT = -8
+const TX_FEE_BUMP_INNER_FAILED = -13
 
 interface Node {
   // the account's sequence number, `undefined` for an account that does not exist
@@ -415,6 +418,50 @@ describe("StellarRelayer broadcast", () => {
         _tag: "Refused",
         code: "txFailed",
         operations: ["opBadAuth"]
+      })
+    }))
+
+  it.effect("tells the refusal of a fee bump from the refusal of the transaction it wraps", () =>
+    Effect.gen(function*() {
+      const reasonOf = (errorResultXdr: string) =>
+        Effect.map(
+          broadcast({ sent: { status: "ERROR", errorResultXdr } }),
+          ({ result }) =>
+            result._tag === "Failure" && result.failure._tag === "StellarBroadcastError"
+              ? { ...result.failure.reason }
+              : undefined
+        )
+      // `txFEE_BUMP_INNER_FAILED`: the hash of the wrapped transaction, then its own result, with its fee, its code
+      // and an empty extension
+      const innerResultXdr = (code: number) => {
+        const bytes = Buffer.alloc(64)
+        bytes.writeBigInt64BE(BigInt(200), 0)
+        bytes.writeInt32BE(TX_FEE_BUMP_INNER_FAILED, 8)
+        bytes.writeBigInt64BE(BigInt(0), 44)
+        bytes.writeInt32BE(code, 52)
+        return bytes.toString("base64")
+      }
+      // answered by stellar-core v30.0.0 for a fee source that does not exist, and for one without the balance
+      expect(yield* reasonOf(resultXdr(TX_NO_ACCOUNT, BigInt(200)))).toStrictEqual({
+        _tag: "Refused",
+        code: "txNoAccount",
+        operations: []
+      })
+      expect(yield* reasonOf(resultXdr(TX_INSUFFICIENT_BALANCE, BigInt(200)))).toStrictEqual({
+        _tag: "InsufficientFunds"
+      })
+      // and for a wrapped transaction whose source account does not exist
+      expect(yield* reasonOf(innerResultXdr(TX_NO_ACCOUNT))).toStrictEqual({
+        _tag: "Refused",
+        code: "txNoAccount",
+        operations: [],
+        inner: true
+      })
+      expect(yield* reasonOf(innerResultXdr(TX_BAD_AUTH))).toStrictEqual({
+        _tag: "Refused",
+        code: "txBadAuth",
+        operations: [],
+        inner: true
       })
     }))
 

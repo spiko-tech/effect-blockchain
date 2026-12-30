@@ -412,19 +412,28 @@ const operationCode = (operation: xdr.OperationResult): StellarOperationResultCo
   return isOperationResultCode(code) ? code : undefined
 }
 
-const failureOf = (resultXdr: string): StellarTransactionFailure | undefined => {
+// `inner` is whether the result is the one of the transaction a fee bump wraps (`txFeeBumpInnerFailed`)
+const resultOf = (
+  resultXdr: string
+): { readonly failure: StellarTransactionFailure; readonly inner: boolean } | undefined => {
   try {
     const outer = xdr.TransactionResult.fromXdr(resultXdr, "base64").result
+    const inner = outer.type === "txFeeBumpInnerFailed"
     const result = outer.type === "txFeeBumpInnerFailed" ? outer.innerResultPair.result.result : outer
     const code: string = result.type
     return {
-      code: isTransactionResultCode(code) ? code : undefined,
-      operations: result.type === "txFailed" ? result.results.map(operationCode) : []
+      failure: {
+        code: isTransactionResultCode(code) ? code : undefined,
+        operations: result.type === "txFailed" ? result.results.map(operationCode) : []
+      },
+      inner
     }
   } catch {
     return undefined
   }
 }
+
+const failureOf = (resultXdr: string): StellarTransactionFailure | undefined => resultOf(resultXdr)?.failure
 
 // `setInsufficientFeeErrorWithFeeCharged` is given `INT64_MAX` when the fee it computes overflows:
 // https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L250-L256
@@ -883,7 +892,8 @@ export const layer = (options: {
         function*({ signed }: { readonly signed: StellarXdr.StellarTransactionEnvelopeXdr }) {
           const sent = yield* rpc.sendTransaction({ transaction: signed })
           if (sent.status === "PENDING" || sent.status === "DUPLICATE") return sent.hash
-          const failure = failureOf(sent.errorResultXdr ?? "")
+          const result = resultOf(sent.errorResultXdr ?? "")
+          const failure = result?.failure
           const feeCharged = failure?.code === "txInsufficientFee"
             ? feeChargedOf(sent.errorResultXdr ?? "")
             : undefined
@@ -896,7 +906,8 @@ export const layer = (options: {
             : new Refused({
               code: failure?.code,
               operations: failure?.operations ?? [],
-              ...(feeCharged === undefined ? {} : { feeCharged })
+              ...(feeCharged === undefined ? {} : { feeCharged }),
+              ...(result?.inner === true ? { inner: true } : {})
             })
           // a node that has this transaction in a ledger refuses its second copy: stellar-core answers
           // `TRY_AGAIN_LATER` for about 10 ledgers after applying it, then that its sequence number is used
@@ -1076,7 +1087,10 @@ const isOperationResultCode = Schema.is(StellarOperationResultCode)
 export class TryAgainLater extends Schema.TaggedError<TryAgainLater>()("TryAgainLater", {}) {}
 
 /**
- * The account paying the fee cannot: its balance, less its reserve, is below the fee (`txInsufficientBalance`).
+ * The account paying the fee cannot: its balance, less its reserve, is below the fee (`txInsufficientBalance`). For a
+ * fee bump it is the fee source, as the transaction it wraps pays no fee. A validator also answers it when that
+ * balance is below the fees of the transactions of the account it already queues, added to this one
+ * ([`canAdd`](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L475-L496)).
  *
  * @since 0.3.0
  * @category reasons
@@ -1106,13 +1120,21 @@ export class InvalidNonce extends Schema.TaggedError<InvalidNonce>()("InvalidNon
  * and the fee that evicts another transaction from a full queue
  * ([`canAddTx`](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TxQueueLimiter.cpp#L163-L170)).
  *
+ * `inner` is `true` when the envelope is a fee bump and the node refused the transaction it wraps
+ * (`txFeeBumpInnerFailed`): `code` and `operations` are then those of that transaction. Without it, `code` is the one
+ * of the envelope itself, which for a fee bump is about its fee source: `txNoAccount` is then the fee source that does
+ * not exist, and with `inner` the source account of the transaction
+ * ([`FeeBumpTransactionFrame::checkValidImpl`](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/FeeBumpTransactionFrame.cpp#L287-L350)).
+ *
  * @since 0.2.0
  * @category reasons
  */
 export class Refused extends Schema.TaggedError<Refused>()("Refused", {
   code: Schema.UndefinedOr(StellarTransactionResultCode),
   operations: Schema.Array(Schema.UndefinedOr(StellarOperationResultCode)),
-  feeCharged: Schema.optional(Schema.BigInt)
+  feeCharged: Schema.optional(Schema.BigInt),
+  /** @since 0.17.0 */
+  inner: Schema.optional(Schema.Boolean)
 }) {}
 
 /**

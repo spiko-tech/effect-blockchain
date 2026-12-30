@@ -294,6 +294,9 @@ A `Policy` holds what is the same on every chain. `Submission.makePolicy` checks
 
 On Starknet the pre-confirmed block does not count the transactions waiting in the mempool. On Stellar the account
 of the lane is the one whose sequence number the transactions use: the `channel` when given, the `signer` otherwise.
+A `feePayer` is part of the submission and of no lane: it signs and pays a fee bump around every attempt, the first
+one included, and a validator reads no sequence number of it. One fee payer therefore serves the submissions of
+several accounts at once.
 
 `prepare` fails for a payload that can never be sent:
 
@@ -353,8 +356,10 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 - On Solana, there is no replacement by fee: `replace` signs with a new blockhash once every attempt is `Expired`, and
   fails with `NotReplaceableYet` before.
 - On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
-  sequence number. The minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource
-  fee. `replace` multiplies the last attempt that no node refused, and offers the `feeCharged` of a
+  sequence number. The `feePayer` of the submission signs and pays it, and its `signer` without one. With a
+  `feePayer` the first attempt is a fee bump as well, around a transaction that offers no inclusion fee: `hash` is
+  then the hash of the fee bump and `inner` the one of the transaction, and `feeCap` bounds every attempt. The
+  minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource fee. `replace` multiplies the last attempt that no node refused, and offers the `feeCharged` of a
   `txInsufficientFee` refusal when it is higher: the fee that replaces what the validator queues. The answers of the
   node are kept in memory by the `StellarSubmission` value, so a process that did not send the broadcasts multiplies
   the last attempt. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next
@@ -655,6 +660,12 @@ that reads the ledger, the protocol version or the Soroban settings of the netwo
 `opNoAccount`, `opNotSupported`, `setOptionsUnknownFlag` or `invokeHostFunctionMalformed`: a later ledger or an
 upgrade lets a validator take the same envelope. `StellarSubmission.isFinal` lists each code with the lines of
 [stellar-core v30.0.0](https://github.com/stellar/stellar-core/tree/v30.0.0/src/transactions) that give it.
+
+A validator refuses a fee bump for its fee source with a code of the envelope: `txInsufficientBalance`, read as
+`InsufficientFunds`, `txNoAccount` or `txBadAuth`. None is final, as a ledger funds the fee source, creates it or
+changes its signers, and the workflow sends the attempt again every `rebroadcastAfter`. The refusal of the
+transaction a fee bump wraps comes as `txFeeBumpInnerFailed`: `Refused` then carries the code of that transaction
+with `inner: true`, and is final as that code is.
 
 `TransactionHooks` receives one event per step, each as an activity delivered at least once with a stable
 `idempotencyKey`. A hook that fails or dies is delivered again on the `hookRetry` schedule and the step it guards waits: the
