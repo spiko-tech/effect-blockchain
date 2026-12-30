@@ -5,7 +5,7 @@
  */
 import * as Schema from "effect/Schema"
 import * as SchemaTransformation from "effect/SchemaTransformation"
-import { getAddress, isAddress } from "viem"
+import { getAddress, getContractAddress, isAddress } from "viem"
 
 const evmAddressRegex = /^0x[a-f0-9]{40}$/
 
@@ -51,3 +51,26 @@ export const NULL_ADDRESS: EvmAddress = EvmAddress.make("0x000000000000000000000
  * @category conversions
  */
 export const toEip55 = (address: EvmAddress): string => getAddress(address)
+
+/**
+ * Computes the address of the contract a creation transaction of `sender` deploys at `nonce`: the last 20 bytes of
+ * `keccak256(rlp([sender, nonce]))` ([Yellow Paper](https://ethereum.github.io/yellowpaper/paper.pdf), equation 88).
+ * The address depends on nothing else, so every transaction of the sender at that nonce deploys to it. A chain
+ * that derives the address another way, as ZKsync Era does, is out of scope.
+ *
+ * @example
+ * ```ts
+ * import { createdAddress, EvmAddress } from "@effect-blockchain/evm/EvmAddress"
+ *
+ * // the first contract Anvil's first account deploys: 0x5fbdb2315678afecb367f032d93f642f64180aa3
+ * const address = createdAddress({
+ *   sender: EvmAddress.make("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"),
+ *   nonce: BigInt(0)
+ * })
+ * ```
+ *
+ * @since 0.16.0
+ * @category conversions
+ */
+export const createdAddress = (options: { readonly sender: EvmAddress; readonly nonce: bigint }): EvmAddress =>
+  EvmAddress.make(getContractAddress({ from: options.sender, nonce: options.nonce }).toLowerCase())

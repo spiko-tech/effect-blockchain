@@ -5,6 +5,7 @@
  *
  * Fees come from `eth_feeHistory` and cover execution only: a rollup charges its L1 data fee on top. `estimateFees`
  * returns the `gas` and `fees` that `sign` takes, and `sign` given `nonce`, `gas` and `fees` sends no request.
+ * A transaction without `to` creates a contract from the init code in `data`.
  *
  * To replace a pending transaction, call `sign` with its `nonce` and `gas`, and with `maxFeePerGas` and
  * `maxPriorityFeePerGas` each 10% above its own, rounded up, and at least 1 wei above. That is always enough for
@@ -79,6 +80,7 @@ import type { EvmHexData } from "./EvmHexData.ts"
 import * as EvmRpc from "./EvmRpc.ts"
 import type { EvmSigner, EvmSignerError } from "./EvmSigner.ts"
 import { EvmTransactionHash } from "./EvmTransactionHash.ts"
+import { isCreationWithoutInitCode, MISSING_INIT_CODE } from "./internal/creation.ts"
 
 /**
  * Where a transaction stands, by `_tag`: see the module's table. `block` is the block holding it. `reason` is always
@@ -156,14 +158,33 @@ export class SimulationFailed extends Schema.TaggedError<SimulationFailed>()("Si
 }) {}
 
 /**
- * A transaction could not be prepared for signing, for a `reason` matched with `Effect.catchReason`: `cause` is the
- * {@link EvmRpc.EvmRpcError} of the refused `eth_estimateGas`.
+ * The transaction has neither `to` nor `data`. A node takes it as the creation of an account without code, which
+ * keeps its `value`: the library reads it as a call whose `to` is missing. No request was sent.
+ *
+ * @since 0.16.0
+ * @category reasons
+ */
+export class MissingInitCode extends Schema.TaggedError<MissingInitCode>()("MissingInitCode", {}) {}
+
+/**
+ * The simulation of the creation succeeded and left no code: its init code returns nothing. Such a transaction
+ * lands with status 1, a `contractAddress` in its receipt and no contract.
+ *
+ * @since 0.16.0
+ * @category reasons
+ */
+export class NoCodeDeployed extends Schema.TaggedError<NoCodeDeployed>()("NoCodeDeployed", {}) {}
+
+/**
+ * A transaction could not be prepared for signing, for a `reason` matched with `Effect.catchReason`. `cause` is the
+ * {@link EvmRpc.EvmRpcError} of the refused `eth_estimateGas` for `SimulationFailed`, and a sentence for the two
+ * reasons the library gives by itself.
  *
  * @since 0.4.0
  * @category errors
  */
 export class EvmSimulationError extends Schema.TaggedError<EvmSimulationError>()("EvmSimulationError", {
-  reason: Schema.Union([SimulationFailed]),
+  reason: Schema.Union([SimulationFailed, MissingInitCode, NoCodeDeployed]),
   cause: Schema.Defect()
 }) {}
 
@@ -232,7 +253,7 @@ export class FeeTooHigh extends Schema.TaggedError<FeeTooHigh>()("FeeTooHigh", {
 /**
  * The signed bytes break a rule of the chain, so no node takes them: a `gas` limit under the intrinsic gas or above
  * the limit of a transaction or of a block, a priority fee above `maxFeePerGas`, a transaction type the chain does
- * not have, or bytes that do not decode.
+ * not have, init code above the size the chain allows, or bytes that do not decode.
  *
  * @since 0.15.0
  * @category reasons
@@ -280,14 +301,16 @@ export class EvmBroadcastError extends Schema.TaggedError<EvmBroadcastError>()("
  */
 export class EvmRelayer extends Context.Service<EvmRelayer, {
   /**
-   * Signs an EIP-1559 call of `to` from `signer.address` without sending it. A missing `nonce` is the sender's pending
-   * transaction count, a missing `gas` is `eth_estimateGas` times the layer's `gasMultiplier` (a call the node
-   * refuses to estimate, as one that reverts, fails with an {@link EvmSimulationError}), and missing `fees` come from
-   * the layer's fee strategy. Given the three, it sends no request.
+   * Signs an EIP-1559 call of `to` from `signer.address` without sending it. Without `to` it signs the creation of a
+   * contract from the init code in `data`, which deploys to `createdAddress({ sender, nonce })`. A missing `nonce`
+   * is the sender's pending transaction count, a missing `gas` is `eth_estimateGas` times the layer's `gasMultiplier`
+   * (a call the node refuses to estimate, as one that reverts, fails with an {@link EvmSimulationError}), and missing
+   * `fees` come from the layer's fee strategy. Given the three, it sends no request. Without `to` and without `data`
+   * it fails with an `EvmSimulationError` of reason `MissingInitCode`, before any request.
    */
   readonly sign: (options: {
     readonly signer: EvmSigner
-    readonly to: EvmAddress
+    readonly to?: EvmAddress | undefined
     readonly data?: EvmHexData | undefined
     readonly value?: bigint | undefined
     readonly nonce?: bigint | undefined
@@ -297,13 +320,16 @@ export class EvmRelayer extends Context.Service<EvmRelayer, {
   /**
    * The `gas` and `fees` `sign` would use for the same call from `signer.address` or `address`: `eth_estimateGas`
    * times the layer's `gasMultiplier`, and the layer's fee strategy. Pass them to `sign` to skip its own estimates. A
-   * call the node refuses to estimate, as one that reverts, fails with an {@link EvmSimulationError}.
+   * call the node refuses to estimate, as one that reverts, fails with an {@link EvmSimulationError}. So does a
+   * creation, which has no `to`, whose init code reverts, is larger than the chain allows
+   * ([EIP-3860](https://eips.ethereum.org/EIPS/eip-3860)) or returns more code than the chain allows
+   * ([EIP-170](https://eips.ethereum.org/EIPS/eip-170)), and a call without `to` and without `data`.
    *
    * @since 0.14.0
    */
   readonly estimateFees: (
     options: ({ readonly signer: EvmSigner } | { readonly address: EvmAddress }) & {
-      readonly to: EvmAddress
+      readonly to?: EvmAddress | undefined
       readonly data?: EvmHexData | undefined
       readonly value?: bigint | undefined
     }
@@ -424,7 +450,8 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
   [/pool is full|limit of transaction for a user was reached/i, () => new PoolFull()],
   [/exceeds the configured cap|fee cap exceeded/i, () => new FeeTooHigh()],
   // A wrong chain ID is left out: it tells that the endpoint serves another chain, where the bytes may be valid.
-  // `gas limit ... is insufficient` and `Invalid EIP-1559 transaction` are octez-evm-node's
+  // `gas limit ... is insufficient`, `Invalid EIP-1559 transaction` and `initcode exceeded the allowed size` are
+  // octez-evm-node's. `max initcode size exceeded` is EIP-3860 on go-ethereum, reth, Nitro and Anvil
   [
     new RegExp(
       [
@@ -434,6 +461,8 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
         "gas limit cap exceeded",
         "gas limit reached",
         "gas limit \\(\\d+\\) is insufficient",
+        "max initcode size exceeded",
+        "initcode exceeded the allowed size",
         "max priority fee per gas (higher than|exceeds) max fee per gas",
         "InvalidMaxPriorityFeePerGas",
         "transaction type not supported",
@@ -450,9 +479,13 @@ const refusals: ReadonlyArray<readonly [RegExp, () => EvmBroadcastReason]> = [
 ]
 
 // octez-evm-node 0.69 refuses an estimate with the code -32005, which `EvmRpc` reads as `Unavailable`: `execution
-// reverted` for a call that reverts, and `Invalid run transaction: transaction validation error: lack of funds` for
-// one the sender cannot pay. The message proves that the node ran the call
-const executionRefused = /execution reverted|transaction validation error/i
+// reverted` for a call that reverts, `Invalid run transaction: transaction validation error: lack of funds` for one
+// the sender cannot pay, the same with `create initcode size limit` for init code above 49152 bytes, and `The
+// transaction failed: Halt { reason: CreateContractSizeLimit, ... }` for one that halts, as a creation that returns
+// more than 24576 bytes of code. The message proves that the node ran the call
+const executionRefused = /execution reverted|transaction validation error|transaction failed: Halt/i
+
+const missingInitCode = new EvmSimulationError({ reason: new MissingInitCode(), cause: MISSING_INIT_CODE })
 
 const messagesOf = (error: unknown) => JsonRpc.errorsOf(error).map(({ message }) => message).join("\n")
 
@@ -508,6 +541,7 @@ export const layer = (options: {
       const recordBroadcast = Confirmations.recordOutcome(Confirmations.broadcastsMetric, rpc.network.name)
       const sign = Effect.fn("EvmRelayer.sign")(
         function*({ signer, to, data, value, ...given }: Parameters<EvmRelayer["Service"]["sign"]>[0]) {
+          if (isCreationWithoutInitCode({ to, data })) return yield* missingInitCode
           const { fees, gas, nonce } = yield* Effect.all({
             nonce: given.nonce === undefined ? fetchNonce({ address: signer.address }) : Effect.succeed(given.nonce),
             gas: given.gas === undefined
@@ -521,6 +555,7 @@ export const layer = (options: {
       )
       const estimateFees = Effect.fn("EvmRelayer.estimateFees")(
         function*({ to, data, value, ...sender }: Parameters<EvmRelayer["Service"]["estimateFees"]>[0]) {
+          if (isCreationWithoutInitCode({ to, data })) return yield* missingInitCode
           const from = "signer" in sender ? sender.signer.address : sender.address
           return yield* Effect.all({
             gas: estimateGas({ from, to, value, data }),
