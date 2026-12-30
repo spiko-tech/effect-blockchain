@@ -1,7 +1,7 @@
 /**
  * The `Submission` of Stellar over {@link StellarRelayer.StellarRelayer}: the operations of one transaction, signed by
- * one account at a sequence number of its `Lease` lane, replaced by fee bumps and signed again after an expiry. The
- * steps and the observations are in
+ * one account at a sequence number of its `Lease` lane, replaced by fee bumps and signed again after an expiry. Its
+ * fees are paid by that account, or by a `feePayer` from the first attempt on. The steps and the observations are in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission).
  *
  * @example
@@ -52,7 +52,7 @@
  */
 import * as Options from "@effect-blockchain/core/Options"
 import * as Submission from "@effect-blockchain/core/Submission"
-import { xdr } from "@stellar/stellar-sdk"
+import { TransactionBuilder, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
 import * as BigInt_ from "effect/BigInt"
 import * as Effect from "effect/Effect"
@@ -111,9 +111,11 @@ export type StellarSubmissionPrepared = typeof StellarSubmissionPrepared.Type
 
 /**
  * One signed attempt: a `StellarSignedTransaction` with the `fee` it offers and, for a fee bump, the hash `inner` of
- * the transaction it wraps, which is an earlier attempt. `fee` is the most the attempt can pay in total, in stroops:
- * the fee of its envelope, which covers the inclusion fee of every operation and the Soroban resource fee. Every
- * attempt of a submission has the same `sequence`, and a fee bump has the `maxLedger` of the transaction it wraps.
+ * the transaction it wraps. That transaction is an earlier attempt, or the one `sign` wrapped for a `feePayer`, which
+ * is no attempt. `hash` is the hash of the envelope `signed`: of the fee bump when the attempt is one. `fee` is the
+ * most the attempt can pay in total, in stroops: the fee of its envelope, which covers the inclusion fee of every
+ * operation and the Soroban resource fee. Every attempt of a submission has the same `sequence`, and a fee bump has
+ * the `maxLedger` of the transaction it wraps.
  *
  * @since 0.15.0
  * @category schemas
@@ -214,10 +216,27 @@ export interface StellarSubmission extends
 export interface StellarSubmissionOptions {
   /** The network of the provided `StellarRpc`, which names the lane. */
   readonly network: StellarNetwork.StellarNetworkInput
-  /** Signs every transaction and pays the fee of every fee bump. Without `channel`, its sequence number is used. */
+  /**
+   * Signs every transaction. Without `feePayer`, it also signs and pays every fee bump. Without `channel`, its
+   * sequence number is used and, without `feePayer`, it pays the fee of the transactions.
+   */
   readonly signer: StellarSigner
-  /** The channel account of `StellarRelayer.sign`: the transactions use its sequence number and it pays their fee. */
+  /**
+   * The channel account of `StellarRelayer.sign`: the transactions use its sequence number and, without `feePayer`,
+   * it pays their fee.
+   */
   readonly channel?: StellarSigner | undefined
+  /**
+   * The account that pays every fee, the fee source of
+   * [CAP-0015](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0015.md): `sign` wraps each
+   * transaction in a fee bump this account signs and pays, and `replace` signs its fee bumps with it. `signer` and
+   * `channel` then pay nothing and need no balance above their reserve. No sequence number of the fee payer is used,
+   * so one fee payer serves several submissions at once: see **Fee payer** in {@link make}. By default `sign` signs no
+   * fee bump, and `signer` pays the ones of `replace`.
+   *
+   * @since 0.17.0
+   */
+  readonly feePayer?: StellarSigner | undefined
   /** The cosigners of `StellarRelayer.sign`. */
   readonly cosigners?: ReadonlyArray<StellarSigner> | undefined
   /**
@@ -273,7 +292,6 @@ const envelopeOf = (signed: StellarXdr.StellarTransactionEnvelopeXdr) =>
         resourceFee: transaction.ext.type === "sorobanData" ? transaction.ext.sorobanData.resourceFee : BigInt(0),
         operations: bumped ? count + BigInt(1) : count,
         bumped,
-        innerFee: BigInt(transaction.fee),
         // `@stellar/stellar-sdk` writes valid XDR
         inner: bumped
           ? StellarXdr.StellarTransactionEnvelopeXdr.make(
@@ -376,7 +394,33 @@ const FINAL_OPERATION_CODES: ReadonlySet<StellarRelayer.StellarOperationResultCo
  * A code that is not final leaves the attempt observed, as a transaction code does: an upgrade of the protocol or of
  * the Soroban settings, or a ledger that creates the account, lets a validator take the same envelope before its
  * `maxLedger`. The inner transaction of a fee bump is read the same way: `txFeeBumpInnerFailed` is read as the
- * result of the transaction it wraps.
+ * result of the transaction it wraps, and the `Refused` reason then has `inner: true`.
+ *
+ * **Codes of a refused fee bump**
+ *
+ * A validator checks the envelope of a fee bump before the transaction it wraps
+ * (`FeeBumpTransactionFrame::checkValidImpl`,
+ * [FeeBumpTransactionFrame.cpp#L287-L350](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/FeeBumpTransactionFrame.cpp#L287-L350)),
+ * and its queue then checks the balance of the fee source
+ * ([TransactionQueue.cpp#L475-L496](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L475-L496)).
+ * These codes are about the fee source, the `feePayer` of {@link make} or the `signer` of a replacement, and come
+ * without `inner`. The lines are those of `FeeBumpTransactionFrame.cpp` in stellar-core v30.0.0.
+ *
+ * | code of the fee bump | final | read by the check |
+ * |---|---|---|
+ * | `InsufficientFunds` (`txInsufficientBalance`) | no | the balance of the fee source above its reserve, against the fee of the fee bump (`#L490-L503`) and against the fees of every transaction it pays in the queue of the validator: a payment to the fee source, or a ledger that takes those transactions, lets the same envelope in |
+ * | `txNoAccount` | no | the existence of the fee source (`#L455-L461`): a ledger that creates it lets the same envelope in |
+ * | `txBadAuth`, `txBadAuthExtra` | no | the signers and the thresholds of the fee source (`#L477-L488`, `#L338-L342`), which a ledger changes |
+ * | `txInsufficientFee` | no | the base fee of the last closed ledger (`#L401-L408`), the fee of the wrapped transaction (`#L409-L437`) and, in the queue, the transaction a validator holds (`canReplaceByFee`): `replace` offers the `feeCharged` |
+ * | `txNotSupported`, `txFrozenKeyAccessed` | no | the protocol version (`#L395-L400`) and the frozen keys of the network (`#L321-L336`) |
+ * | `txMalformed` | yes | the envelope alone: a fee that is negative (`#L296-L300`) |
+ * | `txFeeBumpInnerFailed` | as the wrapped transaction | its code and its operation codes, read with `inner: true` |
+ *
+ * The transaction a fee bump wraps is checked without its fee
+ * ([TransactionFrame.cpp#L1460-L1471](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp#L1460-L1471),
+ * [#L1692-L1708](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp#L1692-L1708)),
+ * so it never gives `txInsufficientBalance`, and its `txNoAccount` is the account whose sequence number is used.
+ * Neither is final.
  *
  * @since 0.15.0
  * @category errors
@@ -400,8 +444,8 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
 
 /**
  * Builds the {@link StellarSubmission} of the account `signer`, over the provided `StellarRelayer` and `StellarRpc`.
- * One value serves one signing account. A `network` that is not the one of the provided `StellarRpc`, or a `validity`
- * below 2, is a defect of `prepare`.
+ * One value serves one signing account, with its `channel`, its `cosigners` and its `feePayer`. A `network` that is
+ * not the one of the provided `StellarRpc`, or a `validity` below 2, is a defect of `prepare`.
  *
  * **Steps**
  *
@@ -417,7 +461,7 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
  *   the same operations again at the same sequence number with a later `maxLedger`, and signs the authorization
  *   entries of `prepared` again, as their signature covers `maxLedger`. A `maxLedger` that is not above the one of
  *   every `previous` attempt comes from a node behind the network: `sign` then fails with a `StellarSignerError`,
- *   which is retried.
+ *   which is retried. With `feePayer`, it then wraps the transaction in a fee bump: see **Fee payer**.
  * - `broadcast` is `StellarRelayer.broadcast`. A node that refuses a transaction for one of its operations answers
  *   at once, with the code {@link isFinal} reads.
  *
@@ -442,11 +486,59 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
  * attempts are read again after the account, each with the lower of its `maxLedger` and `block - 1`: an answer from a
  * node behind `block` then leaves the observation `NotFound`.
  *
+ * **Fee payer**
+ *
+ * With `feePayer`, every attempt is a fee bump of
+ * [CAP-0015](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0015.md) whose fee source is that
+ * account. `sign` signs the transaction with `signer`, `channel` and `cosigners` as without it, then wraps it with
+ * `StellarRelayer.feeBump`.
+ *
+ * - Hashes: the `hash` of an attempt is the hash of its fee bump envelope. It is the one stored before `broadcast`,
+ *   the one `observe` reads, and the one the hooks and the outcome carry. `inner` is the hash of the transaction the
+ *   fee bump wraps, which is no attempt. A node stores one transaction, which it finds under both hashes, and whose
+ *   result is `txFeeBumpInnerSuccess` or `txFeeBumpInnerFailed` with the hash and the result of `inner`: the `reason`
+ *   of a `Failed` observation is the one of `inner`.
+ * - Fees: the transaction offers no inclusion fee, 0 stroops for classic operations and the resource fee alone for a
+ *   Soroban invocation, which a validator accepts inside a fee bump only
+ *   ([TransactionFrame.cpp#L1460-L1471](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp#L1460-L1471)).
+ *   No envelope can therefore make `signer` or `channel` pay: sent alone, the transaction is refused with
+ *   `txInsufficientFee`. The fee bump offers the `fee` of `prepared` for each operation and for itself, and the
+ *   resource fee: `fee * (operations + 1) + resourceFee` stroops, which is the `fee` of the attempt.
+ * - Lane: the lane and the sequence number stay those of `channel` or `signer`. A validator charges the fee source
+ *   and reads no sequence number of it (`FeeBumpTransactionFrame::processFeeSeqNum`,
+ *   [FeeBumpTransactionFrame.cpp#L720-L752](https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/FeeBumpTransactionFrame.cpp#L720-L752)).
+ * - Sharing: one fee payer serves any number of submissions, of other accounts, at once. A validator queues one
+ *   transaction per source account, whatever its fee source
+ *   ([TransactionQueue.cpp#L335-L415](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L335-L415)).
+ *   It adds up the fees of the queued transactions a fee source pays, and refuses the next one with
+ *   `txInsufficientBalance` when the balance of the fee source above its reserve is below their sum
+ *   ([TransactionQueue.cpp#L475-L496](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L475-L496)):
+ *   keep in it the fees of the attempts in flight, each counted at its `fee`. That refusal is not final for
+ *   {@link isFinal}: the workflow sends the attempt again every `rebroadcastAfter`, and a node takes it once the fee
+ *   payer is funded.
+ * - Replacements: `replace` signs another fee bump of the same transaction, with `feePayer`, as it does for a fee
+ *   bump without one. The rule of 10 times applies from the first replacement, and a validator asks the fee payer for
+ *   the difference between the two fee bumps only
+ *   ([TransactionQueue.cpp#L410-L413](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L410-L413)).
+ * - Another envelope: anyone who holds the transaction can wrap it in a fee bump of their own. `observe` therefore
+ *   reads `inner` before it answers `SequenceTaken`. A transaction found under `inner` in an envelope that is no
+ *   attempt is answered as the last attempt that wraps it: the operations ran once, and the only hash of the
+ *   observation a node finds the transaction under is its `inner`.
+ *
+ * A payment of 1 operation prepared at 100 stroops is first sent in a fee bump of 200 stroops, 100 for each of 2
+ * operations. Its replacement offers 2 000 stroops and the next one 20 000: what the replacements of the same
+ * payment offer without `feePayer`, whose first attempt offers 100. A ledger charges its base fee for each operation,
+ * so the fee bump that lands pays 200 stroops while the ledgers are not full.
+ *
+ * An execution keeps the fee payer it was started with only through the options of the process that runs it: the
+ * attempts stored do not name it. A process made with another `feePayer`, or with none, signs the next attempts of a
+ * stored execution with its own, around the same transaction.
+ *
  * **Replacements**
  *
  * | the last attempt | `replace` |
  * |---|---|
- * | can enter the next ledger | wraps its transaction in a fee bump signed and paid by `signer`, with `StellarRelayer.feeBump` and `replaces` |
+ * | can enter the next ledger | wraps its transaction in a fee bump signed and paid by `feePayer`, or by `signer` without one, with `StellarRelayer.feeBump` and `replaces` |
  * | the latest ledger is at or above its `maxLedger`, or the sequence number of the account is used | fails with `NotReplaceableYet`: `observe` then answers `Expired`, `SequenceTaken` or the attempt that landed |
  * | the fee bump would cost more than `policy.feeCap` | fails with `FeeCapReached` |
  * | the fee bump to offer is the one a node refused last | fails with `NotReplaceableYet`: the workflow sends that attempt again every `rebroadcastAfter` |
@@ -455,7 +547,7 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
  * refused, which is the one a validator may queue. The inclusion fee per operation of the fee bump is the highest of:
  *
  * - `REPLACEMENT_FEE_MULTIPLIER` (10) times the one of that attempt, which is the lowest a validator that queues it
- *   accepts, or the one of the transaction itself when a node refused every attempt;
+ *   accepts, or the one of the first attempt of the transaction when a node refused every attempt;
  * - `policy.feeMultiplier` times the one of that attempt;
  * - the `feeCharged` of the last attempt, when a node refused it with `txInsufficientFee`: the fee that replaces what
  *   the validator queues, which can be a fee bump another account pays. It is kept while the node then answers
@@ -481,7 +573,7 @@ export const isFinal = (error: StellarSubmissionError, step: Submission.Step): b
  * @category constructors
  */
 export const make = (options: StellarSubmissionOptions): StellarSubmission => {
-  const { channel, cosigners, signer } = options
+  const { channel, cosigners, feePayer, signer } = options
   const network = StellarNetwork.make(options.network)
   const address = (channel ?? signer).address
 
@@ -531,18 +623,43 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
     }
   )
 
+  // the hash of an envelope a node stores, `undefined` when it cannot be read
+  const hashOf = (envelope: string) => {
+    try {
+      return StellarTransactionHash.make(
+        `0x${Buffer.from(TransactionBuilder.fromXdr(envelope, network.passphrase).hash()).toString("hex")}`
+      )
+    } catch {
+      return undefined
+    }
+  }
+
+  // The transactions the attempts wrap that are no attempt themselves, the latest first: the ones `sign` wrapped for a
+  // fee payer. A node finds such a transaction under its own hash in whatever envelope carried it into a ledger
+  const wrappedBy = (attempts: Arr.NonEmptyReadonlyArray<StellarSubmissionAttempt>) =>
+    Arr.dedupeWith(
+      Arr.reverse(attempts).flatMap(({ inner, maxLedger }) =>
+        inner === undefined || attempts.some((attempt) => attempt.hash === inner) ? [] : [{ hash: inner, maxLedger }]
+      ),
+      (a, b) => a.hash === b.hash
+    )
+
   // where the attempts stand, as the statuses, the account and the ledger of each answering node give it
   const settle = Effect.fnUntraced(function*(
     attempts: Arr.NonEmptyReadonlyArray<StellarSubmissionAttempt>,
     sequence: bigint | undefined
-  ): Effect.fn.Return<StellarSubmissionObservation, StellarSubmissionError, StellarRelayer.StellarRelayer> {
+  ): Effect.fn.Return<
+    StellarSubmissionObservation,
+    StellarSubmissionError,
+    StellarRelayer.StellarRelayer | StellarRpc.StellarRpc
+  > {
     const relayer = yield* StellarRelayer.StellarRelayer
     // the latest attempt first: a node also finds, under its own hash, the transaction a fee bump carried
-    const latestFirst = Arr.reverse(attempts)
-    const read = (before?: bigint) =>
+    const latestFirst: ReadonlyArray<Pick<StellarSubmissionAttempt, "hash" | "maxLedger">> = Arr.reverse(attempts)
+    const read = (transactions: typeof latestFirst, before?: bigint) =>
       Effect.map(
         Effect.forEach(
-          latestFirst,
+          transactions,
           ({ hash, maxLedger }) =>
             Effect.map(
               relayer.fetchTransactionStatus({
@@ -555,29 +672,60 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         ),
         Submission.observationOf
       )
-    const observation = yield* read()
+    const observation = yield* read(latestFirst)
     if ("hash" in observation || sequence === undefined) return observation
+    // Found under the hash of the transaction alone. The envelope the node stores tells which attempt carried it,
+    // and names none when another account wrapped the transaction, or when it entered the ledger alone
+    const carried = Effect.fnUntraced(function*(found: Extract<StellarSubmissionObservation, { hash: unknown }>) {
+      const stored = yield* (yield* StellarRpc.StellarRpc).getTransaction({ hash: found.hash })
+      if (stored.status === "NOT_FOUND") return { _tag: "NotFound" as const }
+      const envelope = hashOf(stored.envelopeXdr)
+      const carrier = attempts.find((attempt) => attempt.hash === envelope) ??
+        Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt.inner === found.hash))
+      return carrier === undefined ? { _tag: "NotFound" as const } : { ...found, hash: carrier.hash }
+    })
     const { ledger, sequence: used } = yield* account
-    if (used === undefined || used < sequence) return observation
+    const wrapped = wrappedBy(attempts)
+    if (used === undefined) {
+      // The account is gone and has no sequence number to compare. The transaction a fee payer wraps may have merged
+      // it away in an envelope that is no attempt, which only its own hash finds
+      const merged = wrapped.length === 0 ? observation : yield* read(wrapped)
+      return "hash" in merged ? yield* carried(merged) : observation
+    }
+    if (used < sequence) return observation
     const taken = { _tag: "SequenceTaken" as const, block: ledger }
     // an expired attempt is in no ledger, whatever the ledger it was read at
-    if (observation._tag === "Expired") return taken
+    if (observation._tag === "Expired" && wrapped.length === 0) return taken
     // `Expired` below `ledger` is `NotFound` at `ledger` or later: an attempt that used the sequence number itself
-    // is found, and a node behind `ledger` proves nothing
-    const after = yield* read(ledger - BigInt(1))
-    return after._tag === "Expired" ? taken : "hash" in after ? after : observation
+    // is found, and a node behind `ledger` proves nothing. The transaction a fee payer wraps may have used it in an
+    // envelope that is no attempt, which only its own hash finds
+    const after = yield* read(
+      observation._tag === "Expired" ? wrapped : [...latestFirst, ...wrapped],
+      ledger - BigInt(1)
+    )
+    if (after._tag === "Expired") return taken
+    // the sequence number is used: no attempt can be signed again, whatever the first read answered
+    if (!("hash" in after)) return { _tag: "NotFound" }
+    if (attempts.some((attempt) => attempt.hash === after.hash)) return after
+    return yield* carried(after)
   })
 
   // Whether a node that closed the ledger of `included`, and still retains it, no longer knows its attempt. The
   // answer carries the ledgers of the node that gave it: a node behind that ledger, or one that dropped it, proves
-  // nothing
-  const leftLedger = (included: { readonly hash: StellarTransactionHash; readonly block: bigint }) =>
-    Effect.map(
-      Effect.flatMap(StellarRpc.StellarRpc, (rpc) => rpc.getTransaction({ hash: included.hash })),
+  // nothing. The transaction a fee payer wraps is read under its own hash, which finds it in any envelope
+  const leftLedger = (attempts: Arr.NonEmptyReadonlyArray<StellarSubmissionAttempt>) =>
+  (
+    included: { readonly hash: StellarTransactionHash; readonly block: bigint }
+  ) => {
+    const inner = attempts.find((attempt) => attempt.hash === included.hash)?.inner
+    const hash = inner === undefined || attempts.some((attempt) => attempt.hash === inner) ? included.hash : inner
+    return Effect.map(
+      Effect.flatMap(StellarRpc.StellarRpc, (rpc) => rpc.getTransaction({ hash })),
       (transaction) =>
         transaction.status === "NOT_FOUND" && transaction.latestLedger >= included.block &&
         transaction.oldestLedger <= included.block
     )
+  }
 
   return {
     schemas: {
@@ -634,11 +782,21 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         cosigners,
         operations: payload.operations,
         sequence,
-        fees: prepared.fees,
+        // Inside a fee bump a validator checks a transaction without its fee, and the fee bump only has to offer
+        // more per operation: 0 is the lowest inclusion fee, which no account pays when the transaction is sent alone
+        // https://github.com/stellar/stellar-core/blob/v30.0.0/src/transactions/TransactionFrame.cpp#L1460-L1471
+        fees: feePayer === undefined ? prepared.fees : { ...prepared.fees, fee: BigInt(0) },
         maxLedger
       })
       if (signed.maxLedger <= expired) return yield* stale(signed.maxLedger)
-      return yield* attemptOf(signed, undefined)
+      if (feePayer === undefined) return yield* attemptOf(signed, undefined)
+      // nothing to replace: the fee bump is the first envelope a validator sees at this sequence number
+      const bumped = yield* relayer.feeBump({
+        signer: feePayer,
+        signed: signed.signed,
+        fees: { fee: prepared.fees.fee }
+      })
+      return yield* attemptOf(bumped, signed.hash)
     }),
     broadcast: Effect.fnUntraced(function*(attempt) {
       const relayer = yield* StellarRelayer.StellarRelayer
@@ -663,7 +821,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
     }),
     observe: Effect.fnUntraced(function*({ attempts, last, sequence }) {
       const next = yield* settle(attempts, sequence)
-      return yield* Submission.keepIncluded({ last, next, left: leftLedger })
+      return yield* Submission.keepIncluded({ last, next, left: leftLedger(attempts) })
     }),
     replace: Effect.fnUntraced(function*({ attempts, policy }) {
       const relayer = yield* StellarRelayer.StellarRelayer
@@ -684,9 +842,14 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         (attempt) => (attempt.inner ?? attempt.hash) === transaction && refusalOf(attempt) === undefined
       )
       const queued = Option.isSome(held) ? yield* envelopeOf(held.value.signed) : undefined
+      // The first attempt of the transaction: the transaction itself, or the fee bump `sign` wrapped it in for a fee
+      // payer, whose transaction offers no fee
+      const first = attempts.find((attempt) => (attempt.inner ?? attempt.hash) === transaction) ?? last
+      const original = first === last ? signed : yield* envelopeOf(first.signed)
       const rate = queued === undefined
-        // no node took an attempt: the fee bump only has to offer what its transaction does (CAP-0015)
-        ? ceilDiv(signed.innerFee - signed.resourceFee, signed.innerOperations)
+        // no node took an attempt: the fee bump offers what the first attempt does, which is at least what CAP-0015
+        // asks for, the fee per operation of the transaction it wraps
+        ? ceilDiv(original.fee - original.resourceFee, original.operations)
         : ceilDiv(queued.fee - queued.resourceFee, queued.operations)
       // `canReplaceByFee` in stellar-core v30.0.0, as `StellarRelayer.feeBump` checks it:
       // https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/TransactionQueue.cpp#L231
@@ -721,7 +884,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
         return yield* new Submission.Unreplaceable({ reason: new Submission.FeeCapReached() })
       }
       const bumped = yield* relayer.feeBump({
-        signer,
+        signer: feePayer ?? signer,
         signed: signed.inner,
         replaces: Option.getOrUndefined(held)?.signed,
         fees: { fee }

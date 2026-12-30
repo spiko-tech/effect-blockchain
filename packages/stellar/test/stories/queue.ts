@@ -21,7 +21,7 @@ const FEE_BUMP_OF_THE_POLICY = BigInt(1_500)
 
 export const replacesAQueuedTransactionByAFeeBump = StellarStory.story(
   "replaces a transaction the ledgers leave out by a fee bump of 10 times its fee, which lands with it",
-  { requires: ["HoldInQueue", "ReplaceByFee"] },
+  { requires: ["HoldInQueue", "ReplaceByFee", "OwnFees"] },
   Effect.gen(function*() {
     const { given, then, when } = yield* StellarStory.make()
     yield* given.ledgersWithoutRoomForItsTransactions()
@@ -241,8 +241,9 @@ export const stopsAtTheFeeCapWhileTheValidatorQueuesTheAttempt = StellarStory.st
   "stops at the fee cap when the fee bump would cost more, and the queued transaction lands as it is",
   { requires: ["HoldInQueue", "ReplaceByFee"] },
   Effect.gen(function*() {
-    // the first attempt offers 1 100 stroops and its fee bump 12 000: the cap is 11 000
-    const { given, then, when } = yield* StellarStory.make({ policy: { feeCapPercent: 1_000 } })
+    // The fee bump offers 12 000 stroops. The cap is 9.99 times the first attempt: 10 989 stroops for the 1 100 of
+    // a transaction, and 11 988 for the 1 200 a fee payer offers
+    const { given, then, when } = yield* StellarStory.make({ policy: { feeCapPercent: 999 } })
     yield* given.ledgersWithoutRoomForItsTransactions()
     yield* when.aTransactionIsSubmitted("payment-1")
     yield* then.itIsSentToTheNode("payment-1")

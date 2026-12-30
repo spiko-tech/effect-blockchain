@@ -4,6 +4,10 @@
 //
 // A story cannot stop the ledgers. It keeps a transaction in the queue of the validator by lowering the operations a
 // ledger holds below the ones of the transaction, with `QUICKSTART_ADMIN_URL`: the `HoldInQueue` capability.
+//
+// A second world runs the same workflow with a `feePayer`: an account of its own signs and pays the fee bump of every
+// attempt, and the account of the session holds its minimum balance alone. It moves a token it issues, as an account
+// without XLM can pay no amount of it.
 import * as Submission from "@effect-blockchain/core/Submission"
 import * as StellarRelayer from "@effect-blockchain/stellar/StellarRelayer"
 import * as StellarRpc from "@effect-blockchain/stellar/StellarRpc"
@@ -16,7 +20,7 @@ import * as Executions from "@effect-blockchain/workflow/test/stories/Executions
 import type * as FaultProxy from "@effect-blockchain/workflow/test/stories/FaultProxy"
 import * as Provider from "@effect-blockchain/workflow/test/stories/Provider"
 import * as World from "@effect-blockchain/workflow/test/stories/World"
-import { Asset, Keypair, Operation, xdr } from "@stellar/stellar-sdk"
+import { Asset, FeeBumpTransaction, Keypair, Networks, Operation, TransactionBuilder, xdr } from "@stellar/stellar-sdk"
 import * as Arr from "effect/Array"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -25,12 +29,16 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
-import { adminUrl, LEDGER_LIMIT, payment, poll, setLedgerLimit, url } from "./quickstart.ts"
+import { adminUrl, LEDGER_LIMIT, poll, setLedgerLimit, url } from "./quickstart.ts"
 
-// The capabilities of the stories of this package: the ones of the shared stories, and `HoldInQueue`. With it, the
-// world keeps the transactions of a session in the queue of the validator and out of the ledgers, until it lets them
-// through or the validator drops them, 4 ledgers after it queued them
-export type Capability = World.Capability | "HoldInQueue"
+// The capabilities of the stories of this package: the ones of the shared stories, and three more.
+// - `HoldInQueue`: the world keeps the transactions of a session in the queue of the validator and out of the
+//   ledgers, until it lets them through or the validator drops them, 4 ledgers after it queued them.
+// - `OwnFees`: the account of the session pays its fees. Its first attempt is its transaction itself, which the node
+//   also finds under the hash of a fee bump that carried it.
+// - `FeePayer`: another account signs and pays a fee bump around every attempt, the first one included, and the
+//   account of the session holds its minimum balance alone.
+export type Capability = World.Capability | "HoldInQueue" | "OwnFees" | "FeePayer"
 
 // The payments of a transaction of a story. More than `HELD_LIMIT`, so that a ledger limited to it has no room for
 // the transaction, and its fee bump, which counts as one more operation, still fits in the queue of two such ledgers
@@ -55,6 +63,28 @@ export const Validity = Context.Reference<number>("@effect-blockchain/stellar/te
 // the accounts created at once: a suite opens one session per story
 const ACCOUNTS = 40
 
+// The accounts created at once in the world of a fee payer. Each takes 3 operations of the transaction that creates
+// them, which holds 100: the account, the trustline of the bank to its token, and its fee payer
+const ACCOUNTS_WITH_A_FEE_PAYER = 30
+
+// The balance of an account of the world of a fee payer, in XLM: the minimum balance of an account without entries,
+// 2 base reserves of 0.5 XLM. It can pay no fee and no amount, and a signer it adds needs one more base reserve
+const MINIMUM_BALANCE = "1"
+const MINIMUM_BALANCE_WITH_A_SIGNER = "1.5"
+
+// the token an account of that world issues, and pays to the bank
+const TOKEN = "TKN"
+
+// what the bank gives a fee payer that a story left without balance, in XLM
+const REFILL = "10"
+
+// The fee payer of the sessions a story opens: a new account for each session unless the story provides one, which
+// is how two sessions share theirs
+export const FeePayer = Context.Reference<StellarSigner.StellarSigner | undefined>(
+  "@effect-blockchain/stellar/test/utils/worlds/FeePayer",
+  { defaultValue: () => undefined }
+)
+
 const percentOf = (value: bigint, percent: number) => value * BigInt(Math.round(percent)) / BigInt(100)
 
 // the amount of a payment, in stroops
@@ -70,6 +100,23 @@ export interface NodeAnswer {
 
 // What a story of this package reads and does beside the `World.Session`
 export interface Node {
+  // the account that signs the transactions of the session, whose sequence number they use
+  readonly source: StellarSigner.StellarSigner
+  // `FeePayer`: the account that signs and pays the fee bump of every attempt of the session
+  readonly feePayer: StellarSigner.StellarSigner | undefined
+  // the balance of an account in stroops and its sequence number, as the node stores them
+  readonly account: (address: string) => Effect.Effect<{ readonly balance: bigint; readonly sequence: bigint }>
+  // the fee bump the attempt is: the account that pays it, the fee it offers, and the fee of the transaction it wraps
+  readonly feeBump: (
+    attempt: World.Attempt
+  ) => { readonly feeSource: string; readonly fee: bigint; readonly innerFee: bigint } | undefined
+  // The account of the session signs a payment that offers the fee of the network from its own balance, and the
+  // node answers. No transaction of the account is at the node
+  readonly sendPaidBySource: Effect.Effect<NodeAnswer>
+  // `FeePayer`: the fee payer pays the bank all it holds above its minimum balance, in a ledger
+  readonly drainFeePayer: Effect.Effect<void>
+  // `FeePayer`: the bank pays the fee payer, in a ledger
+  readonly fundFeePayer: Effect.Effect<void>
   // The attempt of the adapter behind an attempt of the session
   readonly raw: (attempt: World.Attempt) => StellarSubmission.StellarSubmissionAttempt
   // `HoldInQueue`: from now on a ledger has no room for a transaction of the session, which the validator queues
@@ -142,10 +189,22 @@ const hold = adminUrl === ""
   }
   : { present: ["HoldInQueue"] as const, absent: {} }
 
-const capabilities: Pick<Core.Capabilities<Capability>, "capabilities" | "absent"> = {
-  capabilities: new Set<Capability>([...declaration.capabilities, ...hold.present]),
-  absent: { ...declaration.absent, ...hold.absent }
-}
+// who pays the fees of a session: its own account, or a fee payer
+const fees = (feePayer: boolean) =>
+  feePayer
+    ? {
+      present: ["FeePayer"] as const,
+      absent: { OwnFees: "a fee payer pays every attempt of the account: its first attempt is already a fee bump" }
+    }
+    : {
+      present: ["OwnFees"] as const,
+      absent: { FeePayer: "the account of the session pays its own fees: it signs no fee bump before a replacement" }
+    }
+
+const capabilitiesOf = (feePayer: boolean): Pick<Core.Capabilities<Capability>, "capabilities" | "absent"> => ({
+  capabilities: new Set<Capability>([...declaration.capabilities, ...hold.present, ...fees(feePayer).present]),
+  absent: { ...declaration.absent, ...hold.absent, ...fees(feePayer).absent }
+})
 
 // waits in real time: the longest wait is the validity of an attempt
 const until = () => (what: string, condition: Effect.Effect<boolean>) =>
@@ -193,46 +252,99 @@ const newSigner = Effect.suspend(() =>
   Effect.orDie(StellarSigner.fromPrivateKey({ key: Redacted.make(Keypair.random().secret()) }))
 )
 
-// The accounts of the sessions. Friendbot serves two requests at once and holds a third one for 30 seconds: it funds
-// one account per suite, which creates the others, 40 in a transaction
-const makeAccounts = Effect.gen(function*() {
-  const relayer = yield* StellarRelayer.StellarRelayer
-  // a run that was killed while it held the ledgers left them limited
-  if (adminUrl !== "") yield* Effect.orDie(setLedgerLimit(LEDGER_LIMIT))
-  const bank = yield* newSigner
-  yield* Effect.tryPromise(async () => {
-    const response = await fetch(new URL(`/friendbot?addr=${bank.address}`, url))
-    if (!response.ok) throw new Error(`friendbot did not fund ${bank.address}`)
-  }).pipe(Effect.retry({ times: 20, schedule: Schedule.spaced("500 millis") }), Effect.orDie)
-  const free: Array<StellarSigner.StellarSigner> = []
-  const create = Effect.gen(function*() {
-    const created = yield* Effect.forEach(Arr.range(1, ACCOUNTS), () => newSigner)
-    const signed = yield* relayer.sign({
-      signer: bank,
-      operations: Arr.map(
-        created as Arr.NonEmptyArray<StellarSigner.StellarSigner>,
-        (signer) =>
-          StellarXdr.fromOperation(Operation.createAccount({ destination: signer.address, startingBalance: "100" }))
-      )
-    })
-    yield* relayer.broadcast(signed)
-    const status = yield* relayer.awaitConfirmation({ ...signed, poll })
-    if (status._tag !== "Confirmed") {
-      return yield* Effect.die(new Error(`the accounts were not created: ${status._tag}`))
-    }
-    free.push(...created)
-  }).pipe(Effect.orDie)
-  return {
-    // the destination of every payment, an account that exists, which also pays the fee bump of a rival
-    bank,
-    take: Effect.gen(function*() {
-      if (free.length === 0) yield* create
-      return free.pop()!
-    })
-  }
-})
+const accountKey = (address: string) =>
+  xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrAccountId() }))
+    .toXdr("base64")
 
-const open = (accounts: Effect.Success<typeof makeAccounts>) =>
+// the transaction a fee bump wraps, and the envelope itself when it is no fee bump
+const innerOf = (signed: StellarXdr.StellarTransactionEnvelopeXdr) => {
+  const envelope = xdr.TransactionEnvelope.fromXdr(signed, "base64")
+  return envelope.type === "envelopeTypeTxFeeBump"
+    ? StellarXdr.StellarTransactionEnvelopeXdr.make(
+      xdr.TransactionEnvelope.envelopeTypeTx(envelope.feeBump.tx.innerTx.v1).toXdr("base64")
+    )
+    : signed
+}
+
+// The accounts of the sessions. Friendbot serves two requests at once and holds a third one for 30 seconds: it funds
+// one account per suite, which creates the others, 40 in a transaction. In the world of a fee payer, an account of a
+// session is created with its minimum balance, the bank trusts the token it issues, and its fee payer comes with it
+const makeAccounts = (feePayer: boolean) =>
+  Effect.gen(function*() {
+    const relayer = yield* StellarRelayer.StellarRelayer
+    // a run that was killed while it held the ledgers left them limited
+    if (adminUrl !== "") yield* Effect.orDie(setLedgerLimit(LEDGER_LIMIT))
+    const bank = yield* newSigner
+    yield* Effect.tryPromise(async () => {
+      const response = await fetch(new URL(`/friendbot?addr=${bank.address}`, url))
+      if (!response.ok) throw new Error(`friendbot did not fund ${bank.address}`)
+    }).pipe(Effect.retry({ times: 20, schedule: Schedule.spaced("500 millis") }), Effect.orDie)
+    // a transaction of the bank, in a ledger
+    const land = (what: string, operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>) =>
+      Effect.gen(function*() {
+        const signed = yield* relayer.sign({ signer: bank, operations })
+        yield* relayer.broadcast(signed)
+        const status = yield* relayer.awaitConfirmation({ ...signed, poll })
+        if (status._tag !== "Confirmed") return yield* Effect.die(new Error(`${what}: ${status._tag}`))
+      }).pipe(Effect.orDie)
+    const funded = (address: string) =>
+      StellarXdr.fromOperation(Operation.createAccount({ destination: address, startingBalance: "100" }))
+    // an account that holds `balance` XLM, and whose token the bank can receive
+    const issuer = (address: string, balance: string) => [
+      StellarXdr.fromOperation(Operation.createAccount({ destination: address, startingBalance: balance })),
+      StellarXdr.fromOperation(Operation.changeTrust({ asset: new Asset(TOKEN, address) }))
+    ]
+    const free: Array<StellarSigner.StellarSigner> = []
+    const payers: Array<StellarSigner.StellarSigner> = []
+    const create = Effect.gen(function*() {
+      const created = yield* Effect.forEach(Arr.range(1, feePayer ? ACCOUNTS_WITH_A_FEE_PAYER : ACCOUNTS), () =>
+        newSigner)
+      const paying = feePayer
+        ? yield* Effect.forEach(created, () =>
+          newSigner)
+        : []
+      yield* land(
+        "the accounts were not created",
+        [
+          ...created.flatMap((signer) => feePayer ? issuer(signer.address, MINIMUM_BALANCE) : [funded(signer.address)]),
+          ...paying.map((signer) => funded(signer.address))
+        ] as Arr.NonEmptyArray<StellarXdr.StellarOperationXdr>
+      )
+      free.push(...created)
+      payers.push(...paying)
+    })
+    return {
+      // the destination of every payment, an account that exists, which also pays the fee bump of a rival
+      bank,
+      take: Effect.gen(function*() {
+        if (free.length === 0) yield* create
+        return free.pop()!
+      }),
+      // an account with a balance, which pays the fees of a session
+      takeFeePayer: Effect.gen(function*() {
+        if (payers.length === 0) yield* create
+        return payers.pop()!
+      }),
+      // an account of the world of a fee payer that can add one signer and nothing else
+      takeWithRoomForASigner: Effect.gen(function*() {
+        const signer = yield* newSigner
+        yield* land(
+          "the account was not created",
+          issuer(signer.address, MINIMUM_BALANCE_WITH_A_SIGNER) as [
+            StellarXdr.StellarOperationXdr,
+            StellarXdr.StellarOperationXdr
+          ]
+        )
+        return signer
+      }),
+      pay: (address: string, amount: string) =>
+        land("the payment of the bank did not land", [
+          StellarXdr.fromOperation(Operation.payment({ destination: address, asset: Asset.native(), amount }))
+        ])
+    }
+  })
+
+const open = (accounts: Effect.Success<ReturnType<typeof makeAccounts>>, paid: boolean) =>
   Effect.fnUntraced(function*(options: World.Options = {}) {
     const chain = yield* Layer.build(chainOf(options.confirmations ?? 0))
     // what the workflow runs on: the provider of the world when it has one
@@ -241,6 +353,19 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       ? chain
       : yield* Layer.build(chainOf(options.confirmations ?? 0, provider))
     const signer = yield* accounts.take
+    const feePayer = paid ? (yield* FeePayer) ?? (yield* accounts.takeFeePayer) : undefined
+    // The payment of a transaction of the session: XLM, or the token its account issues when a fee payer pays its
+    // fees, which it needs no balance for. `from` is the account that pays, when it is not the source of the
+    // transaction
+    const payment = (destination: string, amount: string, from?: string) =>
+      StellarXdr.fromOperation(Operation.payment({
+        destination,
+        asset: paid ? new Asset(TOKEN, from ?? signer.address) : Asset.native(),
+        amount,
+        ...(from === undefined ? {} : { source: from })
+      }))
+    // the fee of a first attempt: a fee bump counts as one more operation
+    const firstFee = FEE * BigInt(paid ? OPERATIONS + 1 : OPERATIONS)
     const { feeCapPercent, ...policy } = options.policy ?? {}
     // each key pays its own amount: two keys signing the same payments at the same sequence number, one after the
     // other, would sign the same transaction
@@ -254,7 +379,12 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       Arr.makeBy(count, () => payment(accounts.bank.address, stroops(amountOf(key)))) as Arr.NonEmptyArray<
         StellarXdr.StellarOperationXdr
       >
-    const adapter = StellarSubmission.make({ network: "StellarStandalone", signer, validity: yield* Validity })
+    const adapter = StellarSubmission.make({
+      network: "StellarStandalone",
+      signer,
+      validity: yield* Validity,
+      ...(feePayer === undefined ? {} : { feePayer })
+    })
     // counts the requests of each attempt: a broadcast the node refuses for good is sent once
     const broadcasts = new Map<string, number>()
     const submission: StellarSubmission.StellarSubmission = {
@@ -275,7 +405,7 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
         rebroadcastAfter: "1 hour",
         replaceAfter: "1 hour",
         ...policy,
-        feeCap: feeCapPercent === undefined ? undefined : percentOf(FEE * BigInt(OPERATIONS), feeCapPercent)
+        feeCap: feeCapPercent === undefined ? undefined : percentOf(firstFee, feeCapPercent)
       })),
       pollInterval: "100 millis",
       retry: Schedule.spaced("100 millis"),
@@ -321,6 +451,38 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       provided(Effect.gen(function*() {
         return nodeAnswerOf(yield* (yield* StellarRpc.StellarRpc).sendTransaction({ transaction: signed }))
       }))
+    const account = (address: string) =>
+      provided(Effect.gen(function*() {
+        const { entries: [entry] } = yield* (yield* StellarRpc.StellarRpc).getLedgerEntries({
+          keys: [accountKey(address)]
+        })
+        const data = entry === undefined ? undefined : xdr.LedgerEntryData.fromXdr(entry.xdr, "base64")
+        if (data?.type !== "account") return yield* Effect.die(new Error(`account ${address} does not exist`))
+        return { balance: BigInt(data.account.balance.toString()), sequence: BigInt(data.account.seqNum.toString()) }
+      }))
+    // A transaction of `from` that is no attempt, in a ledger: the fee payer of the session pays it when there is
+    // one, as `from` then holds no balance for a fee
+    const land = (
+      what: string,
+      from: StellarSigner.StellarSigner,
+      operations: Arr.NonEmptyReadonlyArray<StellarXdr.StellarOperationXdr>,
+      sequence?: bigint
+    ) =>
+      provided(Effect.gen(function*() {
+        const relayer = yield* StellarRelayer.StellarRelayer
+        const own = yield* relayer.sign({
+          signer: from,
+          operations,
+          sequence,
+          ...(feePayer === undefined ? {} : { fees: { fee: BigInt(0) } })
+        })
+        const signed = feePayer === undefined
+          ? own
+          : yield* relayer.feeBump({ signer: feePayer, signed: own.signed, fees: { fee: FEE } })
+        yield* relayer.broadcast(signed)
+        const status = yield* relayer.awaitConfirmation({ ...signed, poll })
+        if (status._tag !== "Confirmed") return yield* Effect.die(new Error(`${what} ended ${status._tag}`))
+      }))
     const firstOf = (key: string) =>
       Effect.suspend(() => {
         const [first] = executions.attempts(key)
@@ -335,11 +497,15 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
           ? Effect.die(new Error(`no attempt was signed for ${key}`))
           : Effect.succeed(executions.raw(last.value))
       })
-    // the transaction every attempt of the key carries: the first attempt, which a fee bump wraps
+    // the transaction every attempt of the key carries: the first attempt, or the one its fee bump wraps
     const feeBump = (key: string, fee: bigint) =>
       provided(Effect.gen(function*() {
         const relayer = yield* StellarRelayer.StellarRelayer
-        return yield* relayer.feeBump({ signer: accounts.bank, signed: (yield* firstOf(key)).signed, fees: { fee } })
+        return yield* relayer.feeBump({
+          signer: accounts.bank,
+          signed: innerOf((yield* firstOf(key)).signed),
+          fees: { fee }
+        })
       }))
     let held = false
     const limit = (operations: number) =>
@@ -347,7 +513,52 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
         ? Effect.die(new Error("the world lacks HoldInQueue: the story must list it in `requires`"))
         : provided(setLedgerLimit(operations))
     yield* Effect.addFinalizer(() => held ? limit(LEDGER_LIMIT) : Effect.void)
+    const lacking = Effect.die(new Error("the world lacks FeePayer: the story must list it in `requires`"))
     const node: Node = {
+      source: signer,
+      feePayer,
+      account,
+      feeBump: (attempt) => {
+        const envelope = TransactionBuilder.fromXDR(executions.raw(attempt).signed, Networks.STANDALONE)
+        return envelope instanceof FeeBumpTransaction
+          ? {
+            feeSource: envelope.feeSource,
+            fee: BigInt(envelope.fee),
+            innerFee: BigInt(envelope.innerTransaction.fee)
+          }
+          : undefined
+      },
+      sendPaidBySource: provided(Effect.gen(function*() {
+        const relayer = yield* StellarRelayer.StellarRelayer
+        const own = yield* relayer.sign({
+          signer,
+          operations: [payment(accounts.bank.address, stroops(amountOf("a payment the account pays the fee of")))]
+        })
+        return yield* send(own.signed)
+      })),
+      // the fee of the payment is the base fee of the network, which a ledger charges for one operation
+      drainFeePayer: feePayer === undefined ? lacking : provided(Effect.gen(function*() {
+        const relayer = yield* StellarRelayer.StellarRelayer
+        const { balance } = yield* account(feePayer.address)
+        const kept = BigInt(Number(MINIMUM_BALANCE) * 10_000_000) + FEE
+        const signed = yield* relayer.sign({
+          signer: feePayer,
+          operations: [
+            StellarXdr.fromOperation(Operation.payment({
+              destination: accounts.bank.address,
+              asset: Asset.native(),
+              amount: stroops(Number(balance - kept))
+            }))
+          ],
+          fees: { fee: FEE }
+        })
+        yield* relayer.broadcast(signed)
+        const status = yield* relayer.awaitConfirmation({ ...signed, poll })
+        if (status._tag !== "Confirmed") {
+          return yield* Effect.die(new Error(`the fee payer kept its balance: ${status._tag}`))
+        }
+      })),
+      fundFeePayer: feePayer === undefined ? lacking : accounts.pay(feePayer.address, REFILL),
       raw: executions.raw,
       hold: Effect.suspend(() => {
         held = true
@@ -367,6 +578,7 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
         provided(Effect.gen(function*() {
           const relayer = yield* StellarRelayer.StellarRelayer
           const { sequence } = yield* firstOf(key)
+          // signed by the account alone, in both worlds: a validator answers for the account before it reads the fee
           const another = yield* relayer.sign({
             signer,
             operations: [payment(accounts.bank.address, stroops(amountOf(`another payment at ${at} of ${key}`)))],
@@ -376,37 +588,23 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
         })),
       sendFeeBump: (key, fee) => Effect.flatMap(feeBump(key, fee), ({ signed }) => send(signed)),
       plan: Effect.fnUntraced(function*(key, operation) {
-        if (operation === "Unauthorized") other = yield* accounts.take
+        // with a fee payer, the other account holds what the signer it will add costs, and pays its own token
+        if (operation === "Unauthorized") other = yield* (paid ? accounts.takeWithRoomForASigner : accounts.take)
         const refused = other === undefined || operation === "Malformed"
           // `CREATE_ACCOUNT_MALFORMED`: the destination is the source account
           ? StellarXdr.fromOperation(Operation.createAccount({ destination: signer.address, startingBalance: "1" }))
-          : StellarXdr.fromOperation(
-            Operation.payment({
-              source: other.address,
-              destination: accounts.bank.address,
-              asset: Asset.native(),
-              amount: stroops(amountOf(key))
-            })
-          )
+          : payment(accounts.bank.address, stroops(amountOf(key)), other.address)
         // in the middle: a validator stops at the first operation it refuses
         const [before, after] = Arr.splitAt(payments(key, OPERATIONS - 1), REFUSED_OPERATION)
         planned.set(key, [...before, refused, ...after] as Arr.NonEmptyArray<StellarXdr.StellarOperationXdr>)
       }),
-      authorize: provided(Effect.gen(function*() {
-        if (other === undefined) return yield* Effect.die(new Error("the story planned no Unauthorized operation"))
-        const relayer = yield* StellarRelayer.StellarRelayer
-        const signed = yield* relayer.sign({
-          signer: other,
-          operations: [
+      authorize: Effect.suspend(() =>
+        other === undefined
+          ? Effect.die(new Error("the story planned no Unauthorized operation"))
+          : land("the transaction that adds the signer", other, [
             StellarXdr.fromOperation(Operation.setOptions({ signer: { ed25519PublicKey: signer.address, weight: 1 } }))
-          ]
-        })
-        yield* relayer.broadcast(signed)
-        const status = yield* relayer.awaitConfirmation({ ...signed, poll })
-        if (status._tag !== "Confirmed") {
-          return yield* Effect.die(new Error(`the signer was not added: ${status._tag}`))
-        }
-      })),
+          ])
+      ),
       broadcasts: (attempt) => broadcasts.get(attempt.hash) ?? 0,
       transaction: (hash) =>
         provided(Effect.gen(function*() {
@@ -455,19 +653,13 @@ const open = (accounts: Effect.Success<typeof makeAccounts>) =>
       }),
       // another payment of the account, signed at the sequence number of the attempt the story withheld
       useSequence: (key) =>
-        provided(Effect.gen(function*() {
-          const relayer = yield* StellarRelayer.StellarRelayer
-          const foreign = yield* relayer.sign({
+        Effect.flatMap(firstOf(key), ({ sequence }) =>
+          land(
+            "the foreign transaction",
             signer,
-            operations: [payment(accounts.bank.address, stroops(amountOf(`foreign at the sequence number of ${key}`)))],
-            sequence: (yield* firstOf(key)).sequence
-          })
-          yield* relayer.broadcast(foreign)
-          const status = yield* relayer.awaitConfirmation({ ...foreign, poll })
-          if (status._tag !== "Confirmed") {
-            return yield* Effect.die(new Error(`the foreign transaction ended ${status._tag}`))
-          }
-        }))
+            [payment(accounts.bank.address, stroops(amountOf(`foreign at the sequence number of ${key}`)))],
+            sequence
+          ))
     } satisfies World.Session
     nodes.set(session, node)
     return session
@@ -510,20 +702,24 @@ export const provider: Provider.Options = {
   }
 }
 
-const name = "Stellar quickstart"
-
-// The world of the shared stories and of the stories of this package. The shared runner takes it as a
-// `World.Definition`, as it only reads the capabilities of its own stories
-export const quickstartWorld: Core.Definition<Capability, World.World> = {
+const worldOf = (name: string, feePayer: boolean): Core.Definition<Capability, World.World> => ({
   name,
-  ...capabilities,
+  ...capabilitiesOf(feePayer),
   live: true,
   disabled: url === "" ? "QUICKSTART_RPC_URL is not set" : undefined,
   layer: Layer.effect(
     World.World,
     Effect.gen(function*() {
-      const accounts = yield* makeAccounts
-      return World.World.of({ name, ...declaration, open: open(accounts) })
+      const accounts = yield* makeAccounts(feePayer)
+      return World.World.of({ name, ...declaration, open: open(accounts, feePayer) })
     })
   ).pipe(Layer.provide(chainOf(0)))
-}
+})
+
+// The world of the shared stories and of the stories of this package. The shared runner takes it as a
+// `World.Definition`, as it only reads the capabilities of its own stories
+export const quickstartWorld = worldOf("Stellar quickstart", false)
+
+// The same node and the same stories, for an account that holds no XLM above its minimum balance and whose fees
+// another account pays: the `feePayer` of `StellarSubmission.make`
+export const feePayerWorld = worldOf("Stellar quickstart with a fee payer", true)
