@@ -46,11 +46,15 @@ describe("EvmSubmission.make", () => {
 
   it("types the payload, the prepared values and the attempt", () => {
     expect<EvmSubmission.EvmPayload>().type.toBe<{
-      readonly to: EvmAddress
+      readonly to?: EvmAddress | undefined
       readonly data?: EvmHexData | undefined
       readonly value?: bigint | undefined
     }>()
     expect<EvmSubmission.EvmPrepared>().type.toBe<{ readonly gas: bigint; readonly fees: EvmRelayer.EvmFees }>()
+    // a call written for 0.15.0 and a creation are both payloads, and the attempt of a creation names its contract
+    expect<{ readonly to: EvmAddress; readonly value: bigint }>().type.toBeAssignableTo<EvmSubmission.EvmPayload>()
+    expect<{ readonly data: EvmHexData }>().type.toBeAssignableTo<EvmSubmission.EvmPayload>()
+    expect<EvmSubmission.EvmAttempt["contractAddress"]>().type.toBe<EvmAddress | undefined>()
     expect(attempt).type.toBeAssignableTo<EvmRelayer.EvmSignedTransaction>()
     expect(attempt).type.toBeAssignableTo<Submission.Attempt<EvmTransactionHash, EvmHexData>>()
   })

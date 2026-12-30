@@ -300,7 +300,8 @@ several accounts at once.
 
 `prepare` fails for a payload that can never be sent:
 
-- On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts.
+- On EVM, `prepare` fails when the node refuses to estimate the call, as for one that reverts. A creation has more
+  ways to fail: see [Contract creation on EVM](#contract-creation-on-evm).
 - On Starknet, `prepare` fails when the calls revert in the fee estimation.
 - On Solana, `prepare` fails when the instructions fail their simulation, or mark as signer an account that is neither
   the signer nor a cosigner.
@@ -374,6 +375,64 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
   Braavos account refuses it at its validation: the broadcast fails with `ValidationFailure`, and the sequence of a
   submission that ends without a transaction is a `Gap`.
 
+#### Contract creation on EVM
+
+An `EvmPayload` without `to` creates a contract: `data` is its init code, and `value` is sent to the new contract.
+The transaction is the EIP-1559 one of a call with an empty `to` ([EIP-1559][eip-1559]), and every signer of
+`EvmSigner` signs it.
+
+- **Address.** The contract is created at the last 20 bytes of `keccak256(rlp([sender, nonce]))`, which
+  `EvmAddress.createdAddress` computes. Each attempt of a creation holds it as `contractAddress`, and it is the
+  `contractAddress` of the receipt. A replacement keeps the nonce, so it keeps the address. A filler is a transfer
+  of 0 wei to the account itself: when it lands, nothing is created.
+- **`prepare`.** The node estimates the init code, and `prepare` fails with an `EvmSimulationError` of reason
+  `SimulationFailed` when it refuses: the constructor reverts, the init code is larger than the chain allows
+  (49152 bytes, [EIP-3860][eip-3860]) or the code it returns is (24576 bytes, [EIP-170][eip-170]). The limits are
+  those of the chain, which the node knows: the adapter holds no copy of them. The estimate covers the intrinsic gas
+  of a creation, 32000 gas and 2 gas per 32 bytes of init code above the one of a call. `prepare` then asks the node,
+  with `eth_call` at the `latest` block, for the code the creation deploys, and fails with the reason
+  `NoCodeDeployed` when there is none: such a transaction succeeds and creates an account without code. A payload
+  with neither `to` nor `data` fails with the reason `MissingInitCode` before any request, and so do `sign` and
+  `estimateFees` of the relayer and every signer. The three reasons are final for `EvmSubmission.isFinal`, and no
+  nonce is taken.
+- **`broadcast`.** Init code above the limit that reaches a node is refused with `InvalidTransaction`. Code above
+  the limit of EIP-170 is accepted by every client, and the transaction fails in its block.
+- **`Confirmed`.** The creation succeeded in its block. The observation does not read the code at the address: a
+  constructor that destroys its contract through a delegate call and returns code passes `prepare`, succeeds, and
+  leaves no code ([EIP-6780][eip-6780]). Read `eth_getCode` at the block of the outcome where that matters.
+- **Order.** `prepare` simulates on the state of the answering node. A payload that calls a contract created by
+  another submission is prepared once that submission is `Confirmed`: before, the estimate runs against an address
+  without code.
+- **`SequenceTaken`.** A creation in a block has `to: null`. It is read as any transaction of the account, as the
+  attempt or as the transaction named by `usedBy`.
+
+On ZKsync Era and the chains built on it, a contract is created by a call of a system contract with an EIP-712
+transaction, at another address. This is out of scope: `EvmSubmission` creates no contract there.
+
+The clients were measured with init code of 49153 bytes, with code of 24577 bytes, and with a gas limit 1 under the
+intrinsic gas:
+
+| client                | init code over 49152 bytes                         | code over 24576 bytes, at the estimate    | gas under the intrinsic gas       |
+| --------------------- | -------------------------------------------------- | ----------------------------------------- | --------------------------------- |
+| Anvil 1.9.0           | refused, `max initcode size exceeded`              | `EVM error CreateContractSizeLimit`       | accepted, dropped at the next block |
+| reth 2.12.1           | refused, `max initcode size exceeded`              | `EVM error: CreateContractSizeLimit`      | refused, `intrinsic gas too low`  |
+| go-ethereum 1.17.12   | accepted up to 131072 bytes on a dev chain         | `contract creation code storage out of gas` | mined, failed, on a dev chain   |
+| Bor 2.13.2            | accepted on a dev chain, which has no limit        | `max code size exceeded`                  | mined, failed, on a dev chain     |
+| Nitro 3.13.0          | refused, `max initcode size exceeded`              | `max code size exceeded`                  | refused, `intrinsic gas too low`  |
+| octez-evm-node 0.69   | refused, `initcode exceeded the allowed size`      | `transaction failed: Halt`                | refused, gas limit too low        |
+
+The dev chains of go-ethereum and Bor run a fork or a configuration with other limits, which is why the adapter
+leaves them to the node. Every client answers a reverting constructor at the estimate, has `to: null` in the block,
+in the transaction and in the receipt of a creation, and creates the contract at the computed address.
+
+[eip-1559]: https://eips.ethereum.org/EIPS/eip-1559
+
+[eip-3860]: https://eips.ethereum.org/EIPS/eip-3860
+
+[eip-170]: https://eips.ethereum.org/EIPS/eip-170
+
+[eip-6780]: https://eips.ethereum.org/EIPS/eip-6780
+
 #### EVM clients
 
 A node answers a refused `eth_sendRawTransaction` with a message of its own client. `EvmRelayer.broadcast` reads it
@@ -396,8 +455,8 @@ as one of the answers below, and `EvmSubmission.isFinal` ends a first broadcast 
 A final error makes the workflow give the nonce back or fill it, so it must prove that no node holds the attempt.
 
 - `InvalidTransaction` proves it: a gas limit under the intrinsic gas or above the limit of a transaction or of a
-  block, a priority fee above `maxFeePerGas`, a transaction type the chain does not have, and bytes that do not decode
-  are refused by every node of the chain. On Arbitrum and Etherlink the gas limit must also cover the fee of the data
+  block, a priority fee above `maxFeePerGas`, a transaction type the chain does not have, init code above the size
+  the chain allows, and bytes that do not decode are refused by every node of the chain. On Arbitrum and Etherlink the gas limit must also cover the fee of the data
   posted to the parent chain, which moves: the sequencer that refuses the attempt does not hold it either.
 - `InvalidNonce` is also the answer of a node behind another one for an attempt that is in a block.
 - `NonceTooHigh` and `PoolFull` end when earlier transactions land, and `InsufficientFunds` when the account is funded.
@@ -445,8 +504,8 @@ The clients also differ in what their pool does, and the adapter and the workflo
   it at the next block. In both cases the workflow sends the attempt again every `rebroadcastAfter`. The sandbox
   also takes a transaction of an account without funds, or under the base fee, and drops it at the next block. The
   node refuses the `safe` block tag. It refuses an estimate with the code -32005, which `EvmRpc` reads as
-  `Unavailable`: the relayer reads `execution reverted` and `transaction validation error` in its message as a
-  failed simulation, after the retries of the endpoint.
+  `Unavailable`: the relayer reads `execution reverted`, `transaction validation error` and
+  `transaction failed: Halt` in its message as a failed simulation, after the retries of the endpoint.
 
 The relayer and the adapter count `confirmations` under the head and read no `safe` or `finalized` block, so a node
 without these tags is served as the others.
@@ -647,7 +706,7 @@ Each chain adapter exports the `isFinal` of its errors for the `isFinal` option,
 
 | chain    | `isFinal`                    | final errors                                                                         |
 | -------- | ---------------------------- | ------------------------------------------------------------------------------------ |
-| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`. `broadcast`: `InvalidTransaction`                   |
+| EVM      | `EvmSubmission.isFinal`      | `prepare`: `EvmSimulationError`, whatever its reason. `broadcast`: `InvalidTransaction` |
 | Starknet | `StarknetSubmission.isFinal` | `prepare`: `StarknetSimulationError`. `broadcast`: `ValidationFailure`                |
 | Solana   | `SolanaSubmission.isFinal`   | `prepare`: `SolanaSimulationError`, `SolanaSignerError`. `sign`: `SolanaAttemptNotExpired` of a finalized attempt |
 | Stellar  | `StellarSubmission.isFinal`  | `prepare`: `StellarSimulationError`, `StellarSignerError`. `sequence`: `StellarSignerError`. `sign`: `StellarSimulationError`. `broadcast`: `Refused` with `txMalformed` or `txMissingOperation`, or with `txFailed` and the code of an operation the envelope alone decides |

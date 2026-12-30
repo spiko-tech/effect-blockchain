@@ -30,6 +30,8 @@ const TO = Schema.decodeSync(EvmAddress)("0x" + "22".repeat(20))
 // Anvil's first well-known key
 const KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 const SIGNED = EvmHexData.make("0x02ab")
+// init code that deploys the 6 bytes of code after its first 12 bytes
+const INIT_CODE = EvmHexData.make("0x6006600c60003960066000f360006000a000")
 
 // a fee history without rewards
 const HISTORY: EvmFeeHistory = { oldestBlock: BigInt(7), baseFeePerGas: [BigInt(9)], gasUsedRatio: [] }
@@ -488,6 +490,107 @@ describe("EvmRelayer", () => {
       expect(yield* offline).toStrictEqual(direct)
       expect(parseTransaction(direct.signed)).toMatchObject({ nonce: 7, gas: estimated.gas, ...estimated.fees })
     }))
+
+  it.effect("sign and estimateFees estimate a creation without `to`, and sign it with an empty `to`", () =>
+    Effect.gen(function*() {
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      const asked: Array<unknown> = []
+      const { run } = setup({ head: 100 }, undefined, {
+        getTransactionCount: () => Effect.succeed(BigInt(7)),
+        estimateGas: (options) => Effect.sync(() => (asked.push(options), BigInt(60000))),
+        feeHistory: () => Effect.succeed(HISTORY)
+      })
+      const { nonce, signed } = yield* run((relayer) => relayer.sign({ signer, data: INIT_CODE, value: BigInt(3) }))
+      const estimated = yield* run((relayer) => relayer.estimateFees({ signer, data: INIT_CODE }))
+      // `EvmRpc` leaves a missing `to` out of the request, as `eth_estimateGas` reads a creation
+      expect(asked).toStrictEqual([
+        { from: signer.address, to: undefined, value: BigInt(3), data: INIT_CODE },
+        { from: signer.address, to: undefined, value: undefined, data: INIT_CODE }
+      ])
+      expect(estimated.gas).toBe(BigInt(72000))
+      expect(nonce).toBe(BigInt(7))
+      const parsed = parseTransaction(signed)
+      expect(parsed).toMatchObject({ type: "eip1559", nonce: 7, data: INIT_CODE, value: BigInt(3), gas: BigInt(72000) })
+      expect(parsed.to).toBeUndefined()
+    }))
+
+  it.effect("sign and estimateFees refuse a call without `to` and without `data`, before any request", () =>
+    Effect.gen(function*() {
+      const signer = yield* EvmSigner.fromPrivateKey({ key: Redacted.make(KEY) })
+      // every member of this service but `network` is a defect
+      const offline = <A, E>(f: (relayer: EvmRelayer.EvmRelayer["Service"]) => Effect.Effect<A, E>) =>
+        Effect.flatMap(EvmRelayer.EvmRelayer, f).pipe(
+          Effect.provide(
+            EvmRelayer.layer().pipe(Layer.provide(Layer.mock(EvmRpc.EvmRpc)({ network: EvmNetwork.make("Ethereum") })))
+          )
+        )
+      const fees = { maxFeePerGas: BigInt(40), maxPriorityFeePerGas: BigInt(2) }
+      const refusals = [
+        yield* Effect.flip(offline((relayer) => relayer.sign({ signer, value: BigInt(5) }))),
+        yield* Effect.flip(offline((relayer) => relayer.sign({ signer, data: EvmHexData.make("0x") }))),
+        yield* Effect.flip(
+          offline((relayer) => relayer.sign({ signer, value: BigInt(5), nonce: BigInt(1), gas: BigInt(53000), fees }))
+        ),
+        yield* Effect.flip(offline((relayer) => relayer.estimateFees({ signer, value: BigInt(5) }))),
+        yield* Effect.flip(offline((relayer) => relayer.estimateFees({ address: TO })))
+      ]
+      for (const error of refusals) {
+        expect(error).toMatchObject({ _tag: "EvmSimulationError", reason: { _tag: "MissingInitCode" } })
+      }
+    }))
+
+  // What each client answers to `eth_estimateGas` for a creation it will not run, measured on a node of that version:
+  // init code of 49153 bytes (EIP-3860), then init code that returns 24577 bytes of code (EIP-170). The dev chain of
+  // go-ethereum 1.17.12 runs a later fork: it takes init code up to 131072 bytes, and code of 65536 bytes was still
+  // under its limit. The dev chain of Bor 2.13.2 has no limit on init code: it estimated 600000 bytes
+  it.effect.each<readonly [client: string, message: string, code: number]>([
+    ["Anvil 1.9.0", "max initcode size exceeded", -32003],
+    [
+      "go-ethereum 1.17.12",
+      "failed with 12691332 gas: max initcode size exceeded: code size 200000 limit 131072",
+      -32000
+    ],
+    ["reth 2.12.1", "max initcode size exceeded", -32003],
+    ["Nitro 3.13.0", "failed with 51919500 gas: max initcode size exceeded: code size 49153 limit 49152", -32000],
+    [
+      "octez-evm-node 0.69",
+      "Invalid run transaction: transaction validation error: create initcode size limit",
+      -32005
+    ],
+    ["Anvil 1.9.0", "EVM error CreateContractSizeLimit", -32003],
+    ["reth 2.12.1", "EVM error: CreateContractSizeLimit", -32003],
+    ["go-ethereum 1.17.12", "contract creation code storage out of gas", -32000],
+    ["Bor 2.13.2", "max code size exceeded", -32000],
+    ["Nitro 3.13.0", "max code size exceeded: code size 24577 limit 24576", -32000],
+    [
+      "octez-evm-node 0.69",
+      "The transaction failed: Halt { reason: CreateContractSizeLimit, gas: ResultGas { total_gas_spent: 30000000, state_gas_spent: 0, refunded: 0, floor_gas: 21210 }, logs: [] }.",
+      -32005
+    ]
+  ])(
+    "estimateFees reads the refusal of a creation by %s (%s) as a failed simulation",
+    ([, message, code]) =>
+      Effect.gen(function*() {
+        const refused = new EvmRpc.EvmRpcError({
+          // what `EvmRpc` reads in each code: -32005 is `Unavailable`, and any other one `Rejected`
+          reason: code === -32005 ? new JsonRpc.Unavailable({}) : new JsonRpc.Rejected(),
+          method: "eth_estimateGas",
+          endpoint: "a",
+          code,
+          cause: new Error(message)
+        })
+        const { run } = setup({ head: 100 }, undefined, {
+          estimateGas: () => Effect.fail(refused),
+          feeHistory: () => Effect.succeed(HISTORY)
+        })
+        const error = yield* Effect.flip(run((relayer) => relayer.estimateFees({ address: TO, data: INIT_CODE })))
+        expect(error).toMatchObject({
+          _tag: "EvmSimulationError",
+          reason: { _tag: "SimulationFailed", error: message }
+        })
+        expect(error.cause).toBe(refused)
+      })
+  )
 
   it.effect("fetchNonce reads the pending transaction count", () =>
     Effect.gen(function*() {
