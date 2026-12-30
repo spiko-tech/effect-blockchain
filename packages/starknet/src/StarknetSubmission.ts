@@ -1,5 +1,6 @@
 /**
- * The `Submission` of an `INVOKE` sent by one Starknet account, over {@link StarknetRelayer.StarknetRelayer} and
+ * The `Submission` of an `INVOKE` sent by one Starknet account ({@link make}) and the one of the `DEPLOY_ACCOUNT` that
+ * deploys it ({@link makeDeployAccount}), over {@link StarknetRelayer.StarknetRelayer} and
  * {@link StarknetRpc.StarknetRpc}, for a caller that stores each step such as the `TransactionWorkflow` of
  * `@effect-blockchain/workflow`. The steps and the observations are in
  * [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#submission).
@@ -67,12 +68,13 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { hash as starknetHash } from "starknet"
 import * as RpcMethods from "./internal/rpcMethods.ts"
-import { transactionHash } from "./internal/transactionHash.ts"
+import { deployAddress, transactionHash } from "./internal/transactionHash.ts"
 import { StarknetAddress } from "./StarknetAddress.ts"
 import * as StarknetNetwork from "./StarknetNetwork.ts"
 import * as StarknetRelayer from "./StarknetRelayer.ts"
 import * as StarknetRpc from "./StarknetRpc.ts"
 import { type StarknetSigner, StarknetSignerError } from "./StarknetSigner.ts"
+import type { StarknetTransaction } from "./StarknetTransaction.ts"
 import { StarknetTransactionHash } from "./StarknetTransactionHash.ts"
 
 /**
@@ -197,6 +199,140 @@ export const StarknetSubmissionError = Schema.Union([
  */
 export type StarknetSubmissionError = typeof StarknetSubmissionError.Type
 
+const Felts = Schema.Array(Schema.String)
+
+/**
+ * What a deployment submission sends: the `DEPLOY_ACCOUNT` of the account contract of class `classHash`, at the
+ * address that `classHash`, `salt` and `constructorCalldata` give with the deployer address 0. Each value is a felt
+ * as a 0x-prefixed hexadecimal string.
+ *
+ * @since 0.14.0
+ * @category schemas
+ */
+export const StarknetDeployAccountSubmissionPayload = Schema.Struct({
+  classHash: Schema.String,
+  salt: Schema.String,
+  constructorCalldata: Felts
+})
+
+/**
+ * @since 0.14.0
+ * @category models
+ */
+export type StarknetDeployAccountSubmissionPayload = typeof StarknetDeployAccountSubmissionPayload.Type
+
+/**
+ * One signed `DEPLOY_ACCOUNT` of a deployment submission, a `StarknetRelayer.StarknetSignedTransaction`: `nonce` is
+ * 0, and `signed` holds the `resourceBounds` and the `tip` a replacement raises.
+ *
+ * @since 0.14.0
+ * @category schemas
+ */
+export const StarknetDeployAccountSubmissionAttempt = Schema.Struct({
+  hash: StarknetTransactionHash,
+  nonce: Schema.BigInt,
+  signed: Schema.Struct({
+    type: Schema.Literal("DEPLOY_ACCOUNT"),
+    chainId: StarknetNetwork.StarknetChainId,
+    classHash: Schema.String,
+    contractAddressSalt: Schema.String,
+    constructorCalldata: Felts,
+    nonce: Schema.BigInt,
+    ...Fees,
+    signature: Felts
+  })
+})
+
+/**
+ * @since 0.14.0
+ * @category models
+ */
+export type StarknetDeployAccountSubmissionAttempt = typeof StarknetDeployAccountSubmissionAttempt.Type
+
+/**
+ * The payload deploys to another address than the one of the signer given to {@link makeDeployAccount}: `deployed` is
+ * the address of the payload, `undefined` when one of its values is not a felt.
+ *
+ * @since 0.14.0
+ * @category reasons
+ */
+export class AddressMismatch extends Schema.TaggedError<AddressMismatch>()("AddressMismatch", {
+  signer: StarknetAddress,
+  deployed: Schema.UndefinedOr(StarknetAddress)
+}) {}
+
+/**
+ * The account at `address` is deployed: its nonce at the pre-confirmed block is `nonce`, above 0, which only its
+ * `DEPLOY_ACCOUNT` moves from 0.
+ *
+ * @since 0.14.0
+ * @category reasons
+ */
+export class AccountAlreadyDeployed extends Schema.TaggedError<AccountAlreadyDeployed>()("AccountAlreadyDeployed", {
+  address: StarknetAddress,
+  nonce: Schema.BigInt
+}) {}
+
+/**
+ * The lane allocated `sequence`, above 0: another submission of the lane holds or used the nonce 0, the only one a
+ * `DEPLOY_ACCOUNT` can use.
+ *
+ * @since 0.14.0
+ * @category reasons
+ */
+export class SequenceNotZero extends Schema.TaggedError<SequenceNotZero>()("SequenceNotZero", {
+  sequence: Schema.BigInt
+}) {}
+
+/**
+ * A deployment submission signs nothing, for a `reason` matched with `Effect.catchReason`. Every reason is final: see
+ * {@link isFinal}.
+ *
+ * @since 0.14.0
+ * @category errors
+ */
+export class StarknetDeployAccountError
+  extends Schema.TaggedError<StarknetDeployAccountError>()("StarknetDeployAccountError", {
+    reason: Schema.Union([AddressMismatch, AccountAlreadyDeployed, SequenceNotZero])
+  })
+{}
+
+/**
+ * The errors of the steps of a deployment submission: the ones of {@link StarknetSubmissionError} and
+ * {@link StarknetDeployAccountError}.
+ *
+ * @since 0.14.0
+ * @category schemas
+ */
+export const StarknetDeployAccountSubmissionError = Schema.Union([
+  ...StarknetSubmissionError.members,
+  StarknetDeployAccountError
+])
+
+/**
+ * @since 0.14.0
+ * @category models
+ */
+export type StarknetDeployAccountSubmissionError = typeof StarknetDeployAccountSubmissionError.Type
+
+/**
+ * The `Submission` that {@link makeDeployAccount} returns. It has no `fill`.
+ *
+ * @since 0.14.0
+ * @category models
+ */
+export interface StarknetDeployAccountSubmission extends
+  Submission.Submission<
+    StarknetDeployAccountSubmissionPayload,
+    StarknetSubmissionPrepared,
+    StarknetDeployAccountSubmissionAttempt,
+    StarknetTransactionHash,
+    StarknetSubmissionFailure,
+    StarknetDeployAccountSubmissionError,
+    StarknetRelayer.StarknetRelayer | StarknetRpc.StarknetRpc
+  >
+{}
+
 /**
  * The `Submission` that {@link make} returns.
  *
@@ -288,13 +424,128 @@ const unlessUnanswered = <A>(
   read: Effect.Effect<A, StarknetRpc.StarknetRpcError>
 ): Effect.Effect<A | undefined> => Effect.catch(read, () => Effect.succeed(undefined))
 
+// The `floor` of the lane of the account at `address`: its nonce at the pre-confirmed block. It dies when the provided
+// `StarknetRpc` serves another network than the one the submission was built for
+const floorOf = (network: StarknetNetwork.StarknetNetwork, address: StarknetAddress) =>
+  Effect.gen(function*() {
+    const rpc = yield* StarknetRpc.StarknetRpc
+    if (rpc.network.chainId !== network.chainId) {
+      return yield* Effect.die(
+        new Error(`StarknetSubmission: built for ${network.chainId}, the StarknetRpc serves ${rpc.network.chainId}`)
+      )
+    }
+    return yield* (yield* StarknetRelayer.StarknetRelayer).fetchNonce({ address })
+  })
+
+// the nonce of the account at the end of `block`: an account that is not deployed there has sent nothing
+const nonceAt = (rpc: StarknetRpc.StarknetRpc["Service"], address: StarknetAddress, block: bigint) =>
+  rpc.request(RpcMethods.getNonce, { block_id: { block_number: block }, contract_address: address }).pipe(
+    Effect.catchIf(
+      (error) =>
+        JsonRpc.errorsOf(error).some((each) =>
+          each instanceof StarknetRpc.StarknetRpcError && each.code === CONTRACT_NOT_FOUND
+        ),
+      () => Effect.succeed(BigInt(0))
+    ),
+    unlessUnanswered
+  )
+
+// What the transaction that used `sequence` proves, from the block that holds it: an attempt in a block, or another
+// transaction of the account. The statuses of the attempts prove nothing here, as a node behind the block of an
+// attempt does not know it. Each read below is asked without a head to reach, and one that no endpoint answers
+// gives no conclusion: a node answers a block or a state it has, or `BLOCK_NOT_FOUND`
+const nonceUse = Effect.fnUntraced(function*(
+  rpc: StarknetRpc.StarknetRpc["Service"],
+  address: StarknetAddress,
+  attempts: ReadonlyArray<{ readonly hash: StarknetTransactionHash }>,
+  sequence: bigint
+): Effect.fn.Return<
+  StarknetSubmissionObservation | undefined,
+  StarknetRpc.StarknetRpcError,
+  StarknetRelayer.StarknetRelayer
+> {
+  const confirmed = yield* (yield* StarknetRelayer.StarknetRelayer).fetchConfirmedNonce({ address })
+  if (confirmed.nonce <= sequence) return undefined
+  const number = yield* Submission.sequenceBlock({
+    sequence,
+    block: confirmed.block,
+    counterAt: (block) => nonceAt(rpc, address, block)
+  })
+  if (number === undefined) return undefined
+  const block = yield* unlessUnanswered(
+    rpc.request(RpcMethods.getBlockSequenceUses, { block_id: { block_number: number } })
+  )
+  if (block === undefined || block.block_number !== number) return undefined
+  // the block is the proof, whichever node answered it: it holds the one transaction of the account at this nonce.
+  // The deployment of the account uses its nonce 0 and has no `sender_address`
+  const user = block.transactions.find(({ receipt, transaction }) =>
+    transaction.nonce === sequence &&
+    (transaction.sender_address === address ||
+      (transaction.type === "DEPLOY_ACCOUNT" && receipt.contract_address === address))
+  )
+  if (user === undefined) return undefined
+  const hash = user.receipt.transaction_hash
+  if (!attempts.some((attempt) => attempt.hash === hash)) {
+    return { _tag: "SequenceTaken", block: confirmed.block, usedBy: hash }
+  }
+  return user.receipt.execution_status === "REVERTED"
+    ? { _tag: "Failed", hash, block: number, reason: user.receipt.revert_reason }
+    : { _tag: "Confirmed", hash, block: number }
+})
+
+// Whether the block at the height of `included` no longer holds its attempt: another block took its place. A node
+// that has no block at that height yet, as one behind the node that answered `included`, proves nothing
+const leftBlock = (
+  rpc: StarknetRpc.StarknetRpc["Service"],
+  included: { readonly hash: StarknetTransactionHash; readonly block: bigint }
+) =>
+  Effect.map(
+    unlessUnanswered(rpc.request(RpcMethods.getBlockWithTxHashes, { block_id: { block_number: included.block } })),
+    (block) =>
+      block !== undefined && block.blockNumber === included.block && !block.transactions.includes(included.hash)
+  )
+
+// the `observe` of the attempts of the account at `address`: see `make`
+const observeAt = Effect.fnUntraced(function*(address: StarknetAddress, options: {
+  readonly attempts: ReadonlyArray<{ readonly hash: StarknetTransactionHash }>
+  readonly sequence: bigint | undefined
+  readonly last?: StarknetSubmissionObservation | undefined
+}) {
+  const { attempts, last, sequence } = options
+  const relayer = yield* StarknetRelayer.StarknetRelayer
+  const statuses = yield* Effect.forEach(
+    attempts,
+    ({ hash }) => Effect.map(relayer.fetchTransactionStatus({ hash }), (status) => ({ hash, status })),
+    { concurrency: "unbounded" }
+  )
+  const observation: StarknetSubmissionObservation = Submission.observationOf(statuses)
+  if ("hash" in observation) return observation
+  const rpc = yield* StarknetRpc.StarknetRpc
+  const next = sequence === undefined
+    ? observation
+    : (yield* nonceUse(rpc, address, attempts, sequence)) ?? observation
+  return yield* Submission.keepIncluded({ last, next, left: (included) => leftBlock(rpc, included) })
+})
+
+const broadcast = (attempt: { readonly signed: StarknetTransaction }) =>
+  Effect.flatMap(
+    StarknetRelayer.StarknetRelayer,
+    (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))
+  )
+
+// `CLASS_HASH_NOT_FOUND` of `starknet_addDeployAccountTransaction` in the Starknet JSON-RPC spec v0.10
+// (starknet_write_api.json)
+const CLASS_HASH_NOT_FOUND = 28
+
 /**
- * Whether `error` proves that `step` can never succeed, for the `isFinal` of `TransactionWorkflow.make`. It reads only
- * what a stored error keeps.
+ * Whether `error` proves that `step` can never succeed, for the `isFinal` of `TransactionWorkflow.make`, with the
+ * submission of {@link make} and with the one of {@link makeDeployAccount}. It reads only what a stored error keeps.
  *
- * - `prepare`: a `StarknetSimulationError`, as the calls revert. The execution ends with `Rejected`.
- * - `broadcast`: a `StarknetBroadcastError` of reason `ValidationFailure`, as the account contract refuses the
- *   signature of these bytes and no node holds them. The execution ends with `Abandoned`.
+ * - `prepare`: a `StarknetSimulationError`, as the calls or the deployment revert. The execution ends with `Rejected`.
+ * - `broadcast`: a `StarknetBroadcastError` of reason `ValidationFailure`, as the account contract refuses these
+ *   bytes and no node holds them, and a `StarknetRpcError` of code 28 (`CLASS_HASH_NOT_FOUND`), as the class of a
+ *   `DEPLOY_ACCOUNT` is not declared. The execution ends with `Abandoned`.
+ * - Any step: a {@link StarknetDeployAccountError}, which no retry changes.
  * - No other error is final. `InvalidNonce` at `broadcast` is a used nonce, or a replacement the mempool refused
  *   when the node does not tell the two apart, and `InsufficientFunds`, `InsufficientResources` and
  *   `ReplacementUnderpriced` can pass later: the attempt stays observed and is sent again. A `StarknetRpcError` and a
@@ -312,10 +563,13 @@ const unlessUnanswered = <A>(
  * @since 0.12.0
  * @category errors
  */
-export const isFinal = (error: StarknetSubmissionError, step: Submission.Step): boolean => {
+export const isFinal = (error: StarknetDeployAccountSubmissionError, step: Submission.Step): boolean => {
+  if (error._tag === "StarknetDeployAccountError") return true
   if (step === "prepare") return error._tag === "StarknetSimulationError"
   if (step === "broadcast") {
-    return error._tag === "StarknetBroadcastError" && error.reason._tag === "ValidationFailure"
+    return error._tag === "StarknetBroadcastError"
+      ? error.reason._tag === "ValidationFailure"
+      : error._tag === "StarknetRpcError" && error.code === CLASS_HASH_NOT_FOUND
   }
   return false
 }
@@ -396,82 +650,7 @@ export const make = (options: {
       ? Effect.succeed({ hash: signed.hash, nonce: signed.nonce, signed: signed.signed })
       : Effect.die(new Error("StarknetSubmission: the relayer signed a transaction that is not an INVOKE"))
 
-  const floor = Effect.gen(function*() {
-    const rpc = yield* StarknetRpc.StarknetRpc
-    if (rpc.network.chainId !== network.chainId) {
-      return yield* Effect.die(
-        new Error(`StarknetSubmission: built for ${network.chainId}, the StarknetRpc serves ${rpc.network.chainId}`)
-      )
-    }
-    return yield* (yield* StarknetRelayer.StarknetRelayer).fetchNonce({ address })
-  })
-
-  // the nonce of the account at the end of `block`: an account that is not deployed there has sent nothing
-  const nonceAt = (rpc: StarknetRpc.StarknetRpc["Service"], block: bigint) =>
-    rpc.request(RpcMethods.getNonce, { block_id: { block_number: block }, contract_address: address }).pipe(
-      Effect.catchIf(
-        (error) =>
-          JsonRpc.errorsOf(error).some((each) =>
-            each instanceof StarknetRpc.StarknetRpcError && each.code === CONTRACT_NOT_FOUND
-          ),
-        () => Effect.succeed(BigInt(0))
-      ),
-      unlessUnanswered
-    )
-
-  // What the transaction that used `sequence` proves, from the block that holds it: an attempt in a block, or another
-  // transaction of the account. The statuses of the attempts prove nothing here, as a node behind the block of an
-  // attempt does not know it. Each read below is asked without a head to reach, and one that no endpoint answers
-  // gives no conclusion: a node answers a block or a state it has, or `BLOCK_NOT_FOUND`
-  const nonceUse = Effect.fnUntraced(function*(
-    rpc: StarknetRpc.StarknetRpc["Service"],
-    attempts: ReadonlyArray<StarknetSubmissionAttempt>,
-    sequence: bigint
-  ): Effect.fn.Return<
-    StarknetSubmissionObservation | undefined,
-    StarknetRpc.StarknetRpcError,
-    StarknetRelayer.StarknetRelayer
-  > {
-    const confirmed = yield* (yield* StarknetRelayer.StarknetRelayer).fetchConfirmedNonce({ address })
-    if (confirmed.nonce <= sequence) return undefined
-    const number = yield* Submission.sequenceBlock({
-      sequence,
-      block: confirmed.block,
-      counterAt: (block) => nonceAt(rpc, block)
-    })
-    if (number === undefined) return undefined
-    const block = yield* unlessUnanswered(
-      rpc.request(RpcMethods.getBlockSequenceUses, { block_id: { block_number: number } })
-    )
-    if (block === undefined || block.block_number !== number) return undefined
-    // the block is the proof, whichever node answered it: it holds the one transaction of the account at this nonce.
-    // The deployment of the account uses its nonce 0 and has no `sender_address`
-    const user = block.transactions.find(({ receipt, transaction }) =>
-      transaction.nonce === sequence &&
-      (transaction.sender_address === address ||
-        (transaction.type === "DEPLOY_ACCOUNT" && receipt.contract_address === address))
-    )
-    if (user === undefined) return undefined
-    const hash = user.receipt.transaction_hash
-    if (!attempts.some((attempt) => attempt.hash === hash)) {
-      return { _tag: "SequenceTaken", block: confirmed.block, usedBy: hash }
-    }
-    return user.receipt.execution_status === "REVERTED"
-      ? { _tag: "Failed", hash, block: number, reason: user.receipt.revert_reason }
-      : { _tag: "Confirmed", hash, block: number }
-  })
-
-  // Whether the block at the height of `included` no longer holds its attempt: another block took its place. A node
-  // that has no block at that height yet, as one behind the node that answered `included`, proves nothing
-  const leftBlock = (
-    rpc: StarknetRpc.StarknetRpc["Service"],
-    included: { readonly hash: StarknetTransactionHash; readonly block: bigint }
-  ) =>
-    Effect.map(
-      unlessUnanswered(rpc.request(RpcMethods.getBlockWithTxHashes, { block_id: { block_number: included.block } })),
-      (block) =>
-        block !== undefined && block.blockNumber === included.block && !block.transactions.includes(included.hash)
-    )
+  const floor = floorOf(network, address)
 
   return {
     schemas: {
@@ -496,24 +675,8 @@ export const make = (options: {
         yield* relayer.sign({ signer, calls: payload.calls, nonce: sequence, fees: { resourceBounds, tip } })
       )
     }),
-    broadcast: (attempt) =>
-      Effect.flatMap(
-        StarknetRelayer.StarknetRelayer,
-        (relayer) => Effect.asVoid(relayer.broadcast({ signed: attempt.signed }))
-      ),
-    observe: Effect.fnUntraced(function*({ attempts, last, sequence }) {
-      const relayer = yield* StarknetRelayer.StarknetRelayer
-      const statuses = yield* Effect.forEach(
-        attempts,
-        ({ hash }) => Effect.map(relayer.fetchTransactionStatus({ hash }), (status) => ({ hash, status })),
-        { concurrency: "unbounded" }
-      )
-      const observation: StarknetSubmissionObservation = Submission.observationOf(statuses)
-      if ("hash" in observation) return observation
-      const rpc = yield* StarknetRpc.StarknetRpc
-      const next = sequence === undefined ? observation : (yield* nonceUse(rpc, attempts, sequence)) ?? observation
-      return yield* Submission.keepIncluded({ last, next, left: (included) => leftBlock(rpc, included) })
-    }),
+    broadcast,
+    observe: (options) => observeAt(address, options),
     replace: Effect.fnUntraced(function*({ attempts, payload, policy }) {
       const last = Arr.lastNonEmpty(attempts)
       const fees = yield* raisedFees(last.signed, policy)
@@ -552,6 +715,154 @@ export const make = (options: {
       })
       const signature = yield* signer.signTransaction(unsigned)
       return { hash, nonce: sequence, signed: { ...unsigned, signature } }
+    })
+  }
+}
+
+/**
+ * Builds the `Submission` of the `DEPLOY_ACCOUNT` of the account at `signer.address` on `network`, which must be the
+ * network of the provided `StarknetRpc`: `floor` dies otherwise. The address must hold STRK for the fee before the
+ * broadcast, and the class must be declared. Every step needs the `StarknetRelayer` and the `StarknetRpc`, and the
+ * observations and the replacement are the ones of {@link make}.
+ *
+ * **Steps**
+ *
+ * - `prepare` computes the address of the payload, with the deployer address 0
+ *   ([`calculate_contract_address`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/starknet_api/src/core.rs#L324-L344)),
+ *   and fails with `AddressMismatch` when it is not `signer.address`. It fails with `AccountAlreadyDeployed` when the
+ *   nonce of the address at the pre-confirmed block is above 0. It then calls `estimateDeployAccountFees`, which runs
+ *   the constructor without a signature and charges no fee: an address without STRK passes, and a constructor that
+ *   reverts, a class that is not declared and a constructor that reads the signature fail with a
+ *   `StarknetSimulationError`. OpenZeppelin and Argent accounts (0.4.0, 0.5.0) are estimated. The base class of a
+ *   Braavos account (v1.2.0) is not, as its constructor reads the implementation in the signature
+ *   ([`braavos_base_account.cairo`](https://github.com/myBraavos/braavos-account-cairo/blob/v1.2.0/src/presets/braavos_base_account.cairo#L69-L88)):
+ *   sign it with `StarknetRelayer.signDeployAccount` and explicit `fees`.
+ * - `lane` is the `Counter` of the account: its key is `starknet:<chain ID>:<address>` with the address of the
+ *   payload, the key {@link make} gives for the same account, and its `floor` is `fetchNonce`. One sequencer therefore
+ *   allocates the nonce 0 to the deployment and the next ones to the `INVOKE`s of the account.
+ * - `sign` signs the prepared fees at the nonce 0 and sends no request. The gateway of the sequencer takes a
+ *   `DEPLOY_ACCOUNT` at the nonce 0 only, for an account whose nonce is 0
+ *   ([`validate_nonce`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_gateway/src/stateful_transaction_validator.rs#L245-L299)):
+ *   with a sequence above 0, `sign` fails with `SequenceNotZero`. The same payload, fees and signer give the same
+ *   transaction hash.
+ * - `broadcast` is the relayer's: a node that already knows the hash is a success. An address that does not hold the
+ *   bounds is refused with `InsufficientFunds`, which is not final: the attempt is sent again once the workflow's
+ *   `rebroadcastAfter` passed, and lands once the address is funded.
+ * - There is no `fill`: only the `DEPLOY_ACCOUNT` of an address can use its nonce 0, as no other transaction runs
+ *   without the contract.
+ *
+ * **Observations**
+ *
+ * `observe` is the one of {@link make} at the nonce 0 of the address. The attempt that deployed the account is
+ * `Confirmed`. When another `DEPLOY_ACCOUNT` of the same address is in a confirmed block, the observation is
+ * `SequenceTaken`, with its hash as `usedBy`: the account is deployed, by that transaction. A `DEPLOY_ACCOUNT` is
+ * never `Failed`: the sequencer does not revert it, and leaves one that fails out of its block
+ * ([`is_non_revertible`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/blockifier/src/transaction/account_transaction.rs#L850-L862)).
+ *
+ * **Replacement**
+ *
+ * `replace` signs the same deployment at the nonce 0 with the fees {@link make} raises, and sends no request. The
+ * mempool of the sequencer replaces by address and nonce, whatever the type of the transaction
+ * ([`validate_fee_escalation`](https://github.com/starkware-libs/sequencer/blob/1e9fb7a3c3aca31105a997a0f41e9928db913bc8/crates/apollo_mempool/src/mempool.rs#L757-L790)).
+ *
+ * @example
+ * ```ts
+ * import * as Submission from "@effect-blockchain/core/Submission"
+ * import type { StarknetSigner } from "@effect-blockchain/starknet/StarknetSigner"
+ * import * as StarknetSubmission from "@effect-blockchain/starknet/StarknetSubmission"
+ * import * as TransactionWorkflow from "@effect-blockchain/workflow/TransactionWorkflow"
+ * import * as Effect from "effect/Effect"
+ *
+ * // the signer of the account to deploy, its class and its public key
+ * declare const signer: StarknetSigner
+ * declare const classHash: string
+ * declare const publicKey: string
+ *
+ * const program = Effect.gen(function*() {
+ *   const deployments = TransactionWorkflow.make({
+ *     name: "StarknetDeployments",
+ *     submission: StarknetSubmission.makeDeployAccount({ network: "Starknet", signer }),
+ *     policy: yield* Submission.makePolicy(),
+ *     isFinal: StarknetSubmission.isFinal
+ *   })
+ *   // an Argent account owned by one Stark key, without a guardian, deployed with its public key as salt
+ *   const payload = { classHash, salt: publicKey, constructorCalldata: ["0x0", publicKey, "0x1"] }
+ *   // `Confirmed` once the account is deployed: provide the layers as in the module's example
+ *   return yield* deployments.workflow.execute({ key: "deploy-wallet-42", payload })
+ * })
+ * ```
+ *
+ * @since 0.14.0
+ * @category constructors
+ */
+export const makeDeployAccount = (options: {
+  readonly network: StarknetNetwork.StarknetNetworkInput
+  readonly signer: StarknetSigner
+}): StarknetDeployAccountSubmission => {
+  const { signer } = options
+  const network = StarknetNetwork.make(options.network)
+
+  // the address the payload deploys to, `undefined` when one of its values is not a felt
+  const deployedBy = (payload: StarknetDeployAccountSubmissionPayload): StarknetAddress | undefined => {
+    try {
+      return deployAddress({ ...payload, contractAddressSalt: payload.salt })
+    } catch {
+      return undefined
+    }
+  }
+
+  // the relayer signs any transaction: a deployment submission only signs a `DEPLOY_ACCOUNT`
+  const toAttempt = (signed: StarknetRelayer.StarknetSignedTransaction) =>
+    signed.signed.type === "DEPLOY_ACCOUNT"
+      ? Effect.succeed({ hash: signed.hash, nonce: signed.nonce, signed: signed.signed })
+      : Effect.die(new Error("StarknetSubmission: the relayer signed a transaction that is not a DEPLOY_ACCOUNT"))
+
+  return {
+    schemas: {
+      payload: StarknetDeployAccountSubmissionPayload,
+      prepared: StarknetSubmissionPrepared,
+      attempt: StarknetDeployAccountSubmissionAttempt,
+      hash: StarknetTransactionHash,
+      reason: StarknetSubmissionFailure,
+      observation: StarknetSubmissionObservation,
+      error: StarknetDeployAccountSubmissionError
+    },
+    prepare: Effect.fnUntraced(function*(payload) {
+      const deployed = deployedBy(payload)
+      if (deployed !== signer.address) {
+        return yield* new StarknetDeployAccountError({
+          reason: new AddressMismatch({ signer: signer.address, deployed })
+        })
+      }
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      const nonce = yield* relayer.fetchNonce({ address: deployed })
+      if (nonce > BigInt(0)) {
+        return yield* new StarknetDeployAccountError({
+          reason: new AccountAlreadyDeployed({ address: deployed, nonce })
+        })
+      }
+      return yield* relayer.estimateDeployAccountFees({ signer, ...payload })
+    }),
+    // a payload that gives no address is refused by `prepare`, before any allocation
+    lane: (payload) => {
+      const address = deployedBy(payload) ?? signer.address
+      return { _tag: "Counter", key: `starknet:${network.chainId}:${address}`, floor: floorOf(network, address) }
+    },
+    sign: Effect.fnUntraced(function*({ payload, prepared, sequence }) {
+      if (sequence !== undefined && sequence !== BigInt(0)) {
+        return yield* new StarknetDeployAccountError({ reason: new SequenceNotZero({ sequence }) })
+      }
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      const { resourceBounds, tip } = prepared
+      return yield* toAttempt(yield* relayer.signDeployAccount({ signer, ...payload, fees: { resourceBounds, tip } }))
+    }),
+    broadcast,
+    observe: ({ attempts, last, payload, sequence }) =>
+      observeAt(deployedBy(payload) ?? signer.address, { attempts, last, sequence }),
+    replace: Effect.fnUntraced(function*({ attempts, payload, policy }) {
+      const fees = yield* raisedFees(Arr.lastNonEmpty(attempts).signed, policy)
+      const relayer = yield* StarknetRelayer.StarknetRelayer
+      return yield* toAttempt(yield* relayer.signDeployAccount({ signer, ...payload, fees }))
     })
   }
 }
