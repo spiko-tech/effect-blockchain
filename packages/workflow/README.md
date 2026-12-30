@@ -194,11 +194,11 @@ A runner that joins receives part of the shards, and the executions in flight on
 
 The time an execution spends without a runner, measured with 3 and 4 runners on PostgreSQL 17 and 15 (effect 4.2.0) with the defaults of `ShardingConfig`:
 
-| its runner                       | time without a runner         | set by                                  |
-| -------------------------------- | ----------------------------- | --------------------------------------- |
-| receives SIGTERM                 | 3 to 18 seconds, 16 typically | `entityTerminationTimeout`, 15 seconds  |
-| stays alive while a runner joins | 0.3 to 2 seconds              | `refreshAssignmentsInterval`, 3 seconds |
-| is killed                        | up to 37 seconds              | `shardLockExpiration`, 35 seconds       |
+| its runner                       | time without a runner                                         | set by                                  |
+| -------------------------------- | ------------------------------------------------------------- | --------------------------------------- |
+| receives SIGTERM                 | 15 to 18 seconds while it observes a transaction, else 1 to 5 | `entityTerminationTimeout`, 15 seconds  |
+| stays alive while a runner joins | about 1 second, 2 at most                                     | `refreshAssignmentsInterval`, 3 seconds |
+| is killed                        | 4 seconds as a median, up to 38                               | `shardLockExpiration`, 35 seconds       |
 
 A rolling deployment needs three things:
 

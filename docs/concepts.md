@@ -722,16 +722,16 @@ time every execution ends and the four points above hold.
 The time an execution spends without a runner depends on how its runner left. It was measured with the defaults of
 `ShardingConfig` (effect 4.2.0) and with 3 and 4 runners:
 
-| its runner                       | time without a runner         | set by                                 |
-| -------------------------------- | ----------------------------- | -------------------------------------- |
-| receives SIGTERM                 | 3 to 18 seconds, 16 typically | `entityTerminationTimeout`, 15 seconds |
-| stays alive while a runner joins | 0.3 to 2 seconds              | `refreshAssignmentsInterval`, 3 seconds |
-| is killed                        | up to 37 seconds              | `shardLockExpiration`, 35 seconds      |
+| its runner                       | time without a runner                                     | set by                                 |
+| -------------------------------- | --------------------------------------------------------- | -------------------------------------- |
+| receives SIGTERM                 | 15 to 18 seconds while it observes a transaction, else 1 to 5 | `entityTerminationTimeout`, 15 seconds |
+| stays alive while a runner joins | about 1 second, 2 at most                                 | `refreshAssignmentsInterval`, 3 seconds |
+| is killed                        | 4 seconds as a median, up to 38                           | `shardLockExpiration`, 35 seconds      |
 
 The executions of a killed runner neither observe nor replace during that time, and a `cancel` or a `bump` waits.
-When every runner is killed and others start, most executions resume within 3 seconds, because the PostgreSQL
-sessions of the dead processes close with them and release their locks. A shard whose lock outlives its runner
-waits for `shardLockExpiration`.
+Most of them resume within 5 seconds, because the PostgreSQL session of the dead process closes with it and releases
+its shard locks, and the others wait for `shardLockExpiration`. A runner that gives a shard to one that joins runs
+its executions until `entityTerminationTimeout` at most, and the time above starts when it stops.
 
 A runner ends on SIGTERM when its layer is interrupted, which `NodeRuntime.runMain(Layer.launch(layer))` does. It
 waits up to `entityTerminationTimeout` for the executions it runs, interrupts the ones that are left, releases its
