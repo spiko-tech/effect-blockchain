@@ -31,6 +31,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
@@ -196,7 +197,7 @@ const settleRecord = (
   attempt: RecordedAttempt,
   previous: ReadonlyArray<RecordedAttempt>,
   storedAt: (position: number) => RecordedAttempt | undefined
-): Effect.Effect<
+): Result.Result<
   {
     readonly missing: ReadonlyArray<readonly [position: number, attempt: RecordedAttempt]>
     readonly at: RecordedAttempt
@@ -208,13 +209,13 @@ const settleRecord = (
     const mine = previous[each - 1]
     const stored = storedAt(each)
     if (mine === undefined || (stored !== undefined && stored.hash !== mine.hash)) {
-      return Effect.fail(new AttemptsDiverged({ key, position: each }))
+      return Result.fail(new AttemptsDiverged({ key, position: each }))
     }
     if (stored === undefined) missing.push([each, mine])
   }
   const stored = storedAt(position)
   if (stored === undefined) missing.push([position, attempt])
-  return Effect.succeed({ missing, at: stored ?? attempt })
+  return Result.succeed({ missing, at: stored ?? attempt })
 }
 
 interface Row {
@@ -258,16 +259,14 @@ export const layerMemory: Layer.Layer<Sequencer> = Layer.effect(
     const recorded = new Map<string, Map<number, RecordedAttempt>>()
 
     const record: Sequencer["Service"]["record"] = ({ attempt, key, position, previous }) =>
+      // the comparison and the write are one synchronous step: no other fiber runs between them
       Effect.suspend(() => {
         const stored = recorded.get(key) ?? new Map<number, RecordedAttempt>()
-        return Effect.map(
-          settleRecord(key, position, attempt, previous, (each) => stored.get(each)),
-          ({ at, missing }) => {
-            for (const [each, mine] of missing) stored.set(each, mine)
-            recorded.set(key, stored)
-            return at
-          }
-        )
+        const settled = settleRecord(key, position, attempt, previous, (each) => stored.get(each))
+        if (Result.isFailure(settled)) return Effect.fail(settled.failure)
+        for (const [each, mine] of settled.success.missing) stored.set(each, mine)
+        recorded.set(key, stored)
+        return Effect.succeed(settled.success.at)
       })
 
     const allocate: Sequencer["Service"]["allocate"] = Effect.fnUntraced(function*({ key, lane }) {
@@ -641,10 +640,10 @@ export const layerSql = (options?: SqlOptions): Layer.Layer<Sequencer, never, Sq
             WHERE submission_key = ${key} AND position <= ${position}
           `)
           const stored = new Map(rows.map((row) => [row.position, row]))
-          const { at, missing } = yield* settleRecord(key, position, attempt, previous, (each) => {
+          const { at, missing } = yield* Effect.fromResult(settleRecord(key, position, attempt, previous, (each) => {
             const row = stored.get(each)
             return row === undefined ? undefined : { kind: row.kind, hash: row.hash, attempt: row.attempt }
-          })
+          }))
           const [next] = missing
           if (next === undefined) return at
           const [each, mine] = next

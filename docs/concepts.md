@@ -773,6 +773,9 @@ that time. Then, when the engine answers that an execution is complete, it delet
 transactions (`Sequencer.forget`) and the journal with `MessageStorage.clearAddress` in one transaction. A suspended,
 running or interrupted execution keeps its journal.
 
+- A runner that stopped running inside a signing step for longer than the life of its execution plus `after`, and
+  runs again, records its transaction after the rows are deleted: a new execution of the same `key` would then
+  continue with that transaction. `after` is therefore longer than any time a process can stay stopped.
 - After `after`, a second `execute` with the same business `key` starts a new execution, which signs a new
   transaction. It has the execution id of the deleted one, and its events carry the same `idempotencyKey` values.
 - A runner keeps an execution in memory for 10 to 20 seconds after the answer to its last message (effect 4.2.0,
