@@ -37,15 +37,16 @@ export interface Settings {
   readonly hookRetryMillis: number
 }
 
-// One line of the trace file. A runner appends `Start` when an activity of an execution begins in its process, which
-// a replay does for each activity the journal holds, `Stored` once the engine stored the result, and `Interrupt` when
-// the activity is interrupted, as the engine does to hand its shard to another runner
+// One line of the trace file. A runner appends `Start` when the workflow of an execution asks for an activity in its
+// process, which a replay does for each activity the journal holds, `Run` and `Ran` around the body of the activity,
+// `Stored` once the engine stored the result, `Interrupt` when the body is interrupted and `Left` when the workflow
+// is, as the engine does to hand its shard to another runner
 export interface Trace {
   readonly execution: string
   readonly activity: string
   readonly runner: number
   readonly at: number
-  readonly what: "Start" | "Stored" | "Interrupt"
+  readonly what: "Start" | "Run" | "Ran" | "Interrupt" | "Left" | "Stored"
 }
 
 // What a client process reads on its standard input, one JSON value per line. `payload` is `encode`d

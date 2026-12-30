@@ -14,6 +14,7 @@ import * as RunnerAddress from "effect/cluster/RunnerAddress"
 import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -106,16 +107,24 @@ const watched = (runner: Wire.RunnerOptions<unknown>) =>
               })
               : activity
             const traced: typeof activity = Object.assign(Object.create(Object.getPrototypeOf(dying)), dying, {
-              executeEncoded: Effect.onInterrupt(dying.executeEncoded, () => Effect.sync(() => trace("Interrupt")))
+              executeEncoded: Effect.suspend(() => {
+                trace("Run")
+                return dying.executeEncoded
+              }).pipe(
+                Effect.onExit((exit) => Effect.sync(() => trace(Exit.hasInterrupts(exit) ? "Interrupt" : "Ran")))
+              )
             })
-            return Effect.tap(engine.activityExecute(traced, attempt), (result) =>
-              Effect.sync(() => {
-                if (result._tag !== "Complete") return
-                trace("Stored")
-                Fs.appendFileSync(runner.stored, `${JSON.stringify([instance.executionId, activity.name])}\n`)
-                // an activity the journal already holds answers without running: it is no `BeforeRecord` point
-                if (here && point.side === "AfterRecord") die(runner.deaths, point)
-              }))
+            return Effect.tap(
+              Effect.onInterrupt(engine.activityExecute(traced, attempt), () => Effect.sync(() => trace("Left"))),
+              (result) =>
+                Effect.sync(() => {
+                  if (result._tag !== "Complete") return
+                  trace("Stored")
+                  Fs.appendFileSync(runner.stored, `${JSON.stringify([instance.executionId, activity.name])}\n`)
+                  // an activity the journal already holds answers without running: it is no `BeforeRecord` point
+                  if (here && point.side === "AfterRecord") die(runner.deaths, point)
+                })
+            )
           })
       }))
   )

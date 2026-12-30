@@ -390,7 +390,8 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
     for (const key of keys) ids.set(yield* idOf(key), key)
     const last = new Map<string, Wire.Trace>()
     const found: Array<World.Handover> = []
-    for (const line of [...traces()].sort((one, other) => one.at - other.at)) {
+    const sorted = [...traces()].sort((one, other) => one.at - other.at)
+    for (const line of sorted) {
       const before = last.get(line.execution)
       last.set(line.execution, line)
       if (before === undefined || before.runner === line.runner || line.what !== "Start") continue
@@ -398,7 +399,7 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
       const left = previous?.left
       const paused = previous?.pauses.find((pause) => pause.from <= line.at && before.at <= (pause.to ?? Infinity))
       const [how, since]: [World.Handover["how"], number] = left !== undefined && left.at <= line.at
-        ? [left.how, Math.max(left.at, before.what === "Interrupt" ? 0 : before.at)]
+        ? [left.how, Math.max(left.at, before.what === "Interrupt" || before.what === "Left" ? 0 : before.at)]
         : paused !== undefined
         ? ["Frozen", Math.max(paused.from, before.at)]
         : ["Rebalanced", before.at]
@@ -409,7 +410,13 @@ export const make = Effect.fnUntraced(function*<Chain, Payload>(options: Options
         how,
         millis: Math.max(0, line.at - since),
         after: `${before.what} of ${before.activity}`,
-        at: line.at
+        at: line.at,
+        // what the previous runner still wrote for this execution once the next one had started
+        later: sorted.flatMap((each) =>
+          each.execution === line.execution && each.at > line.at - 90_000 && each.at < line.at + 90_000
+            ? [`${each.at - line.at} ms: ${each.what} of ${each.activity} in ${each.runner}`]
+            : []
+        )
       })
     }
     return found

@@ -538,8 +538,8 @@ one, the scaling of 2 runners on two accounts, 3 runners killed at once on one a
 runners on two accounts. `STORY_CRASH_ALL` adds the others, with up to 4
 runners, 5 alive at once.
 
-A runner appends a line to a trace file when an activity starts in its process, when its result is stored and when
-it is interrupted. `then.theHandoversAreReported` reads in it how long each execution that changed runner had none,
+A runner appends a line to a trace file when an activity starts in its process, when its body runs and ends, when
+its result is stored and when it is interrupted. `then.theHandoversAreReported` reads in it how long each execution that changed runner had none,
 from the signal its runner received or from the interruption of its activity to the first activity in the next
 runner, and prints the shortest, the median and the longest time for each reason: `Stopped` (SIGTERM), `Killed`,
 `Rebalanced` (the shards were assigned again while its runner stayed alive) and `Frozen`. A story fails when an

@@ -106,6 +106,8 @@ export interface Handover {
   // the last line of the trace of the first runner, as `Interrupt of observe/1`, and the time the second one started
   readonly after: string
   readonly at: number
+  // the trace of the execution in the 90 seconds before and after that time
+  readonly later: ReadonlyArray<string>
 }
 
 export interface Session {
