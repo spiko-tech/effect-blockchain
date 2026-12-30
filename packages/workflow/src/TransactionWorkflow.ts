@@ -52,6 +52,7 @@ import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
+import * as Exit from "effect/Exit"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
@@ -341,7 +342,8 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  * **Steps**
  *
  * `prepare`, hook `Prepared`, `sequence`, then for each attempt `sign/n`, hook `Signed`, `broadcast/n` and hook
- * `Broadcast`. The execution then repeats `observe/t`, raced with the `cancel` and `bump/n` signals, and decides:
+ * `Broadcast`. The execution then repeats `observe/t`, raced with the `cancel` and `bump/n` signals, continues with
+ * the first winner stored for that race, and decides:
  *
  * - a final observation ends the execution;
  * - `NotFound` for `rebroadcastAfter` sends the last attempt again (`rebroadcast/r`);
@@ -378,10 +380,17 @@ type EventBody<T> = T extends unknown ? Omit<T, keyof TransactionHooks.EventBase
  * - `observe`: the activity fails and the execution suspends until `workflow.resume`, as the state of the
  *   transaction is unknown.
  *
+ * **One transaction per attempt**
+ *
+ * `sign/n`, `replace/r` and `fill/f` record what they signed with `Sequencer.record` before they answer, and answer
+ * the transaction recorded first for that position of the execution. A step that two runners run, as when one of
+ * them stopped running for longer than its shard lock and runs again, gives one transaction to both. A step whose
+ * earlier attempts are not the recorded ones dies and signs nothing.
+ *
  * **Persisted contract**
  *
  * Activity names and the schemas of `submission` are stored by the engine. The signed bytes of each attempt are
- * stored in clear in the result of `sign/n`.
+ * stored in clear in the result of `sign/n`, and in the row the `Sequencer` records.
  *
  * @since 0.1.0
  * @category constructors
@@ -430,6 +439,40 @@ export const make = <
     ])
 
   const stamp = <T extends object>(result: T) => Effect.map(Clock.currentTimeMillis, (at) => ({ ...result, at }))
+
+  // A race whose winner every runner of the execution continues with. `DurableDeferred.raceAll` stores the winner
+  // under the name of the race, where the first one stored stays, and answers its own winner even when another one
+  // is stored (effect 4.2.0, `recordHeld` and `recordExit` in `workflow/DurableDeferred.ts`). A runner that stopped
+  // running for longer than its shard lock and runs again next to the runner that took the execution over would
+  // then continue from a winner no replay reads, and store the races that follow under names of that history. The
+  // winner is therefore read back after it is stored
+  const race = <T, R2>(
+    name: string,
+    success: Schema.Codec<T, unknown>,
+    effects: Arr.NonEmptyReadonlyArray<Effect.Effect<T, never, R2>>
+  ) =>
+    Effect.gen(function*() {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      const mine = yield* DurableDeferred.raceAll({ name, success, error: Schema.Never, effects })
+      const stored = yield* engine.deferredResult(
+        DurableDeferred.make(`raceAll/${name}`, { success, error: Schema.Never })
+      )
+      return Option.isSome(stored) && Exit.isSuccess(stored.value) ? stored.value.value : mine
+    })
+
+  const attemptJson = Schema.toCodecJson(schemas.attempt)
+  const hashJson = Schema.toCodecJson(schemas.hash)
+  const encodeAttempt = Schema.encodeEffect(attemptJson)
+  const decodeAttempt = Schema.decodeUnknownEffect(attemptJson)
+  const encodeHash = Schema.encodeEffect(hashJson)
+
+  // an attempt as the `Sequencer` stores it: the JSON the journal holds of it
+  const recordedOf = (attempt: A, kind: Sequencer.AttemptKind) =>
+    Effect.orDie(Effect.all({
+      kind: Effect.succeed(kind),
+      hash: Effect.map(encodeHash(attempt.hash), (hash) => JSON.stringify(hash)),
+      attempt: Effect.map(encodeAttempt(attempt), (encoded) => JSON.stringify(encoded))
+    }))
 
   // Read inside an activity, so that a signal sent from another process is seen: `deferredResult` asks the storage
   const cancelRequested = Effect.flatMap(
@@ -513,6 +556,8 @@ export const make = <
     const allocation = { lane, key: (yield* WorkflowEngine.WorkflowInstance).executionId }
 
     const attempts: Array<A> = []
+    // what signed each attempt, as the `Sequencer` records it
+    const kinds: Array<Sequencer.AttemptKind> = []
     let filler: A | undefined
     // no `fill` is called any more: a filler is signed, or `fill` can never give one
     let fillClosed = false
@@ -544,6 +589,30 @@ export const make = <
       counters.set(prefix, count)
       return `${prefix}/${count}`
     }
+
+    // Records the transaction a signing step just signed, before the step answers it, and answers the one every
+    // runner continues with: the first one recorded for the position. A step that runs twice, in a runner that was
+    // killed and in the next one, or in two runners alive at once, therefore answers one transaction, whatever its
+    // signer gives. A position that holds what another step signed, or attempts before it that are not the ones
+    // recorded, is a history of the execution that is not the recorded one: the step dies, and signs nothing more
+    const recording = (kind: Sequencer.AttemptKind) => (signed: A) =>
+      Effect.gen(function*() {
+        const position = attempts.length + 1
+        const stored = yield* sequencer.record({
+          key: allocation.key,
+          position,
+          attempt: yield* recordedOf(signed, kind),
+          previous: yield* Effect.forEach(attempts, (attempt, index) => recordedOf(attempt, kinds[index] ?? "Sign"))
+        }).pipe(Effect.orDie)
+        if (stored.kind !== kind) {
+          return yield* Effect.die(
+            new Error(
+              `TransactionWorkflow: the transaction ${position} of ${key} is recorded as ${stored.kind}, not ${kind}`
+            )
+          )
+        }
+        return yield* Effect.orDie(decodeAttempt(JSON.parse(stored.attempt)))
+      })
 
     const emit = (event: Event) => {
       const hook = numbered(`hook:${event._tag}`)
@@ -615,7 +684,10 @@ export const make = <
     const startFiller = Effect.fnUntraced(function*() {
       if (fill === undefined || sequence === undefined || fillClosed) return false
       fillFailedAt = undefined
-      const signed = yield* signing(numbered("fill"), fill({ payload, prepared, sequence, attempts, policy }))
+      const signed = yield* signing(
+        numbered("fill"),
+        Effect.flatMap(fill({ payload, prepared, sequence, attempts, policy }), recording("Fill"))
+      )
       if (signed._tag === "StepFailed" && !isFinal(signed.error, "sign")) {
         fillFailedAt = signed.at
         return false
@@ -680,7 +752,7 @@ export const make = <
         `sign/${number}`,
         "sign",
         schemas.attempt,
-        submission.sign({ payload, prepared, sequence, previous: [...attempts] })
+        Effect.flatMap(submission.sign({ payload, prepared, sequence, previous: [...attempts] }), recording("Sign"))
       )
       if (signed._tag === "Cancelled") {
         end({ _tag: "Cancelled" })
@@ -691,6 +763,7 @@ export const make = <
         return yield* unsent()
       }
       attempts.push(signed.value)
+      kinds.push("Sign")
       const decision = yield* emit({ _tag: "Signed", signed: signed.value, filler: false })
       if (decision === "Refuse" || (yield* cancelCheck())) {
         end({ _tag: "Cancelled" })
@@ -723,7 +796,7 @@ export const make = <
       }
       const result = yield* signing(
         numbered("replace"),
-        submission.replace({ payload, prepared, attempts: current, policy })
+        Effect.flatMap(submission.replace({ payload, prepared, attempts: current, policy }), recording("Replace"))
       )
       if (result._tag === "Unreplaceable" && result.reason === "FeeCapReached") {
         replacing = false
@@ -736,6 +809,7 @@ export const make = <
       }
       const replaced = Arr.lastNonEmpty(current)
       attempts.push(result.value)
+      kinds.push("Replace")
       if ((yield* emit({ _tag: "Signed", signed: result.value, filler: false })) === "Refuse") {
         withheld = result.value
         return yield* cancelInFlight()
@@ -799,15 +873,10 @@ export const make = <
             ? [Effect.as(DurableDeferred.await(bumpSignal(attempts.length)), { _tag: "Bump" as const })]
             : [])
         ]
-        const waited = yield* DurableDeferred.raceAll({
-          name: waiting,
-          success: Waited,
-          error: Schema.Never,
-          effects: [
-            observe(waiting, all, observation, deadlines.length === 0 ? undefined : Math.min(...deadlines)),
-            ...signals
-          ]
-        })
+        const waited = yield* race(waiting, Waited, [
+          observe(waiting, all, observation, deadlines.length === 0 ? undefined : Math.min(...deadlines)),
+          ...signals
+        ])
         if (waited._tag === "Cancel") {
           yield* cancelInFlight()
           continue
@@ -894,12 +963,11 @@ export const make = <
       )
     )
     // a `Lease` allocation can wait for another submission: `cancel` ends the wait
-    const allocated = lane._tag !== "Lease" ? yield* sequencing : yield* DurableDeferred.raceAll({
-      name: "sequence",
-      success: Schema.Union([stepResult(Schema.UndefinedOr(Schema.BigInt)), Schema.TaggedStruct("Cancel", {})]),
-      error: Schema.Never,
-      effects: [sequencing, cancelArm]
-    })
+    const allocated = lane._tag !== "Lease" ? yield* sequencing : yield* race(
+      "sequence",
+      Schema.Union([stepResult(Schema.UndefinedOr(Schema.BigInt)), Schema.TaggedStruct("Cancel", {})]),
+      [sequencing, cancelArm]
+    )
     if (allocated._tag === "Cancel" || allocated._tag === "Cancelled") {
       end({ _tag: "Cancelled" })
       return yield* unsent()

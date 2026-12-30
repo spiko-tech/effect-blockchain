@@ -466,4 +466,67 @@ describe.skipIf(Postgres.url === "")("TransactionWorkflow on several runner proc
         expect(yield* fleet.invariants).toStrictEqual(Fleet.sound)
       })
   )
+
+  // Without a sequence, two transactions signed after one expired attempt can both land. The chain signs other bytes
+  // each time its head moved, as a signer that reads a recent blockhash does. The first runner stops running, for
+  // longer than `shardLockExpiration`, while it holds a second attempt no storage knows, and runs again once the
+  // second runner signed its own
+  scenario(
+    "sends one second attempt on a None lane when a runner stops running while it signs it, and runs again after " +
+      "a second runner signed another one",
+    { lane: "None", validity: 2, rebroadcastAfter: "10 minutes" },
+    (fleet) =>
+      Effect.gen(function*() {
+        const key = "payment-1"
+        const first = yield* fleet.start
+        yield* fleet.submit(key)
+        yield* sent(fleet, 1)
+        const [original] = yield* fleet.chain.mempool
+        const gate = yield* fleet.gate("sign:after", key)
+        // the attempt expires in no block: the workflow signs again
+        yield* fleet.chain.mine({ only: [] })
+        yield* fleet.chain.mine({ only: [] })
+        expect((yield* gate.held).runner).toBe(first)
+        yield* fleet.freeze(first)
+        yield* gate.release
+        // the next signature carries another expiry
+        yield* fleet.chain.mine({ only: [] })
+        const second = yield* fleet.start
+        yield* sent(fleet, 1)
+        const [replacement] = yield* fleet.chain.mempool
+        expect(fleet.calls("sign", key).map((each) => each.runner)).toStrictEqual([first, first, second])
+        const [, stale, kept] = fleet.calls("sign", key).map((each) => each.hash)
+        expect(kept).toBe(replacement)
+        expect(stale).not.toBe(replacement)
+
+        yield* fleet.wake(first)
+        yield* Postgres.pause(3_000)
+        // the first runner had the time to go on with the attempt it signed: it sent the recorded one or nothing
+        expect(yield* fleet.chain.mempool).toStrictEqual([replacement])
+        yield* fleet.chain.mine()
+        expect(yield* fleet.execute(key)).toMatchObject({ _tag: "Confirmed", hash: replacement })
+        expect(new Set(fleet.calls("broadcast", key).map((each) => each.hash))).toStrictEqual(
+          new Set([original, replacement])
+        )
+        const rows = yield* fleet.hookRows(key)
+        expect(rows.map((row) => row.tag)).toStrictEqual([
+          "Prepared",
+          "Signed",
+          "Broadcast",
+          "Expired",
+          "Signed",
+          "Broadcast",
+          "Confirmed"
+        ])
+        expect(rows.filter((row) => row.tag === "Signed").map((row) => row.hash)).toStrictEqual([
+          original,
+          replacement
+        ])
+        expect(yield* fleet.attempts(key)).toStrictEqual([
+          { position: 1, kind: "Sign", hash: JSON.stringify(original) },
+          { position: 2, kind: "Sign", hash: JSON.stringify(replacement) }
+        ])
+        expect(yield* fleet.invariants).toStrictEqual(Fleet.sound)
+      })
+  )
 })

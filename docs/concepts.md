@@ -533,20 +533,29 @@ is the idempotency key of the workflow. The design and what was measured on the 
 | ------------------------------- | ----------------------------------------------------------------------------------- |
 | `prepare`                       | calls `prepare`, before any sequence is taken                                       |
 | `sequence`                      | allocates the sequence of the lane with the `Sequencer`                             |
-| `sign/n`                        | signs attempt `n` and stores its signed bytes and its hash                          |
+| `sign/n`                        | signs attempt `n`, records it, and stores its signed bytes and its hash             |
 | `cancel-check/c`                | reads the `cancel` signal before an attempt is sent while none is in flight         |
 | `broadcast/n`                   | sends attempt `n` for the first time                                                |
 | `observe/t`                     | polls `observe` over every attempt until the observation changes or a timer is due  |
 | `rebroadcast/r`                 | sends the last attempt again after `rebroadcastAfter` of `NotFound`                 |
-| `replace/r`                     | calls `replace` after `replaceAfter` without inclusion, or on a `bump` signal       |
-| `fill/f`, `broadcast-fill`      | signs and sends the `fill` transaction of a cancelled submission                    |
+| `replace/r`                     | calls `replace` after `replaceAfter` without inclusion, or on a `bump` signal, and records what it signed |
+| `fill/f`, `broadcast-fill`      | signs, records and sends the `fill` transaction of a cancelled submission           |
 | `abandon`, `release`            | gives the sequence back unused, or ends its allocation                              |
 | `hook:<Event>/i`                | delivers the `i`-th event of that tag to the `TransactionHooks`                     |
 | `completed`                     | records the completion time for `Retention`, when its layer is provided             |
 
 A name is used for one step only, since the engine reads a result back by name. `observe/t` is raced against the
-signals, and the winner is stored, so a replay does not race again. The body reads the time only from the results of
-its activities.
+signals, and the winner is stored, so a replay does not race again. The first winner stored is the one that stays,
+and the execution reads it back and continues with it, whatever its own race gave. The body reads the time only from
+the results of its activities.
+
+`sign/n`, `replace/r` and `fill/f` record the transaction they signed with `Sequencer.record` before they answer,
+under the execution id and the position of the transaction among those signed for the execution, from 1. The first
+transaction recorded for a position is the only one: a step that runs a second time, in the runner that takes over
+from a killed one or in two runners alive at once, answers the recorded transaction, whatever its signer gives. The
+step passes the attempts it holds for the earlier positions, and signs nothing more for the execution when one of
+them is not the recorded one (`AttemptsDiverged`, a defect of the activity). [Stale runners](#stale-runners) tells
+what this guarantees.
 
 After each observation the execution decides. A final observation ends it. `Expired` signs again with the expired
 attempts as `previous`, or ends with `Abandoned` at `maxAttempts`. `FeeCapReached` and `maxAttempts` emit `Stuck`: the
@@ -560,13 +569,19 @@ The workflow passes its execution id as the `key`, so two workflows that share a
 when later sequences of a `Counter` lane are allocated, so that the caller fills the gap.
 
 `Sequencer.layerMemory` is for tests and for one process. `Sequencer.layerSql` keeps one row per allocation in
-`<prefix>_allocations` on PostgreSQL, through the `SqlClient` of the application, and creates its tables when it is
-built (`Migrations` runs them from a deploy step instead). Its rules hold across processes:
+`<prefix>_allocations` and one row per signed transaction in `<prefix>_attempts` on PostgreSQL, through the
+`SqlClient` of the application, and creates its tables when it is built (`Migrations` runs them from a deploy step
+instead). Its rules hold across processes:
 
 | lane      | how one allocation at a time is enforced                                                              |
 | --------- | ----------------------------------------------------------------------------------------------------- |
 | `Counter` | a transaction takes `pg_advisory_xact_lock` on the lane, reads the highest sequence and inserts the row |
 | `Lease`   | a partial unique index allows one `Held` row per lane, and the holder inserts its row to take the lane  |
+
+`record` takes `pg_advisory_xact_lock` on the key of the submission, reads the rows of the key, and inserts the missing
+ones when the earlier attempts of the caller are the stored ones. The primary key of `<prefix>_attempts` is the key
+and the position, so a position holds one row whatever the callers do. A signed attempt costs one transaction of
+three statements, and a poll of `observe` costs none.
 
 `floor` is read outside any transaction, so a node that stalls holds no lock and no connection. A `Counter` allocation
 reads it before taking the lock: the sequence is the highest of `floor` and of the last row plus 1, so a stale `floor`
@@ -673,8 +688,9 @@ The engine keeps the journal of an execution for ever, and its `MessageRetention
 suspended executions, which then sign again. [`Retention.layer`][retention] deletes the journal of the executions that
 completed longer ago than `after`. The `completed` activity writes one row per execution in `<prefix>_executions`,
 and a cluster `Singleton` reads the rows older than `after` every `interval`. It first calls `Sequencer.prune` for
-that time. Then, when the engine answers that an execution is complete, it deletes the row and the journal with
-`MessageStorage.clearAddress` in one transaction. A suspended, running or interrupted execution keeps its journal.
+that time. Then, when the engine answers that an execution is complete, it deletes the row, the recorded
+transactions (`Sequencer.forget`) and the journal with `MessageStorage.clearAddress` in one transaction. A suspended,
+running or interrupted execution keeps its journal.
 
 - After `after`, a second `execute` with the same business `key` starts a new execution, which signs a new
   transaction. It has the execution id of the deleted one, and its events carry the same `idempotencyKey` values.
@@ -695,9 +711,9 @@ clock, and between the claim of a `Lease` lane and its `floor`. In each case the
 afterwards, ends the execution, and these hold:
 
 - an attempt reaches the node only after its `Signed` hook is committed;
-- a business key signs one transaction, and a second one only as a replacement or after an observed expiry. A runner
-  killed between `sign` and the end of its activity signs the same payload again, so `sign` must give the same
-  transaction for the same input, or the chain must accept one of the two only, as a shared sequence does;
+- a business key signs one transaction, and a second one only as a replacement or after an observed expiry. When a
+  runner is killed between `sign` and the end of its activity, the next runner signs the same payload again and
+  continues with the transaction recorded first: a signature that was not recorded never left its process;
 - no sequence is given to two submissions;
 - a transactional hook writes its row once per event.
 
@@ -706,16 +722,48 @@ neither observe nor replace during that time, and a `cancel` or a `bump` waits. 
 runs no execution. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL
 dialects were not run.
 
+### Stale runners
+
 A runner that stops running for longer than `shardLockExpiration` without dying, as a process that receives SIGSTOP
-or a virtual machine that is paused, loses its executions to another runner. `ClusterWorkflowEngine` of effect 4.2.0
-does not fence it: when it runs again it still writes to the journal of these executions until it reads that it lost
-them. An activity whose result is stored is not run again. An activity that both runners run is the case of the
-runner killed before the end of its activity, above: `sign` must give the same transaction for the same input, or
-the chain must accept one of the two only. A step the two runners decided differently is stored twice, and a later
-replay reads both: on an EVM chain one `bump` was seen to sign two replacements, the second with its own `Signed`
-and `Replaced` events. On a `Counter` and on a `Lease` lane the attempts of a business key share one sequence, so one
-of them lands at most, and a `None` lane has no such bound. Keep `shardLockExpiration` above the longest pause of a
-runner.
+or a virtual machine that is paused, loses its executions to another runner, and then runs again next to it with the
+state it held in memory. Whatever that runner does:
+
+- an execution signs at most one transaction per attempt number;
+- every runner that continues the execution continues from the same attempts;
+- nothing that can move money happens on the decision of a runner that no longer holds the execution, except a
+  broadcast of bytes that are already recorded, which a node takes once.
+
+Three mechanisms give this, the first one in effect 4.2.0 and the two others in the workflow:
+
+| what two runners can both do            | what keeps one result                                                                |
+| --------------------------------------- | ------------------------------------------------------------------------------------ |
+| run one activity                        | the engine stores one reply per activity, and stores it only for a runner that still holds the shard lock (`cluster/internal/entityManager.ts`, `isShardOwned`). The other runner reads the stored reply |
+| decide one race of `observe` and signals | the engine stores the first winner and gives each runner its own (`recordHeld` in `workflow/DurableDeferred.ts`). The workflow reads the stored winner back and continues with it |
+| sign one attempt                        | `Sequencer.record` stores the first transaction of a position, whatever the engine stored |
+
+In 0.2.0 the second line was missing: a runner that ran again continued with its own winner, and stored the next
+races under the names of a history no other runner had. A later replay then read one `bump` at two races, and signed
+two replacements on an EVM chain, the second with its own `Signed` and `Replaced` events.
+
+These stay open:
+
+- The engine checks the shard lock, then stores the reply: a runner that stops between the two still stores the
+  reply of its activity when it runs again. That reply is the result of one activity run from the recorded attempts,
+  so the three properties hold. The stored reply of a hook is then the one of the stale runner.
+- A hook is delivered at least once: both runners can run the handler of one event, with the same `idempotencyKey`
+  and the same content. `TransactionHooks.layerTransactional` commits one of the two.
+- An execution can stop moving after the paused runner runs again: the request of the next activity, stored by the
+  runner that holds the execution at that moment, is run by no runner, and both runners stay idle. It was seen in
+  about 1 story in 50 on a busy machine, with every transaction and event as expected, and it signs nothing. The
+  likely cause is in effect 4.2.0: the storage read loop of `cluster/Sharding.ts` claims the messages of the shards a
+  runner believes it holds, skips a message whose shard it lost meanwhile and keeps the claim, and
+  `SqlMessageStorage` delivers a claimed message again 10 minutes later. The claim itself was not read in the table,
+  and the end of the wait was not observed. A `cancel` or a `bump` sent meanwhile waits with the execution.
+- A runner of 0.2.0 next to runners of 0.3.0 still continues with its own winner: the properties hold once every
+  runner runs 0.3.0.
+
+`shardLockExpiration` is how long the executions of a paused or killed runner wait for another runner. It no longer
+has to stay above the longest pause of a runner.
 
 [retention]: https://github.com/spiko-tech/effect-blockchain/blob/main/packages/workflow/src/Retention.ts
 

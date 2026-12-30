@@ -462,13 +462,24 @@ locks of the first expired, and the first one then runs again.
 
 - It stops inside `broadcast/1`, after the node took the transaction and before the record: the second runner sends
   the same transaction again, the first one reads the stored result when it runs again, and one transaction lands.
-- It stops while it waits for a block, and a `bump` comes: the story asks for one replacement, and requires
-  `FencedRunners`, a capability of the engine that every world declares absent. `ClusterWorkflowEngine` of effect
-  4.2.0 does not fence a runner that outlived its shard lock: the first runner stores an observation and the `bump`
-  under the names of its own history, and a replay that reads both histories signs a second replacement, about 1 run
-  in 9 on a busy machine. `STORY_CRASH_UNFENCED=1` runs the story, and `docs/concepts.md` tells what holds.
+- It stops while it waits for a block, and a `bump` comes: one replacement is signed. The story requires
+  `FencedRunners`, which every world declares present: the workflow reads the stored winner of each race back, so the
+  first runner continues from what the second one stored. In 0.2.0 a replay signed a second replacement, about 1 run
+  in 9 on a busy machine.
 
-A pull request runs the `BeforeRecord` stories, the stories of `lease.ts` on that side and the restarts. The night
+`frozen.ts` has the other stories of a runner that stops running and runs again next to a second one: it stops after
+the work of `sign/1`, of `hook:Signed/1` and of each activity of a bump (`replace/1`, `hook:Signed/2`, `broadcast/2`,
+`hook:Replaced/1`), while a `bump` and then a `cancel` reach the second runner, and twice in one execution. On a
+`Lease` lane it stops after the work of `sign/1`, `hook:Signed/1` and `broadcast/1`, and runs again as soon as the
+second runner stored that activity. Each story ends with one transaction per attempt, each event committed once, and
+the handler of the hook the first runner stopped in delivered twice.
+
+After the first runner runs again, an execution sometimes stops moving, about 1 story in 50 on a busy machine: its
+story fails on "the end of the execution did not come within 30 seconds" with every transaction and event as
+expected. `docs/concepts.md`, "Stale runners", has the likely cause in effect 4.2.0.
+
+A pull request runs the `BeforeRecord` stories, the stories of `lease.ts` on that side, the restarts and the stories
+of `frozen.ts`. The night
 adds the `AfterRecord` ones with `STORY_CRASH_ALL`.
 
 Every story ends on `then.nothingIsLeftBehind()`, the invariants of `Invariants.ts`: every execution ended, one

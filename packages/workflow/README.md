@@ -74,7 +74,7 @@ const HooksLive = TransactionHooks.layer((event) =>
 
 ## Production wiring
 
-In production the engine is `ClusterWorkflowEngine` over SQL storage, the sequencer is `Sequencer.layerSql`, and `Retention.layer` deletes the journal of the executions that completed longer ago than `after`. They share the `SqlClient` of the application on PostgreSQL, and create their tables when the layers are built: `cluster_*` for the engine, `transaction_workflow_allocations` and `transaction_workflow_executions` for this package. `Migrations.run` creates the tables of this package from a deploy step instead, with `migrate: false` on the two layers.
+In production the engine is `ClusterWorkflowEngine` over SQL storage, the sequencer is `Sequencer.layerSql`, and `Retention.layer` deletes the journal of the executions that completed longer ago than `after`. They share the `SqlClient` of the application on PostgreSQL, and create their tables when the layers are built: `cluster_*` for the engine, `transaction_workflow_allocations`, `transaction_workflow_attempts` and `transaction_workflow_executions` for this package. `Migrations.run` creates the tables of this package from a deploy step instead, with `migrate: false` on the two layers.
 
 ```ts
 import type * as Submission from "@effect-blockchain/core/Submission"
@@ -126,16 +126,18 @@ const HooksLive = TransactionHooks.layerTransactional((event) =>
 const TransfersLive = transfers.layer.pipe(Layer.provide(HooksLive), Layer.provideMerge(StorageLive))
 ```
 
-`Sequencer.layerSql` never gives one sequence of a `Counter` lane twice and one `Lease` lane to two holders, across processes: the locks are in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow). A hook of `TransactionHooks.layerTransactional` that writes through the same `SqlClient` commits its row with the journal entry of its event, so a delivery that is rolled back leaves no row. A hook that fails with a typed error commits what it wrote before failing: make each write idempotent on `idempotencyKey`.
+`Sequencer.layerSql` never gives one sequence of a `Counter` lane twice and one `Lease` lane to two holders, and keeps one signed transaction per attempt of an execution, across processes: the locks are in [Concepts](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#transaction-workflow). A hook of `TransactionHooks.layerTransactional` that writes through the same `SqlClient` commits its row with the journal entry of its event, so a delivery that is rolled back leaves no row. A hook that fails with a typed error commits what it wrote before failing: make each write idempotent on `idempotencyKey`.
 
 ## Limits
 
 - Deduplication by business key lasts as long as the journal: once `Retention` has deleted it, the same key starts a new execution, which signs a new transaction and reuses the execution id and the `idempotencyKey` values of the first. Count `after` in days, and store the outcome in the final hook when a key must stay unique for longer.
 - Never point `MessageRetention` at a workflow: it deletes the journal of suspended executions, which then sign again (effect 4.2.0, `cluster/MessageRetention.ts`).
 - `Sequencer.layerSql` and `Retention` run on PostgreSQL only, and fail at startup on another dialect.
-- The tests run PostgreSQL 17 with one runner (`SingleRunner`) that is stopped as SIGTERM stops it, and with two runner processes of which one is stopped by `kill -9` at each step, with signals sent from a third process. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL dialects were not run.
+- The tests run PostgreSQL 17 with one runner (`SingleRunner`) that is stopped as SIGTERM stops it, and with two runner processes of which one is stopped by `kill -9` at each step, or stopped by SIGSTOP for longer than `shardLockExpiration` and continued, with signals sent from a third process. More than two runners, a network partition between a live runner and PostgreSQL, and other SQL dialects were not run.
 - The executions of a killed runner wait for `shardLockExpiration` of `ShardingConfig`, 35 seconds by default, before another runner takes them.
-- A runner killed while it signs makes the next runner sign the same payload again: `sign` must give the same transaction for the same input, or the chain must accept only one transaction per sequence.
+- A runner killed while it signs makes the next runner sign again: the execution continues with the transaction recorded first in `transaction_workflow_attempts`, so `sign` can give other bytes each time.
+- A runner that stops running for longer than `shardLockExpiration` and runs again signs nothing of its own for the executions another runner took: the three properties and what stays open are in [Stale runners](https://github.com/spiko-tech/effect-blockchain/blob/main/docs/concepts.md#stale-runners). After such a pause an execution was seen to stop moving, with nothing signed twice, in about 1 story in 50 on a busy machine: the likely cause and its 10 minutes are in the same section.
+- A runner of 0.2.0 does not read the stored winner of a race back: stop every runner of 0.2.0 before relying on these properties.
 - A `cancel` sent while `prepare`, `sequence` or `sign` keeps failing is read before the next retry, at most 30 seconds later with the default `retry` schedule.
 - `Retention` deletes a journal only once the last message of its execution was answered more than 1 minute ago, by the clocks of the runners, which must agree within 40 seconds. A signal stored during the few milliseconds of that deletion stays for the next execution of the business key: do not send a signal to an execution that completed longer ago than `after`.
 - A hook whose `hookRetry` schedule ends suspends its execution for good on `ClusterWorkflowEngine`: keep the default schedule, which never ends.

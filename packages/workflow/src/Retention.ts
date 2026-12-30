@@ -170,8 +170,8 @@ const transient = { schedule: Schedule.min([Schedule.exponential("100 millis"), 
  *
  * The job first calls `Sequencer.prune` for the allocations that ended before `after` ago. Then, for each row older
  * than `after`, it asks the engine for the result of the execution. When it is `Complete` and every message of the
- * execution was answered more than 1 minute ago, the job deletes the index row and the journal with
- * `MessageStorage.clearAddress`, in one `REPEATABLE READ` transaction when the storage is `SqlMessageStorage` on the
+ * execution was answered more than 1 minute ago, the job deletes the index row, the transactions the `Sequencer`
+ * recorded for the execution and the journal with `MessageStorage.clearAddress`, in one `REPEATABLE READ` transaction when the storage is `SqlMessageStorage` on the
  * same `SqlClient`. Otherwise it leaves both for the next run. Two runs at once delete a journal once: the second finds no
  * index row and leaves the journal. A failed run is logged and the next one starts `interval` later.
  *
@@ -289,6 +289,8 @@ export const layer = (options: Options): Layer.Layer<
             RETURNING execution_id
           `
           if (indexed.length === 0) return false
+          // with the journal: the next execution of the key signs its own transactions
+          yield* sequencer.forget({ key: executionId })
           yield* storage.clearAddress(entity)
           yield* storage.clearAddress(address(clockEntity, workflow, executionId))
           return true

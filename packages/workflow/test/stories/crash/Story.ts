@@ -429,6 +429,7 @@ export const make = Effect.fnUntraced(function*() {
     // oxlint-disable-next-line unicorn/no-thenable
     then,
     world,
-    extension: { session, step, need }
+    // `ended` waits for the outcome of a key and counts it as asserted
+    extension: { session, step, need, ended }
   }
 })

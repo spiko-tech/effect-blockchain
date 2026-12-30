@@ -36,7 +36,7 @@ export interface Options {
 }
 
 /**
- * The migrations as a loader of `effect/sql/Migrator`. They create `<prefix>_allocations` and
+ * The migrations as a loader of `effect/sql/Migrator`. They create `<prefix>_allocations`, `<prefix>_attempts` and
  * `<prefix>_executions` with their indexes, on PostgreSQL.
  *
  * @since 0.1.0
