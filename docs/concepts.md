@@ -358,8 +358,10 @@ After `Expired`, `sign` signs a new attempt that can land only when none of the 
 - On Stellar, a replacement is a fee bump around the transaction of the last attempt, so every attempt shares one
   sequence number. The `feePayer` of the submission signs and pays it, and its `signer` without one. With a
   `feePayer` the first attempt is a fee bump as well, around a transaction that offers no inclusion fee: `hash` is
-  then the hash of the fee bump and `inner` the one of the transaction, and `feeCap` bounds every attempt. The
-  minimum is `canReplaceByFee` of stellar-core, and the total fee includes the Soroban resource fee. `replace` multiplies the last attempt that no node refused, and offers the `feeCharged` of a
+  then the hash of the fee bump and `inner` the one of the transaction. `feeCap` bounds the replacements, and the
+  first attempt offers the fee of the estimate whatever the cap. The minimum is `canReplaceByFee` of stellar-core, and
+  the total fee includes the Soroban resource fee. `replace` multiplies the last attempt that no node refused, and
+  offers the `feeCharged` of a
   `txInsufficientFee` refusal when it is higher: the fee that replaces what the validator queues. The answers of the
   node are kept in memory by the `StellarSubmission` value, so a process that did not send the broadcasts multiplies
   the last attempt. `replace` fails with `NotReplaceableYet` once the last attempt can no longer enter the next

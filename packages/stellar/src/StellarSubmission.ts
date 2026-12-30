@@ -674,10 +674,26 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
       )
     const observation = yield* read(latestFirst)
     if ("hash" in observation || sequence === undefined) return observation
+    // Found under the hash of the transaction alone. The envelope the node stores tells which attempt carried it,
+    // and names none when another account wrapped the transaction, or when it entered the ledger alone
+    const carried = Effect.fnUntraced(function*(found: Extract<StellarSubmissionObservation, { hash: unknown }>) {
+      const stored = yield* (yield* StellarRpc.StellarRpc).getTransaction({ hash: found.hash })
+      if (stored.status === "NOT_FOUND") return { _tag: "NotFound" as const }
+      const envelope = hashOf(stored.envelopeXdr)
+      const carrier = attempts.find((attempt) => attempt.hash === envelope) ??
+        Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt.inner === found.hash))
+      return carrier === undefined ? { _tag: "NotFound" as const } : { ...found, hash: carrier.hash }
+    })
     const { ledger, sequence: used } = yield* account
-    if (used === undefined || used < sequence) return observation
-    const taken = { _tag: "SequenceTaken" as const, block: ledger }
     const wrapped = wrappedBy(attempts)
+    if (used === undefined) {
+      // The account is gone and has no sequence number to compare. The transaction a fee payer wraps may have merged
+      // it away in an envelope that is no attempt, which only its own hash finds
+      const merged = wrapped.length === 0 ? observation : yield* read(wrapped)
+      return "hash" in merged ? yield* carried(merged) : observation
+    }
+    if (used < sequence) return observation
+    const taken = { _tag: "SequenceTaken" as const, block: ledger }
     // an expired attempt is in no ledger, whatever the ledger it was read at
     if (observation._tag === "Expired" && wrapped.length === 0) return taken
     // `Expired` below `ledger` is `NotFound` at `ledger` or later: an attempt that used the sequence number itself
@@ -691,14 +707,7 @@ export const make = (options: StellarSubmissionOptions): StellarSubmission => {
     // the sequence number is used: no attempt can be signed again, whatever the first read answered
     if (!("hash" in after)) return { _tag: "NotFound" }
     if (attempts.some((attempt) => attempt.hash === after.hash)) return after
-    // Found under the hash of the transaction alone. The envelope the node stores tells which attempt carried it,
-    // and names none when another account wrapped the transaction, or when it entered the ledger alone
-    const stored = yield* (yield* StellarRpc.StellarRpc).getTransaction({ hash: after.hash })
-    if (stored.status === "NOT_FOUND") return { _tag: "NotFound" }
-    const envelope = hashOf(stored.envelopeXdr)
-    const carrier = attempts.find((attempt) => attempt.hash === envelope) ??
-      Option.getOrUndefined(Arr.findLast(attempts, (attempt) => attempt.inner === after.hash))
-    return carrier === undefined ? { _tag: "NotFound" } : { ...after, hash: carrier.hash }
+    return yield* carried(after)
   })
 
   // Whether a node that closed the ledger of `included`, and still retains it, no longer knows its attempt. The

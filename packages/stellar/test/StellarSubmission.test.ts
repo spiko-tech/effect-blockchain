@@ -1350,6 +1350,40 @@ describe("StellarSubmission", () => {
         expect(lagging.observation).toStrictEqual({ _tag: "NotFound" })
       }))
 
+    it.effect("reads the wrapped transaction of an account that is gone: it may have merged the account away", () =>
+      Effect.gen(function*() {
+        const { attempt: first } = yield* paidAt(BigInt(160))
+        const inner = first.inner ?? first.hash
+        const observe = (node: ReturnType<typeof setup>) =>
+          paid.observe({ payload: payload(PAYMENT), attempts: [first], sequence: SEQUENCE }).pipe(
+            Effect.provide(node.layer),
+            Effect.map((observation) => ({ observation, calls: node.calls }))
+          )
+        // another account wrapped the transaction in a fee bump of its own, and the transaction removed its source
+        const rival = yield* Effect.flatMap(StellarRelayer.StellarRelayer, (relayer) =>
+          relayer.feeBump({
+            signer: cosigner,
+            signed: StellarXdr.StellarTransactionEnvelopeXdr.make(read(first.signed).inner.envelope),
+            fees: { fee: BigInt(5_000) }
+          })).pipe(Effect.provide(signing))
+        const landed = yield* observe(setup({
+          sequence: undefined,
+          ledger: BigInt(130),
+          transaction: {
+            status: "SUCCESS",
+            latestLedger: BigInt(130),
+            oldestLedger: BigInt(1),
+            envelopeXdr: rival.signed
+          },
+          statuses: { [inner]: [{ _tag: "Confirmed", block: BigInt(129) }] }
+        }))
+        expect(landed.observation).toStrictEqual({ _tag: "Confirmed", block: BigInt(129), hash: first.hash })
+        expect(landed.calls).toStrictEqual(["fetchSequence", `getTransaction ${inner}`])
+        // no node knows the wrapped transaction: a missing account is no proof that the sequence number is used
+        const unknown = yield* observe(setup({ sequence: undefined, ledger: BigInt(130) }))
+        expect(unknown.observation).toStrictEqual({ _tag: "NotFound" })
+      }))
+
     it.effect("reads the wrapped transaction to tell whether an included attempt left its ledger", () =>
       Effect.gen(function*() {
         const { attempt } = yield* paidAt(BigInt(160))
